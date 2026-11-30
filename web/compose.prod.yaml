@@ -22,6 +22,8 @@ services:
     build:
       context: .
       target: prod
+      args:
+        VITE_VOXCPM_MODEL_VERSION: ${VITE_VOXCPM_MODEL_VERSION:-VoxCPM2}
     depends_on:
       storage:
         condition: service_healthy

@@ -274,7 +274,7 @@ export function useSpeechSynthesis({ onFailure, onValidationFieldError, onNotify
   const [regeneratingChunk, setRegeneratingChunk] = useState(null);
   const [generatingSegmentId, setGeneratingSegmentId] = useState(null);
   const [lastSeed, setLastSeed] = useState(null);
-  const [status, setStatus] = useState({ message: 'No audio generated yet.', error: false });
+  const [status, setStatus] = useState({ message: 'No audio generated yet', error: false });
   const takesRef = useRef(takes);
   takesRef.current = takes;
   const regeneratingRef = useRef(null);
@@ -404,7 +404,7 @@ export function useSpeechSynthesis({ onFailure, onValidationFieldError, onNotify
     setLastSeed(null);
     setRegeneratingChunk(null);
     setGeneratingSegmentId(null);
-    setStatus({ message: 'No audio generated yet.', error: false });
+    setStatus({ message: 'No audio generated yet', error: false });
   }, []);
 
   useEffect(() => () => abortController.current?.abort(), []);

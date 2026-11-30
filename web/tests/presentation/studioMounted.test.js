@@ -598,6 +598,16 @@ test('mounted AudioPlayer unlocks Play from WAV/WebAudio duration across Take 1 
     assert.equal(createdUrls[0].type, 'audio/wav');
     assert.equal(container.querySelector('#play').hasAttribute('disabled'), false);
     assert.equal(container.querySelector('#duration').textContent, '0:02');
+    const volumeSlider = container.querySelector('#preview-volume');
+    assert.equal(volumeSlider.value, '100');
+    assert.equal(volumeSlider.hasAttribute('disabled'), false);
+    assert.equal(container.querySelector('#audio').volume, 1);
+    await act(async () => {
+      volumeSlider._value = '35';
+      volumeSlider.dispatchEvent({ type: 'input', bubbles: true, target: volumeSlider });
+    });
+    assert.equal(container.querySelector('#preview-volume-value').textContent, '35%');
+    assert.equal(container.querySelector('#audio').volume, 0.35);
     const audioEl1 = container.querySelector('#audio');
 
     // Re-render with Take 2 without firing DOM loadedmetadata: fresh <audio> node mounts and #play unlocks
@@ -614,6 +624,21 @@ test('mounted AudioPlayer unlocks Play from WAV/WebAudio duration across Take 1 
     assert.deepEqual(revokedUrls, ['blob:http://127.0.0.1:8087/take-1']);
     assert.equal(container.querySelector('#play').hasAttribute('disabled'), false);
     assert.equal(container.querySelector('#duration').textContent, '0:06');
+    assert.equal(audioEl2.volume, 0.35);
+
+    await act(async () => {
+      volumeSlider._value = '0';
+      volumeSlider.dispatchEvent({ type: 'input', bubbles: true, target: volumeSlider });
+    });
+    assert.equal(container.querySelector('#preview-volume-value').textContent, '0%');
+    assert.equal(audioEl2.volume, 0);
+    await act(async () => {
+      volumeSlider._value = '125';
+      volumeSlider.dispatchEvent({ type: 'input', bubbles: true, target: volumeSlider });
+    });
+    assert.equal(volumeSlider.value, '100');
+    assert.equal(container.querySelector('#preview-volume-value').textContent, '100%');
+    assert.equal(audioEl2.volume, 1);
 
     await act(async () => {
       container.querySelector('#play').dispatchEvent({ type: 'click', bubbles: true });

@@ -152,7 +152,7 @@ export function SubtitleVoiceToolbar({
 
 function resolveDubDisabledReason({ isAudioOnly, hasJobId, hasAudioStream = true, burnInSupported = true, dubAudioMode, dubSubtitleMode, unresolvedMismatchCount = 0 }) {
   if (isAudioOnly) return 'Upload a video file to export a dubbed MP4.';
-  if (!hasJobId) return 'Extract subtitles from a video first to export a dubbed MP4.';
+  if (!hasJobId) return 'Generate subtitles from media, or link a video after importing captions, to export a dubbed MP4.';
   if (dubAudioMode !== VIDEO_AUDIO_MODES.REPLACE && hasAudioStream === false) {
     return 'Source video has no original audio track; select Mute original instead.';
   }

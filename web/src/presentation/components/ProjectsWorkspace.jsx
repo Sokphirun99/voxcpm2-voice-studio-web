@@ -91,7 +91,7 @@ function ProjectsSearchField({ searchQuery, onSearchChange }) {
         type="search"
         id="projects-search-input"
         className="projects-search-input"
-        placeholder="Search projects by title…"
+        placeholder="Search projects"
         value={searchQuery}
         onChange={event => onSearchChange(event.target.value)}
         aria-label="Search projects by title"
@@ -302,10 +302,10 @@ function ModalHeader({ titleId, title, onClose }) {
   );
 }
 
-function useNewProjectState(isOpen) {
+function useNewProjectState(isOpen, initialType) {
   const [title, setTitle] = useState('');
   const [type, setType] = useState('tts');
-  useEffect(() => { if (isOpen) { setTitle(''); setType('tts'); } }, [isOpen]);
+  useEffect(() => { if (isOpen) { setTitle(''); setType(initialType); } }, [isOpen, initialType]);
   return { title, setTitle, type, setType, reset: () => { setTitle(''); setType('tts'); } };
 }
 
@@ -315,9 +315,9 @@ function submitNewProject(event, { title, type, busy, onCreate, onComplete }) {
   onCreate({ title: title.trim(), type }).then(res => { if (res) onComplete(); });
 }
 
-function NewProjectModal({ isOpen, busy, error, onClose, onCreate }) {
+function NewProjectModal({ isOpen, initialType = 'tts', busy, error, onClose, onCreate }) {
   const dialogRef = useRef(null);
-  const { title, setTitle, type, setType, reset } = useNewProjectState(isOpen);
+  const { title, setTitle, type, setType, reset } = useNewProjectState(isOpen, initialType);
   useDialogSync(dialogRef, isOpen);
   const handleClose = () => { reset(); onClose(); };
   const handleSubmit = e => submitNewProject(e, { title, type, busy, onCreate, onComplete: handleClose });
@@ -406,10 +406,10 @@ function DeleteConfirmModal({ target, busy, error, onClose, onConfirm }) {
   );
 }
 
-function ProjectModals({ api }) {
+function ProjectModals({ api, initialType }) {
   return (
     <>
-      <NewProjectModal isOpen={api.createModalOpen} busy={api.busy} error={api.error} onClose={api.closeCreateModal} onCreate={api.createProject} />
+      <NewProjectModal initialType={initialType} isOpen={api.createModalOpen} busy={api.busy} error={api.error} onClose={api.closeCreateModal} onCreate={api.createProject} />
       <RenameProjectModal target={api.renameTarget} busy={api.busy} error={api.error} onClose={api.closeRenameModal} onRename={api.renameProject} />
       <DeleteConfirmModal target={api.deleteTarget} busy={api.busy} error={api.error} onClose={api.closeDeleteModal} onConfirm={api.confirmDelete} />
     </>
@@ -463,6 +463,11 @@ export function ProjectsWorkspace({
 } = {}) {
   const api = useProjects({ hidden, onOpenProject, onDeleteProject, onNotify, projectRepository, initialProjects });
   const services = useStudioServices();
+  const [initialProjectType, setInitialProjectType] = useState('tts');
+  const openNewProject = type => {
+    setInitialProjectType(type);
+    api.openCreateModal();
+  };
   const [terminologyOpen, setTerminologyOpen] = useState(false);
   const terminologyCtrl = useTerminology({
     globalController: globalTerminology,
@@ -475,11 +480,19 @@ export function ProjectsWorkspace({
   return (
     <div className="workspace-panel projects-workspace" hidden={hidden} aria-label="Projects workspace">
       <ProjectsToolbar
-        onCreate={api.openCreateModal}
+        onCreate={() => openNewProject('tts')}
         onOpenTerminology={canManageTerminology ? () => setTerminologyOpen(true) : null}
         termCount={terminologyCtrl.counts.approved}
         busy={api.busy}
       />
+      <div className="projects-toolbar-actions" role="group" aria-label="Quick create">
+        <button type="button" className="button subtle-button" disabled={api.busy}
+          onClick={() => openNewProject('tts')}>Create speech project</button>
+        <button type="button" className="button subtle-button" disabled={api.busy}
+          onClick={() => openNewProject('subtitles')}>Create subtitle project</button>
+        <button type="button" className="button subtle-button" disabled={api.busy}
+          onClick={() => openNewProject('dubbing')}>Create dubbing project</button>
+      </div>
       <ProjectsFilterBar
         filterType={api.filterType}
         searchQuery={api.searchQuery}
@@ -488,7 +501,7 @@ export function ProjectsWorkspace({
         onSearchChange={api.setSearchQuery}
       />
       <ProjectsBannerAndContent api={api} />
-      <ProjectModals api={api} />
+      <ProjectModals api={api} initialType={initialProjectType} />
       {canManageTerminology && (
         <TerminologyManagerModal
           open={terminologyOpen}

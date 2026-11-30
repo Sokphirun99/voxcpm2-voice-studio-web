@@ -163,12 +163,14 @@ function JobProgressSection({ job }) {
 }
 
 function JobArtifactsList({ artifacts }) {
+  const [expanded, setExpanded] = useState(false);
   if (!Array.isArray(artifacts) || artifacts.length === 0) return null;
+  const visibleArtifacts = expanded ? artifacts : artifacts.slice(0, 8);
   return (
     <div className="job-artifacts-block">
       <span className="job-section-label">Preserved outputs ({artifacts.length})</span>
       <ul className="job-artifacts-list">
-        {artifacts.map(art => (
+        {visibleArtifacts.map(art => (
           <li key={art.id || `${art.itemId}-${art.assetId}`} className="job-artifact-chip">
             <Icon name={art.kind === 'video' ? 'subtitles' : 'waveform'} />
             <span className="job-artifact-name">{art.fileName}</span>
@@ -180,6 +182,13 @@ function JobArtifactsList({ artifacts }) {
           </li>
         ))}
       </ul>
+      {artifacts.length > 8 && (
+        <button type="button" className="button subtle-button job-artifacts-toggle"
+          aria-expanded={expanded} onClick={() => setExpanded(value => !value)}>
+          <Icon name={expanded ? 'chevron_up' : 'chevron_down'} />
+          <span>{expanded ? 'Show fewer outputs' : `Show all ${artifacts.length} outputs`}</span>
+        </button>
+      )}
     </div>
   );
 }

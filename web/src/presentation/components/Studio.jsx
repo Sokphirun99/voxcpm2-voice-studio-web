@@ -158,7 +158,7 @@ export function Studio() {
   const subtitlesRef = useRef(null);
   const [speechWorkflowRun, setSpeechWorkflowRun] = useState(null);
   const [activeWorkspace, setActiveWorkspace] = useState('projects');
-  const [sidebarOpen, setSidebarOpen] = useState(() => !globalThis.matchMedia?.('(max-width: 860px)').matches);
+  const [sidebarOpen, setSidebarOpen] = useState(() => !globalThis.matchMedia?.('(max-width: 1024px)').matches);
   const [externalScript, setExternalScript] = useState('');
   const [ttsState, setTtsState] = useState({ busy: false, hasScript: false, libraryOpen: false });
   const [subtitleState, setSubtitleState] = useState({ busy: false, hasVideo: false });
@@ -271,16 +271,25 @@ export function Studio() {
         workspaces={DEFAULT_WORKSPACES}
         onSelectWorkspace={id => {
           selectWorkspace(id, setActiveWorkspace, ttsRef);
-          if (globalThis.matchMedia?.('(max-width: 860px)').matches) setSidebarOpen(false);
+          if (globalThis.matchMedia?.('(max-width: 1024px)').matches) setSidebarOpen(false);
         }}
         jobsBadgeCount={productionJobs.badgeCount}
         onClose={() => setSidebarOpen(false)}
       />
       <div className="studio-sidebar-backdrop" aria-hidden="true" onClick={() => setSidebarOpen(false)} />
       <header className="studio-compact-header">
-        {!sidebarOpen && (
-          <button type="button" className="button sidebar-open" aria-label="Open sidebar" aria-controls="studio-sidebar" aria-expanded={false} title="Open sidebar" onClick={() => setSidebarOpen(true)}>☰</button>
-        )}
+        <button
+          type="button"
+          id="sidebar-toggle"
+          className="button sidebar-open"
+          aria-label={sidebarOpen ? 'Collapse sidebar' : 'Open sidebar'}
+          aria-controls="studio-sidebar"
+          aria-expanded={sidebarOpen}
+          title={sidebarOpen ? 'Collapse sidebar' : 'Open sidebar'}
+          onClick={() => setSidebarOpen(open => !open)}
+        >
+          <Icon name="menu" />
+        </button>
         <span>Voice Studio</span>
         <div className="studio-header-actions">
           <OfflineReadinessBadge readiness={offlineReadiness} onSelect={handleSelectModels} />

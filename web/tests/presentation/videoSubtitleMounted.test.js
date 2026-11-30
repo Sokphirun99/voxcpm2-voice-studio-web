@@ -698,6 +698,17 @@ test('mounted Studio handles speaker ON/OFF, audio-only burn guard, playback syn
       fileInput.dispatchEvent({ type: 'change', bubbles: true });
     });
     assert.ok(subPanel.querySelector('#subtitle-style-position'));
+    const styleAccordion = subPanel.querySelectorAll('.advanced-button').find(button => button.textContent.includes('Burn-in subtitle style'));
+    await act(async () => { styleAccordion.click(); });
+    const classicStylePreset = subPanel.querySelector('#subtitle-style-preset-classic-box');
+    assert.equal(classicStylePreset.getAttribute('aria-pressed'), 'true');
+    const socialCategory = subPanel.querySelectorAll('.subtitle-style-category').find(button => button.textContent === 'Social');
+    await act(async () => { socialCategory.click(); });
+    assert.equal(subPanel.querySelectorAll('.subtitle-style-preset').length, 4);
+    await act(async () => { subPanel.querySelector('#subtitle-style-preset-social-bold-outline').click(); });
+    assert.equal(subPanel.querySelector('#subtitle-style-scale').value, 'large');
+    assert.equal(subPanel.querySelector('#subtitle-style-bg').value, 'outline');
+    assert.equal(subPanel.querySelector('#subtitle-style-preset-social-bold-outline').getAttribute('aria-pressed'), 'true');
     await act(async () => { subPanel.querySelector('#subtitle-extract-btn').click(); });
     assert.equal(transcribeCalls.at(-1).diarize, true);
     assert.equal(subPanel.querySelectorAll('.subtitle-speaker-badge').length, 2);
@@ -1143,6 +1154,15 @@ test('VideoSubtitleWorkspace polls while offline, clears offline state on action
       await new Promise(r => setTimeout(r, 15));
     });
 
+    assert.equal(dom.container.querySelector('#subtitle-workflow-action'), null);
+    assert.match(dom.container.querySelector('#subtitle-upload-dropzone')?.textContent || '', /Choose video or audio/);
+    assert.equal(dom.container.querySelector('#subtitle-extract-btn')?.textContent, 'Generate subtitles from media');
+    assert.equal(dom.container.querySelector('.subtitle-file-import-button')?.textContent, 'Import existing captions (.srt/.vtt)');
+    await act(async () => {
+      dom.container.querySelector('.subtitle-workflow-steps').querySelectorAll('button')[1].click();
+    });
+    assert.equal(globalThis.document.activeElement?.id, 'subtitle-video-input');
+
     // 1. Offline banner shown on mount & polling interval registered while offline
     assert.ok(dom.container.querySelector('.engine-alert-popup'));
     assert.equal(intervalCallbacks.size, 1);
@@ -1169,6 +1189,8 @@ test('VideoSubtitleWorkspace polls while offline, clears offline state on action
       fileInput.files = [new File(['mp4'], 'clip.mp4', { type: 'video/mp4' })];
       fileInput.dispatchEvent({ type: 'change', bubbles: true });
     });
+    assert.equal(dom.container.querySelector('#subtitle-workflow-action'), null);
+    assert.equal(dom.container.querySelector('#subtitle-extract-btn')?.textContent, 'Generate subtitles from media');
     await act(async () => {
       dom.container.querySelector('#subtitle-extract-btn').click();
       await new Promise(r => setTimeout(r, 15));
@@ -1184,6 +1206,13 @@ test('VideoSubtitleWorkspace polls while offline, clears offline state on action
     });
     assert.equal(dom.container.querySelector('.engine-alert-popup'), null);
     assert.equal(intervalCallbacks.size, 0);
+    assert.equal(dom.container.querySelector('#subtitle-workflow-action')?.textContent, 'Select all cues');
+    assert.match(dom.container.querySelector('.subtitle-workflow-steps')?.textContent || '', /Transcribe & reviewDone/);
+    assert.match(dom.container.querySelector('.subtitle-workflow-steps')?.textContent || '', /Generate narrationCurrent/);
+    await act(async () => {
+      dom.container.querySelector('#subtitle-workflow-action').click();
+    });
+    assert.equal(dom.container.querySelector('#subtitle-workflow-action')?.textContent, 'Generate narration');
 
     // 2. Programmatic track.mode === 'showing', debounced VTT updates without replacing <track>, and immediate clear on empty
     const trackEl = dom.container.querySelector('track');

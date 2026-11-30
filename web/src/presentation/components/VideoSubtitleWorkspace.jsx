@@ -23,6 +23,11 @@ import {
   validateSubtitleSegments,
 } from '../../domain/subtitles.js';
 import {
+  SUBTITLE_STYLE_PRESET_CATEGORIES,
+  SUBTITLE_STYLE_PRESETS,
+  resolveSubtitleStylePresetId,
+} from '../../domain/subtitleStylePresets.js';
+import {
   EXPORT_PRESET_IDS,
   VIDEO_AUDIO_MODES,
   normalizeDubMixSettings,
@@ -34,6 +39,7 @@ import { useTerminology } from '../hooks/useTerminology.js';
 import { useVideoSubtitles } from '../hooks/useVideoSubtitles.js';
 import { Icon } from './Icon.jsx';
 import { DraftRecoveryBanner } from './DraftRecoveryBanner.jsx';
+import { DubbingWorkflowGuide } from './DubbingWorkflowGuide.jsx';
 import { ExportProjectModal } from './ExportProjectModal.jsx';
 import { MissingAssetBanner } from './MissingAssetBanner.jsx';
 import { OfflineReadinessBadge } from './OfflineReadinessBadge.jsx';
@@ -79,10 +85,16 @@ function SubtitleToolbar({ busy, extracting, relinking, hasFile, hasSegments, on
             <Icon name="stop_fill" /><span>Cancel</span>
           </button>
         )}
-        <button type="button" id="subtitle-extract-btn" className={extracting ? 'button generate is-generating' : 'button generate'}
-          disabled={!hasFile || busy} aria-busy={extracting || undefined} onClick={onExtract}>
+        <button
+          type="button"
+          id="subtitle-extract-btn"
+          className={extracting ? 'button generate is-generating' : 'button generate'}
+          disabled={!hasFile || busy}
+          aria-busy={extracting || undefined}
+          onClick={onExtract}
+        >
           {extracting ? <Blocks size={GENERATE_SPINNER_SIZE_PX} className="generate-spinner" /> : <Icon name="subtitles" />}
-          <span>{extracting ? (relinking ? 'Linking…' : 'Extracting…') : relinking ? 'Link video for burn-in' : 'Extract subtitles'}</span>
+          <span>{extracting ? (relinking ? 'Linking…' : 'Generating subtitles…') : relinking ? 'Link video for burn-in' : 'Generate subtitles from media'}</span>
         </button>
       </div>
     </header>
@@ -157,13 +169,13 @@ function VideoPreviewCard({ ctrl, busy = false, onSelectFile, onImportSubtitle }
           </video>
         </div>
       ) : null}
-      <label className="subtitle-upload-dropzone" htmlFor="subtitle-video-input">
+      <label id="subtitle-upload-dropzone" className="subtitle-upload-dropzone" htmlFor="subtitle-video-input">
         <input id="subtitle-video-input" type="file" accept="video/*,audio/*,.mkv,.avi,.m4v,.aac,.ogg,.flac"
           disabled={busy} onChange={e => { onSelectFile(e.target.files?.[0]); e.target.value = ''; }} />
         <Icon name="upload" />
         <span className="subtitle-upload-copy">
-          <strong>{videoFile?.name || (videoFileName ? `Re-link ${videoFileName}` : 'Choose a video or audio clip')}</strong>
-          <span>{videoFile || videoFileName ? 'Click to replace or re-link file (.mp4, .mov, .mkv, .webm, .mp3, .wav)' : 'Movies, news, podcasts, or audio clips (max 500 MB)'}</span>
+          <strong>{videoFile?.name || (videoFileName ? `Re-link ${videoFileName}` : 'Choose video or audio')}</strong>
+          <span>{videoFile || videoFileName ? 'Select to replace or re-link media · up to 500 MB' : 'Video or audio file · up to 500 MB'}</span>
         </span>
       </label>
       <div className="subtitle-file-import">
@@ -186,7 +198,7 @@ function VideoPreviewCard({ ctrl, busy = false, onSelectFile, onImportSubtitle }
           disabled={busy}
           onClick={() => subtitleFileInputRef.current?.click()}
         >
-          Import .srt / .vtt
+          Import existing captions (.srt/.vtt)
         </button>
       </div>
     </section>
@@ -213,45 +225,80 @@ function SpeakerRosterCard({ speakers, speakerNames, includeSpeaker, busy, onRen
   );
 }
 
-function BurnStyleControls({ subtitleStyle, busy, onChangeStyle }) {
+function BurnStyleControls({ subtitleStyle, busy, onChangeStyle, onApplyPreset }) {
   const [open, setOpen] = useState(false);
+  const [category, setCategory] = useState('all');
+  const selectedPresetId = resolveSubtitleStylePresetId(subtitleStyle);
+  const visiblePresets = category === 'all'
+    ? SUBTITLE_STYLE_PRESETS
+    : SUBTITLE_STYLE_PRESETS.filter(preset => preset.category === category);
   return (
     <div className="subtitle-style-section">
       <button type="button" className="advanced-button" aria-expanded={open} onClick={() => setOpen(v => !v)}>
         <span>Burn-in subtitle style</span>
         <Icon name="chevron_down" />
       </button>
-      <div className="subtitle-style-grid" hidden={!open}>
-        <label className="field-compact">
-          <span className="field-label">Position</span>
-          <div className="select-field select-field--plain">
-            <select id="subtitle-style-position" value={subtitleStyle.position} disabled={busy}
-              onChange={e => onChangeStyle('position', e.target.value)}>
-              {SUBTITLE_POSITION_OPTIONS.map(opt => <option key={opt.id} value={opt.id}>{opt.label}</option>)}
-            </select>
-            <Icon name="chevron_down" className="select-chevron" />
+      <div className="subtitle-style-content" hidden={!open}>
+        <div className="subtitle-style-category-list" aria-label="Subtitle style categories">
+          {SUBTITLE_STYLE_PRESET_CATEGORIES.map(item => (
+            <button key={item.id} type="button" className="subtitle-style-category"
+              aria-pressed={category === item.id} disabled={busy}
+              onClick={() => setCategory(item.id)}>
+              {item.label}
+            </button>
+          ))}
+        </div>
+        <div className="subtitle-style-presets" aria-label="Subtitle style templates">
+          {visiblePresets.map(preset => (
+            <button key={preset.id} id={`subtitle-style-preset-${preset.id}`} type="button"
+              className="subtitle-style-preset" aria-pressed={selectedPresetId === preset.id}
+              title={preset.description} disabled={busy}
+              onClick={() => onApplyPreset(preset.style)}>
+              <span className="subtitle-style-preview" data-position={preset.style.position}
+                data-font-scale={preset.style.fontScale} data-background-style={preset.style.backgroundStyle}
+                aria-hidden="true">
+                <span>ចំណងជើងរង</span>
+              </span>
+              <span className="subtitle-style-preset-name">{preset.name}</span>
+              <span className="subtitle-style-preset-description">{preset.description}</span>
+            </button>
+          ))}
+        </div>
+        <details className="subtitle-style-fine-tune">
+          <summary>Fine-tune style</summary>
+          <div className="subtitle-style-grid">
+            <label className="field-compact">
+              <span className="field-label">Position</span>
+              <div className="select-field select-field--plain">
+                <select id="subtitle-style-position" value={subtitleStyle.position} disabled={busy}
+                  onChange={e => onChangeStyle('position', e.target.value)}>
+                  {SUBTITLE_POSITION_OPTIONS.map(opt => <option key={opt.id} value={opt.id}>{opt.label}</option>)}
+                </select>
+                <Icon name="chevron_down" className="select-chevron" />
+              </div>
+            </label>
+            <label className="field-compact">
+              <span className="field-label">Text size</span>
+              <div className="select-field select-field--plain">
+                <select id="subtitle-style-scale" value={subtitleStyle.fontScale} disabled={busy}
+                  onChange={e => onChangeStyle('fontScale', e.target.value)}>
+                  {SUBTITLE_FONT_SCALE_OPTIONS.map(opt => <option key={opt.id} value={opt.id}>{opt.label}</option>)}
+                </select>
+                <Icon name="chevron_down" className="select-chevron" />
+              </div>
+            </label>
+            <label className="field-compact">
+              <span className="field-label">Background</span>
+              <div className="select-field select-field--plain">
+                <select id="subtitle-style-bg" value={subtitleStyle.backgroundStyle} disabled={busy}
+                  onChange={e => onChangeStyle('backgroundStyle', e.target.value)}>
+                  {SUBTITLE_BACKGROUND_OPTIONS.map(opt => <option key={opt.id} value={opt.id}>{opt.label}</option>)}
+                </select>
+                <Icon name="chevron_down" className="select-chevron" />
+              </div>
+            </label>
           </div>
-        </label>
-        <label className="field-compact">
-          <span className="field-label">Text size</span>
-          <div className="select-field select-field--plain">
-            <select id="subtitle-style-scale" value={subtitleStyle.fontScale} disabled={busy}
-              onChange={e => onChangeStyle('fontScale', e.target.value)}>
-              {SUBTITLE_FONT_SCALE_OPTIONS.map(opt => <option key={opt.id} value={opt.id}>{opt.label}</option>)}
-            </select>
-            <Icon name="chevron_down" className="select-chevron" />
-          </div>
-        </label>
-        <label className="field-compact">
-          <span className="field-label">Background</span>
-          <div className="select-field select-field--plain">
-            <select id="subtitle-style-bg" value={subtitleStyle.backgroundStyle} disabled={busy}
-              onChange={e => onChangeStyle('backgroundStyle', e.target.value)}>
-              {SUBTITLE_BACKGROUND_OPTIONS.map(opt => <option key={opt.id} value={opt.id}>{opt.label}</option>)}
-            </select>
-            <Icon name="chevron_down" className="select-chevron" />
-          </div>
-        </label>
+        </details>
       </div>
     </div>
   );
@@ -406,7 +453,8 @@ function SubtitleSettingsForm({ ctrl, modelHints = [] }) {
         </div>
       )}
       {videoFile && !isAudioOnly && (
-        <BurnStyleControls subtitleStyle={options.subtitleStyle} busy={busy} onChangeStyle={ctrl.updateSubtitleStyle} />
+        <BurnStyleControls subtitleStyle={options.subtitleStyle} busy={busy}
+          onChangeStyle={ctrl.updateSubtitleStyle} onApplyPreset={ctrl.applySubtitleStylePreset} />
       )}
     </div>
   );
@@ -493,7 +541,7 @@ function ValidationNavActions({
           disabled={busy}
           onClick={onFixOverlaps}
         >
-          <Icon name="sparkles" />
+          <Icon name="check_circle" />
           <span>Fix overlaps</span>
         </button>
       )}
@@ -518,7 +566,7 @@ function ValidationNavActions({
           disabled={busy}
           onClick={onFixSpelling}
         >
-          <Icon name="sparkles" />
+          <Icon name="check_circle" />
           <span>Apply spelling</span>
         </button>
       )}
@@ -531,7 +579,7 @@ function ValidationNavActions({
           disabled={busy}
           onClick={onFixTranslationTerms}
         >
-          <Icon name="sparkles" />
+          <Icon name="check_circle" />
           <span>Apply terms</span>
         </button>
       )}
@@ -663,15 +711,15 @@ export function SubtitleCueList({ ctrl, voice, onDeleteSegment, validation, onOp
   if (!segments.length) {
     if (!ctrl.canUndo && !ctrl.canRedo) {
       return (
-        <div className="subtitle-empty-state">
+        <div id="subtitle-cue-list" className="subtitle-empty-state">
           <Icon name="subtitles" />
-          <strong>No dialogue extracted yet</strong>
-          <p>Upload a video or audio clip and click Extract subtitles to generate clean, editable subtitles.</p>
+          <strong>No subtitle cues yet</strong>
+          <p>Choose video or audio, then select “Generate subtitles from media” to create editable subtitles, or import existing captions.</p>
         </div>
       );
     }
     return (
-      <div className="subtitle-cue-list" onKeyDown={e => handleCueListKeyDown(e, { busy, ctrl })}>
+      <div id="subtitle-cue-list" className="subtitle-cue-list" onKeyDown={e => handleCueListKeyDown(e, { busy, ctrl })}>
         <div className="subtitle-cue-meta">
           <span>0 segments</span>
           <div className="subtitle-cue-meta-right">
@@ -681,7 +729,7 @@ export function SubtitleCueList({ ctrl, voice, onDeleteSegment, validation, onOp
         <div className="subtitle-empty-state">
           <Icon name="subtitles" />
           <strong>All subtitle cues were removed</strong>
-          <p>Use Undo to restore removed cues, or extract subtitles again.</p>
+          <p>Use Undo to restore removed cues, generate subtitles again, or import existing captions.</p>
         </div>
       </div>
     );
@@ -705,7 +753,7 @@ export function SubtitleCueList({ ctrl, voice, onDeleteSegment, validation, onOp
     if (typeof document !== 'undefined') document.getElementById('subtitle-tts-voice')?.focus?.();
   };
   return (
-    <div className="subtitle-cue-list" onKeyDown={e => handleCueListKeyDown(e, { busy, ctrl })}>
+    <div id="subtitle-cue-list" className="subtitle-cue-list" onKeyDown={e => handleCueListKeyDown(e, { busy, ctrl })}>
       <div className="subtitle-cue-meta">
         <span>
           {segments.length} {segments.length === 1 ? 'segment' : 'segments'}
@@ -1225,6 +1273,25 @@ export function VideoSubtitleWorkspace({
         break;
     }
   };
+  const eligibleVoiceSegments = useMemo(() => state.segments.filter(segment => Boolean(
+    (ctrl.useTranslation ? segment.translatedText : segment.text)?.trim()
+  )), [state.segments, ctrl.useTranslation]);
+  const readyVoiceCount = useMemo(() => eligibleVoiceSegments.filter(segment => (
+    Boolean(voice.segmentClips[segment.id]?.blob) && !voice.isClipStale(segment)
+  )).length, [eligibleVoiceSegments, voice.segmentClips, voice.isClipStale]);
+  const navigateDubbingStep = stepId => {
+    const targetId = stepId === 'media'
+      ? 'subtitle-video-input'
+      : stepId === 'transcript'
+      ? (state.segments.length ? 'subtitle-cue-list' : (state.videoFile ? 'subtitle-extract-btn' : 'subtitle-video-input'))
+      : stepId === 'narration'
+        ? 'subtitle-generate-voice-btn'
+        : (voice.combinedClip?.url ? 'subtitle-voice-output' : 'subtitle-export-project-btn');
+    const target = document.getElementById(targetId);
+    target?.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
+    const focusTarget = target?.querySelector?.('textarea, audio, button, input, select') || target;
+    focusTarget?.focus?.();
+  };
   return (
     <div className="workspace-panel subtitle-workspace" hidden={hidden}>
       <div className="workspace-notices">
@@ -1259,6 +1326,33 @@ export function VideoSubtitleWorkspace({
         onSelectModels={onSelectModels}
         onOpenTerminology={() => setTerminologyOpen(true)}
         terminologyCount={terminologyCtrl.counts.approved}
+      />
+      <DubbingWorkflowGuide
+        hasVideo={Boolean(state.videoFile || (state.jobId && state.videoFileName))}
+        isAudioOnly={Boolean(state.isAudioOnly)}
+        hasMediaJob={Boolean(state.jobId)}
+        segmentCount={state.segments.length}
+        eligibleVoiceCount={eligibleVoiceSegments.length}
+        readyVoiceCount={readyVoiceCount}
+        selectedCount={voice.selectedCount}
+        hasTranslation={state.hasTranslation}
+        canTranslate={ctrl.canTranslate}
+        targetLanguageLabel={ctrl.targetLanguageMeta?.shortLabel || 'the selected language'}
+        hasExportedDub={(ctrl.exportHistory || []).some(item => item.presetId === EXPORT_PRESET_IDS.VIDEO_DUBBED_MP4)}
+        canExport={voice.canExportDub}
+        unresolvedMismatchCount={voice.exportDurationMismatches?.unresolvedCount || 0}
+        audioMode={voice.dubAudioMode}
+        voiceBusy={voice.voiceBusy}
+        batchProgress={voice.batchProgress}
+        onReviewCues={() => navigateDubbingStep('transcript')}
+        onReviewNarration={() => navigateDubbingStep('narration')}
+        onSelectAll={voice.toggleSelectAll}
+        onGenerateNarration={() => void voice.generateSelectedVoices()}
+        onTranslate={() => void ctrl.translateNow()}
+        onLinkVideo={() => void ctrl.extractSubtitles()}
+        onReviewTiming={() => navigateDubbingStep('export')}
+        onOpenExport={() => setExportProjectOpen(true)}
+        onNavigate={navigateDubbingStep}
       />
       <div className="studio-grid subtitle-grid">
         <section className="subtitle-left-pane" aria-label="Video and controls">

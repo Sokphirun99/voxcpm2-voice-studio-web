@@ -641,6 +641,12 @@ function useSubtitleAsyncActions({ state, stateRef, setState, setBusyMeta, setAc
       ? live.detectedLanguage
       : live.options.sourceLanguage;
     const targetLanguage = normalizeTargetLanguageCode(live.translatedLanguage || live.options.targetLanguage);
+    if (!sourceLang || sourceLang === 'auto') {
+      const message = 'Choose the source language before re-translating this cue.';
+      setState(prev => ({ ...prev, status: { message, error: true } }));
+      onNotify?.({ kind: 'error', title: 'Translation unavailable', message });
+      return false;
+    }
     if (isSameSubtitleLanguage(sourceLang, targetLanguage)) {
       const msg = 'Choose a target language different from the source language.';
       setState(prev => ({ ...prev, status: { message: msg, error: true } }));
@@ -662,7 +668,7 @@ function useSubtitleAsyncActions({ state, stateRef, setState, setBusyMeta, setAc
         assertFeatureOfflineReady({ featureId: 'translation', models: health.models, isOnline });
         const res = await gateway.translateSegments({
           segments: [targetSeg],
-          sourceLanguage: (!sourceLang || sourceLang === 'auto') ? 'en' : sourceLang,
+          sourceLanguage: sourceLang,
           targetLanguage,
           terminology: toMediaTerminologyPayload(effectiveTermsRef?.current),
           signal,
@@ -1343,6 +1349,14 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
     }));
   }, []);
 
+  const applySubtitleStylePreset = useCallback(style => {
+    if (!style || typeof style !== 'object') return;
+    setState(prev => ({
+      ...prev,
+      options: { ...prev.options, subtitleStyle: { ...prev.options.subtitleStyle, ...style } },
+    }));
+  }, []);
+
   const updateSpeakerName = useCallback((speakerId, name) => {
     setState(prev => ({ ...prev, speakerNames: { ...prev.speakerNames, [speakerId]: name } }));
   }, []);
@@ -1771,9 +1785,12 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
     const mediaTerms = unresolved.length > 0 ? toMediaTerminologyPayload(terms) : null;
     if (unresolved.length > 0 && mediaTerms && gateway?.translateSegments && !current.busyAction) {
       try {
+        if (!sourceLang || sourceLang === 'auto') {
+          throw new Error('Choose the source language before re-translating cues.');
+        }
         const res = await gateway.translateSegments({
           segments: unresolved,
-          sourceLanguage: (!sourceLang || sourceLang === 'auto') ? 'en' : sourceLang,
+          sourceLanguage: sourceLang,
           targetLanguage: targetLang,
           terminology: mediaTerms,
         });
@@ -1849,6 +1866,7 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
     clearWorkspace,
     updateOption,
     updateSubtitleStyle,
+    applySubtitleStylePreset,
     updateSpeakerName,
     seekToSegment,
     seekToTime,

@@ -218,7 +218,7 @@ function SegmentGenerateButton({ index, isGenerating, isReady, disabled, onGener
   const title = isGenerating ? 'Generating audio…' : isReady ? 'Regenerate segment' : 'Generate segment';
   const ariaLabel = `${isReady ? 'Regenerate' : 'Generate'} segment #${index + 1} audio`;
   const isDisabled = disabled || isGenerating || !hasText;
-  const icon = isGenerating ? <Icon name="refresh" className="spinning" /> : (isReady ? <Icon name="refresh" /> : <Icon name="sparkles" />);
+  const icon = isGenerating ? <Icon name="refresh" className="spinning" /> : (isReady ? <Icon name="refresh" /> : <Icon name="waveform" />);
   const onClick = event => { event.stopPropagation(); onGenerate(); };
   return (
     <button type="button" className={`button icon-button segment-action-btn segment-generate-btn ${isGenerating ? 'is-busy' : ''}`}

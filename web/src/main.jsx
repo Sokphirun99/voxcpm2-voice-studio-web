@@ -46,7 +46,7 @@ function createStudioServices() {
   const logger = createConsoleLogger();
   const speechGateway = createGradioSpeechGateway({ logger });
   const audioMaster = createHttpAudioMaster({ logger });
-  const synthesisCache = createHttpSynthesisCache({ logger });
+  const synthesisCache = createHttpSynthesisCache({ logger, modelVersion: import.meta.env.VITE_VOXCPM_MODEL_VERSION || undefined });
   const localVoices = createLocalVoiceRepository({ logger });
   const remoteVoices = createHttpVoiceRepository({ logger });
   const localAnchors = createIndexedDbVoiceAnchorRepository({ logger });

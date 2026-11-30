@@ -2,22 +2,41 @@
  * @fileoverview Connected Character Library modal dialog for picking, creating, or resetting 1-person speaking characters.
  */
 
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useContext, useEffect, useRef, useState } from 'react';
 import { formatByteSize } from '../../domain/audioValidation.js';
-import { MAX_DESCRIPTION_LENGTH } from '../../domain/presets.js';
+import { DEFAULT_STEPS, MAX_DESCRIPTION_LENGTH, STYLE_MODES } from '../../domain/presets.js';
 import { MAX_VOICE_NAME_LENGTH } from '../../domain/voiceLibrary.js';
+import { StudioContext } from '../StudioContext.jsx';
 import { Icon } from './Icon.jsx';
+import '../styles/voiceLibrary.css';
 
 const CATEGORY_LABELS = { female: 'Female', male: 'Male', character: 'Character' };
+const PREVIEW_TEXT = {
+  km: 'សួស្តី។ នេះជាការសាកល្បងសំឡេងខ្លី។',
+  en: 'Hello. This is a short voice sample.',
+};
+const IDLE_PREVIEW = { voiceId: '', status: 'idle', language: '', url: '', message: '' };
 
 /**
  * Renders action buttons for one character entry row.
  * @param {object} props - Row action props.
  * @returns {React.ReactElement} Action buttons group.
  */
-function VoiceRowActions({ voice, isPinned, busy, onSelect, onDelete, onUnpin }) {
+function VoiceRowActions({ voice, isPinned, isFavorite, busy, preview, sampleLanguage, onPreview, onToggleFavorite, onSelect, onDelete, onUnpin }) {
+  const isGeneratingPreview = preview.voiceId === voice.id && preview.status === 'generating';
   return (
     <div className="library-row-actions">
+      <button type="button" className={`button subtle-button library-favorite${isFavorite ? ' is-favorite' : ''}`}
+        aria-pressed={isFavorite} aria-label={`${isFavorite ? 'Remove' : 'Add'} ${voice.name} ${isFavorite ? 'from' : 'to'} favorites`}
+        onClick={() => onToggleFavorite(voice.id)}>
+        <span aria-hidden="true">{isFavorite ? '★' : '☆'}</span>
+        <span>{isFavorite ? 'Favorited' : 'Favorite'}</span>
+      </button>
+      <button type="button" className="button subtle-button library-preview-button" disabled={busy || isGeneratingPreview}
+        aria-label={`${isGeneratingPreview ? 'Generating' : 'Preview'} ${voice.name} in ${sampleLanguage === 'km' ? 'Khmer' : 'English'}`}
+        onClick={() => void onPreview(voice)}>
+        {isGeneratingPreview ? 'Generating…' : preview.voiceId === voice.id && preview.status === 'ready' ? 'Generate again' : 'Preview voice'}
+      </button>
       <button type="button" className="button library-use" onClick={() => onSelect(voice)}
         aria-label={`Use ${voice.name}`}>Use character</button>
       {isPinned && (
@@ -38,8 +57,13 @@ function VoiceRowActions({ voice, isPinned, busy, onSelect, onDelete, onUnpin })
  * @param {{ voice: object, isPinned: boolean, busy: boolean, onSelect: (voice: object) => void, onDelete: (id: string) => void, onUnpin: (id: string) => void }} props - Row props.
  * @returns {React.ReactElement} List item element.
  */
-function VoiceRow({ voice, isPinned, isSelected, busy, onSelect, onDelete, onUnpin }) {
-  const metaParts = [voice.isBuiltIn ? 'Built-in' : 'Custom', CATEGORY_LABELS[voice.category], `ID: ${voice.id}`];
+function VoiceRow({ voice, isPinned, isSelected, isFavorite, busy, preview, sampleLanguage, onPreview, onToggleFavorite, onSelect, onDelete, onUnpin }) {
+  const styleLabel = voice.isBuiltIn ? `Speaking style: ${voice.role || 'Style not specified'}` : 'Custom speaking style';
+  const metaParts = [voice.isBuiltIn ? 'Built-in' : 'Custom', CATEGORY_LABELS[voice.category], styleLabel, `ID: ${voice.id}`];
+  const hasPreview = preview.voiceId === voice.id && preview.status === 'ready' && preview.url;
+  const previewProgress = preview.voiceId === voice.id && preview.status === 'generating';
+  const previewError = preview.voiceId === voice.id && preview.status === 'error' ? preview.message : '';
+  const activePreviewLanguage = preview.language || sampleLanguage;
   return (
     <li>
       <div>
@@ -50,8 +74,14 @@ function VoiceRow({ voice, isPinned, isSelected, busy, onSelect, onDelete, onUnp
         </div>
         <span className="library-meta">{metaParts.filter(Boolean).join(' · ')}</span>
         <p className="library-prompt">{voice.description}</p>
+        {previewProgress && <p className="library-preview-progress" role="status">Creating a short {activePreviewLanguage === 'km' ? 'Khmer' : 'English'} sample…</p>}
+        {hasPreview && <audio className="library-preview-audio" controls preload="metadata" src={preview.url}
+          aria-label={`${voice.name} ${activePreviewLanguage === 'km' ? 'Khmer' : 'English'} voice preview`} />}
+        {previewError && <p className="library-preview-error" role="alert">{previewError}</p>}
       </div>
-      <VoiceRowActions voice={voice} isPinned={isPinned} busy={busy} onSelect={onSelect} onDelete={onDelete} onUnpin={onUnpin} />
+      <VoiceRowActions voice={voice} isPinned={isPinned} isFavorite={isFavorite} busy={busy} preview={preview}
+        sampleLanguage={sampleLanguage} onPreview={onPreview} onToggleFavorite={onToggleFavorite}
+        onSelect={onSelect} onDelete={onDelete} onUnpin={onUnpin} />
     </li>
   );
 }
@@ -98,6 +128,7 @@ function VoiceAudioField({ audioFile, setAudioFile }) {
   return (
     <label>
       <span>Voice sample (optional)</span>
+      <span className="library-language-note">Only upload your own voice or a recording you have permission to use for voice synthesis.</span>
       <div className="save-file-picker">
         <input ref={fileInputRef} type="file" id="save-voice-audio" accept="audio/*"
           onChange={event => setAudioFile(event.currentTarget.files?.[0] || null)} />
@@ -200,7 +231,7 @@ export function SaveVoiceForm({ onSave, onCancel }) {
  */
 function LibraryHeader({ showSaveForm, onOpenSave, onCloseClick }) {
   const title = showSaveForm ? 'New character' : 'Character library';
-  const subtitle = showSaveForm ? 'Describe a voice or attach a 5–15s audio sample.' : 'Pick a character or create your own.';
+  const subtitle = showSaveForm ? 'Describe a voice or attach a 5–15s audio sample.' : 'Preview a character before you choose it.';
   return (
     <div className="library-header">
       <div>
@@ -254,6 +285,11 @@ function LibraryFilters({ filters, onFilterChange }) {
         options={[['', 'All characters'], ['saved', 'Custom characters'], ['builtin', 'Built-in characters']]} />
       <LibrarySelectField label="Category" id="library-category" name="category" value={filters.category} onChange={onFilterChange}
         options={[['', 'All categories'], ['female', 'Female'], ['male', 'Male'], ['character', 'Character']]} />
+      <LibrarySelectField label="Show" id="library-show" name="showFavorites" value={filters.showFavorites || ''} onChange={onFilterChange}
+        options={[[ '', 'All characters' ], ['favorites', 'Favorites only']]} />
+      <LibrarySelectField label="Preview language" id="library-preview-language" name="sampleLanguage" value={filters.sampleLanguage || 'km'} onChange={onFilterChange}
+        options={[[ 'km', 'Khmer' ], ['en', 'English']]} />
+      <p className="library-language-note">Previews use generated Khmer or English text and are not saved to your project.</p>
     </div>
   );
 }
@@ -310,17 +346,129 @@ function useLibraryDialogSync(dialog, open, openSaveForm, setShowSaveForm) {
 }
 
 /**
+ * Creates short, unsaved voice auditions through the existing VoxCPM2 synthesis service.
+ * Inputs: dialog state, saved voice anchors, selected preview language, and active TTS busy state.
+ * Outputs: `{ preview, previewVoice }` for the library rows.
+ * Side effects: runs local speech synthesis and manages one temporary browser audio URL.
+ * Failure modes: shows an inline error and leaves the selected character unchanged.
+ * @param {{ open: boolean, anchors: Record<string, object>, sampleLanguage: string, busy: boolean }} options - Preview context.
+ * @returns {{ preview: object, previewVoice: (voice: object) => Promise<void> }} Preview state/actions.
+ */
+function useCharacterPreview({ open, anchors, sampleLanguage, busy }) {
+  const { synthesizeSpeech, logger } = useContext(StudioContext) ?? {};
+  const [preview, setPreview] = useState(IDLE_PREVIEW);
+  const abortRef = useRef(null);
+  const objectUrlRef = useRef('');
+  const cachedReferencesRef = useRef(new Map());
+
+  const revokeCurrentUrl = useCallback(() => {
+    if (!objectUrlRef.current) return;
+    globalThis.URL?.revokeObjectURL?.(objectUrlRef.current);
+    objectUrlRef.current = '';
+  }, []);
+
+  const stopPreviewRequest = useCallback(() => {
+    abortRef.current?.abort();
+    abortRef.current = null;
+  }, []);
+
+  const resetPreview = useCallback(() => {
+    stopPreviewRequest();
+    revokeCurrentUrl();
+    setPreview(IDLE_PREVIEW);
+  }, [revokeCurrentUrl, stopPreviewRequest]);
+
+  useEffect(() => {
+    if (!open) resetPreview();
+  }, [open, resetPreview]);
+
+  useEffect(() => () => {
+    stopPreviewRequest();
+    revokeCurrentUrl();
+  }, [revokeCurrentUrl, stopPreviewRequest]);
+
+  const previewVoice = useCallback(async voice => {
+    if (!voice?.id || busy) return;
+    stopPreviewRequest();
+    revokeCurrentUrl();
+    const language = sampleLanguage === 'en' ? 'en' : 'km';
+    if (typeof synthesizeSpeech?.execute !== 'function') {
+      setPreview({
+        voiceId: voice.id,
+        status: 'error',
+        language,
+        url: '',
+        message: 'Speech synthesis is unavailable. Check that VoxCPM2 is ready, then try again.',
+      });
+      return;
+    }
+    const controller = new AbortController();
+    abortRef.current = controller;
+    const anchor = anchors?.[voice.id] || null;
+    const cachedReference = cachedReferencesRef.current.get(voice.id);
+    const cachedUpload = anchor && cachedReference?.updatedAt === (anchor.updatedAt ?? null)
+      ? cachedReference.fileData
+      : null;
+    setPreview({ voiceId: voice.id, status: 'generating', language, url: '', message: '' });
+    try {
+      const result = await synthesizeSpeech.execute({
+        script: PREVIEW_TEXT[language],
+        character: voice,
+        anchor,
+        cachedUpload,
+        guidance: 2,
+        steps: DEFAULT_STEPS,
+        seed: voice.defaultSeed ?? '',
+        autoFormatKhmer: true,
+        styleMode: STYLE_MODES.NATURAL,
+        customStyle: '',
+        denoiseReference: false,
+        masterAudio: true,
+        sourceLanguage: language,
+        signal: controller.signal,
+        onReferenceUploaded: fileData => {
+          if (anchor && fileData) cachedReferencesRef.current.set(voice.id, { updatedAt: anchor.updatedAt ?? null, fileData });
+        },
+      });
+      if (controller.signal.aborted) return;
+      const blob = result?.recording?.blob;
+      if (!(blob instanceof Blob) || blob.size === 0) throw new Error('The preview did not return playable audio.');
+      if (typeof globalThis.URL?.createObjectURL !== 'function') throw new Error('Audio preview is unavailable in this browser.');
+      const url = globalThis.URL.createObjectURL(blob);
+      objectUrlRef.current = url;
+      setPreview({ voiceId: voice.id, status: 'ready', language, url, message: '' });
+    } catch (error) {
+      if (controller.signal.aborted) return;
+      logger?.error?.('VoiceLibrary.previewVoice', error, { characterId: voice.id, language });
+      setPreview({
+        voiceId: voice.id,
+        status: 'error',
+        language,
+        url: '',
+        message: error?.message || 'Could not create a voice preview. Check that VoxCPM2 is ready, then try again.',
+      });
+    } finally {
+      if (abortRef.current === controller) abortRef.current = null;
+    }
+  }, [anchors, busy, sampleLanguage, synthesizeSpeech, logger, stopPreviewRequest, revokeCurrentUrl]);
+
+  return { preview, previewVoice };
+}
+
+/**
  * Renders the scrollable list of matching character rows inside the Character Library dialog.
  * @param {object} props - Scroll ref, matches, anchors, busy flag, and row callbacks.
  * @returns {React.ReactElement} Scrollable results list.
  */
-function LibraryResultsList({ scroller, matches, anchors, selectedCharacterId, busy, onSelectVoice, onDeleteCharacter, onUnpinAnchor }) {
+function LibraryResultsList({ scroller, matches, anchors, selectedCharacterId, favoriteIds, busy, preview, sampleLanguage, onPreviewVoice, onToggleFavorite, onSelectVoice, onDeleteCharacter, onUnpinAnchor }) {
   return (
     <div className="library-scroll" ref={scroller}>
       <ul className="library-results" id="library-results" aria-label="Available characters">
         {matches.map(voice => (
-          <VoiceRow voice={voice} key={voice.id} isPinned={Boolean(anchors?.[voice.id])} isSelected={voice.id === selectedCharacterId} busy={busy}
-            onSelect={onSelectVoice} onDelete={onDeleteCharacter} onUnpin={onUnpinAnchor} />
+          <VoiceRow voice={voice} key={voice.id} isPinned={Boolean(anchors?.[voice.id])} isSelected={voice.id === selectedCharacterId}
+            isFavorite={favoriteIds.includes(voice.id)} busy={busy} preview={preview} sampleLanguage={sampleLanguage}
+            onPreview={onPreviewVoice} onToggleFavorite={onToggleFavorite} onSelect={onSelectVoice}
+            onDelete={onDeleteCharacter} onUnpin={onUnpinAnchor} />
         ))}
       </ul>
     </div>
@@ -343,13 +491,19 @@ function applyLibraryFilterChange(event, updateFilter, scroller) {
  * @param {object} props - Library filters, list refs, anchors, busy state, and row callbacks.
  * @returns {React.ReactElement} Browse view fragment.
  */
-export function LibraryBrowseSection({ filters, scroller, matches, warning, storageStats, anchors, selectedCharacterId = '', busy, updateFilter, onSelectVoice, onDeleteCharacter, onUnpinAnchor }) {
+export function LibraryBrowseSection({ filters, scroller, matches, warning, storageStats, anchors, selectedCharacterId = '', favoriteIds = [], busy,
+  preview = IDLE_PREVIEW, updateFilter, onPreviewVoice, onToggleFavorite, onSelectVoice, onDeleteCharacter, onUnpinAnchor }) {
+  const visibleMatches = filters.showFavorites === 'favorites'
+    ? matches.filter(voice => favoriteIds.includes(voice.id))
+    : matches;
   return (
     <>
       <LibraryFilters filters={filters} onFilterChange={event => applyLibraryFilterChange(event, updateFilter, scroller)} />
-      <p className="library-count" id="library-status" role="status">{formatLibraryStatus(matches.length, warning, storageStats)}</p>
-      <LibraryResultsList scroller={scroller} matches={matches} anchors={anchors} selectedCharacterId={selectedCharacterId} busy={busy}
-        onSelectVoice={onSelectVoice} onDeleteCharacter={onDeleteCharacter} onUnpinAnchor={onUnpinAnchor} />
+      <p className="library-count" id="library-status" role="status">{formatLibraryStatus(visibleMatches.length, warning, storageStats)}</p>
+      <LibraryResultsList scroller={scroller} matches={visibleMatches} anchors={anchors} selectedCharacterId={selectedCharacterId}
+        favoriteIds={favoriteIds} busy={busy} preview={preview} sampleLanguage={filters.sampleLanguage || 'km'}
+        onPreviewVoice={onPreviewVoice} onToggleFavorite={onToggleFavorite} onSelectVoice={onSelectVoice}
+        onDeleteCharacter={onDeleteCharacter} onUnpinAnchor={onUnpinAnchor} />
     </>
   );
 }
@@ -368,6 +522,12 @@ export function VoiceLibrary({ open, openSaveForm, busy, library, anchors, onSel
   const scroller = useRef(null);
   const [showSaveForm, setShowSaveForm] = useState(Boolean(openSaveForm));
   const { matches, warning, storageStats, refreshStats, filters, updateFilter } = library;
+  const { preview, previewVoice } = useCharacterPreview({
+    open,
+    anchors,
+    sampleLanguage: filters.sampleLanguage || 'km',
+    busy,
+  });
   useLibraryDialogSync(dialog, open, openSaveForm, setShowSaveForm);
   useEffect(() => { if (open) refreshStats?.(); }, [open, refreshStats]);
   const handleSaveCharacter = input => onCreateCharacter(input).then(() => setShowSaveForm(false));
@@ -379,7 +539,8 @@ export function VoiceLibrary({ open, openSaveForm, busy, library, anchors, onSel
         <SaveVoiceForm onSave={handleSaveCharacter} onCancel={() => setShowSaveForm(false)} />
       ) : (
         <LibraryBrowseSection filters={filters} scroller={scroller} matches={matches} warning={warning}
-          storageStats={storageStats} anchors={anchors} busy={busy} updateFilter={updateFilter}
+          storageStats={storageStats} anchors={anchors} busy={busy} favoriteIds={library.favoriteIds || []}
+          preview={preview} onPreviewVoice={previewVoice} onToggleFavorite={library.toggleFavorite || (() => {})} updateFilter={updateFilter}
           onSelectVoice={onSelectVoice} onDeleteCharacter={onDeleteCharacter} onUnpinAnchor={onUnpinAnchor} />
       )}
     </dialog>

@@ -282,6 +282,22 @@ const ICON_PATHS = {
       <path d="M4 12C4 13.6569 7.58172 15 12 15C16.4183 15 20 13.6569 20 12" />
     </g>
   ),
+  // Iconoir: menu
+  menu: (
+    <g {...STROKE_STYLE}>
+      <path d="M3 6H21" />
+      <path d="M3 12H21" />
+      <path d="M3 18H21" />
+    </g>
+  ),
+  // Iconoir: filter-list
+  filter: (
+    <g {...STROKE_STYLE}>
+      <path d="M3 6H21" />
+      <path d="M6 12H18" />
+      <path d="M10 18H14" />
+    </g>
+  ),
   // Iconoir: stack / layers (Batch Jobs)
   layers: (
     <g {...STROKE_STYLE}>
@@ -291,6 +307,10 @@ const ICON_PATHS = {
     </g>
   ),
 };
+
+// Aliases for call sites that use the older warning / circle-alert names.
+ICON_PATHS.warning = ICON_PATHS.alert_circle;
+ICON_PATHS.circle_alert = ICON_PATHS.alert_circle;
 
 /**
  * Renders a crisp decorative inline Iconoir SVG icon.

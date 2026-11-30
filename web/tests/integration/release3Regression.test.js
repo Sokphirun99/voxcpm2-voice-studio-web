@@ -529,6 +529,7 @@ test('R3-10 end-to-end Release 3 validation: Khmer/multilingual import, edit, al
     const actionsRef = { current: null };
     let subtitleCtrl = null;
     let voiceCtrl = null;
+    let reloadTerminology;
 
     function WorkspaceHarness() {
       const effectiveTermsRef = React.useRef([]);
@@ -542,6 +543,7 @@ test('R3-10 end-to-end Release 3 validation: Khmer/multilingual import, edit, al
         speechLanguage: subtitleCtrl.state.options.sourceLanguage,
       });
       effectiveTermsRef.current = terminologyCtrl.effectiveTerms;
+      reloadTerminology = terminologyCtrl.reload;
       voiceCtrl = useSubtitleVoiceover({
         segments: subtitleCtrl.state.segments,
         useTranslation: subtitleCtrl.useTranslation,
@@ -635,6 +637,7 @@ test('R3-10 end-to-end Release 3 validation: Khmer/multilingual import, edit, al
     assert.equal(subtitleCtrl.state.segments.length, 3);
 
     // Criterion 2 & 4: Terminology spelling check, voiceover generation, translation preserves takes, and mismatch/overlap remedies
+    await act(async () => { await reloadTerminology(); });
     await act(async () => { subtitleCtrl.applySpellingTerminology(); });
     assert.match(subtitleCtrl.state.segments[0].text, /អេស៊ីអិល/);
 

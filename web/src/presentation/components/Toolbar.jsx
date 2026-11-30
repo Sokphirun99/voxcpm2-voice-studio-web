@@ -15,7 +15,7 @@ function GenerateButton({ busy, generateDisabled, shortcut }) {
   return (
     <button type="submit" className={btnClass} id="generate" form="speech-form"
       disabled={generateDisabled} aria-busy={busy || undefined} title={`Generate speech (${shortcut})`}>
-      {busy ? <Blocks size={GENERATE_SPINNER_SIZE_PX} className="generate-spinner" /> : <Icon name="sparkles" />}
+      {busy ? <Blocks size={GENERATE_SPINNER_SIZE_PX} className="generate-spinner" /> : <Icon name="waveform" />}
       <span id="generate-label">{busy ? 'Generating…' : 'Generate speech'}</span>
     </button>
   );

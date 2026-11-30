@@ -5,7 +5,7 @@
 import { ensureAudioWavBlob } from '../domain/wavCodec.js';
 import { StorageUnavailableError, buildStorageApiUrl, requestStorageJson } from './httpStorageClient.js';
 
-const CACHE_VERSION = 1;
+const CACHE_VERSION = 2;
 
 const SHA256_INIT = new Uint32Array([
   0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
@@ -141,6 +141,7 @@ async function computeSynthesisCacheKey(spec) {
   const anchorSha256 = await resolveAnchorDigest(spec.anchor);
   const canonical = JSON.stringify({
     v: CACHE_VERSION,
+    modelVersion: spec.modelVersion,
     text: spec.text,
     characterId: spec.characterId,
     instruction: spec.instruction || '',
@@ -203,9 +204,9 @@ async function storeCachedEntry({ baseUrl, fetchImpl, key, blob, meta, logger })
  * @param {{ baseUrl?: string, fetchImpl?: typeof fetch, logger?: object }} [deps] - Cache adapter deps.
  * @returns {object} Synthesis cache port.
  */
-export function createHttpSynthesisCache({ baseUrl = '/api/v1', fetchImpl = globalThis.fetch, logger } = {}) {
+export function createHttpSynthesisCache({ baseUrl = '/api/v1', fetchImpl = globalThis.fetch, logger, modelVersion = 'VoxCPM2' } = {}) {
   return {
-    computeKey: computeSynthesisCacheKey,
+    computeKey: spec => computeSynthesisCacheKey({ ...spec, modelVersion }),
     getCachedAudio: (key, { signal } = {}) => fetchCachedEntry({ baseUrl, fetchImpl, key, signal, logger }),
     putCachedAudio: (key, blob, meta = {}) => storeCachedEntry({ baseUrl, fetchImpl, key, blob, meta, logger }),
   };

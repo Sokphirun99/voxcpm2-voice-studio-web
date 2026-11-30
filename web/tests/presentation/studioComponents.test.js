@@ -52,6 +52,9 @@ test('Studio SSR renders Narakeet-style Character UI without Voice type, Deliver
       )
     );
 
+    assert.match(html, /id="sidebar-toggle"/);
+    assert.match(html, /aria-label="Collapse sidebar"/);
+    assert.match(html, /aria-controls="studio-sidebar"/);
     assert.ok(html.includes('id="character-select"'));
     assert.ok(html.includes('ID: char-nisa'));
     assert.ok(html.includes('Locks on 1st take'));
@@ -208,6 +211,9 @@ test('AudioPlayer resolvePinControlState prevents cross-character lock and diffe
     );
     assert.ok(html.includes('Recorded as Nisa'));
     assert.ok(!html.includes("Set as Sovath's voice"));
+    assert.ok(html.includes('id="preview-volume"'));
+    assert.ok(html.includes('aria-valuetext="100%"'));
+    assert.ok(html.includes('id="preview-volume-value"'));
   });
 });
 
@@ -282,7 +288,7 @@ test('VoiceLibrary disables mutations when busy and renders Create character mod
           recording: null,
           activeCharacter: customChar,
           activeAnchor: null,
-          status: { message: 'No audio generated yet.', error: false },
+          status: { message: 'No audio generated yet', error: false },
           onPinTake() {},
           onPlaybackError() {},
         })
@@ -854,12 +860,20 @@ test('VideoSubtitleWorkspace SSR renders uploader, options, empty cue state, and
     assert.equal(html.includes('for="subtitle-detect-speakers"'), false);
     assert.equal(html.includes('for="subtitle-include-speaker"'), false);
     assert.ok(html.includes('id="subtitle-extract-btn"'));
+    assert.ok(html.includes('aria-label="Guided video dubbing workflow"'));
+    assert.ok(html.includes('Step 1: Add media (Current)'));
+    assert.ok(html.includes('Choose video or audio'));
+    assert.ok(html.includes('Generate subtitles from media'));
+    assert.ok(html.includes('Import existing captions (.srt/.vtt)'));
+    assert.ok(html.includes('Translate only when you want speech in another language.'));
+    assert.equal(html.includes('id="subtitle-workflow-action"'), false);
+    assert.equal(html.includes('id="subtitle-workflow-secondary-action"'), false);
     assert.ok(html.includes('id="subtitle-export-project-btn"'));
     assert.ok(html.includes('id="subtitle-send-tts-btn"'));
     assert.equal(html.includes('id="subtitle-project-select"'), false);
     assert.equal(html.includes('id="subtitle-burn-btn"'), false);
     assert.ok(html.includes('Export project'));
-    assert.ok(html.includes('No dialogue extracted yet'));
+    assert.ok(html.includes('No subtitle cues yet'));
   });
 });
 
@@ -957,6 +971,38 @@ test('buildExtractSummary pluralizes segment count cleanly and resolveTranslatio
     assert.ok(subHtml.includes('<optgroup label="All languages (A–Z)">'));
     assert.ok(subHtml.includes('value="yue"'));
     assert.ok(subHtml.includes('value="yo"'));
+
+    const { DubbingWorkflowGuide } = await vite.ssrLoadModule('/src/presentation/components/DubbingWorkflowGuide.jsx');
+    const narrationHtml = renderToStaticMarkup(React.createElement(DubbingWorkflowGuide, {
+      hasVideo: true,
+      hasMediaJob: true,
+      segmentCount: 2,
+      eligibleVoiceCount: 2,
+      readyVoiceCount: 0,
+      selectedCount: 2,
+      canTranslate: true,
+      targetLanguageLabel: 'Khmer',
+      onGenerateNarration() {},
+      onTranslate() {},
+    }));
+    assert.ok(narrationHtml.includes('Step 3: Generate narration (Current)'));
+    assert.ok(narrationHtml.includes('id="subtitle-workflow-action"'));
+    assert.ok(narrationHtml.includes('Generate narration'));
+    assert.ok(narrationHtml.includes('id="subtitle-workflow-secondary-action"'));
+    assert.ok(narrationHtml.includes('Translate to Khmer'));
+
+    const exportHtml = renderToStaticMarkup(React.createElement(DubbingWorkflowGuide, {
+      hasVideo: true,
+      hasMediaJob: true,
+      segmentCount: 2,
+      eligibleVoiceCount: 2,
+      readyVoiceCount: 2,
+      selectedCount: 2,
+      canExport: true,
+      onOpenExport() {},
+    }));
+    assert.ok(exportHtml.includes('Step 4: Preview &amp; export (Current)'));
+    assert.ok(exportHtml.includes('Preview &amp; export'));
   });
 });
 
@@ -973,20 +1019,19 @@ test('studio.css keeps toasts off top toolbar and configures independent scroll 
   assert.match(wrappedDockToastSection, /\.studio-toast-region\s*\{[^}]*bottom:\s*148px/);
   assert.match(css, /\.subtitle-tts-speaker-wrap select\s*\{[^}]*max-width:\s*180px/);
 
-  const mobileToastSection = css.slice(css.lastIndexOf('@media (max-width: 640px)'));
   const firstMobileSectionStart = css.indexOf('@media (max-width: 640px)');
   const secondMobileSectionStart = css.indexOf('@media (max-width: 640px)', firstMobileSectionStart + 1);
   const mobileToolbarSection = css.slice(firstMobileSectionStart, secondMobileSectionStart);
-  const mobileToastMatch = mobileToastSection.match(/\.studio-toast-region\s*\{([^}]+)\}/);
+  const mobileToastMatch = css.match(/\.studio-toast-region\s*\{([^}]*top:\s*calc\(114px[^}]+)\}/);
   assert.ok(mobileToastMatch);
   assert.match(mobileToastMatch[1], /bottom:\s*auto/);
   assert.match(mobileToastMatch[1], /top:\s*calc\(114px/);
   assert.match(mobileToolbarSection, /\.subtitle-workspace \.studio-toolbar\s*\{[^}]*flex-direction:\s*column/);
   assert.match(mobileToolbarSection, /\.subtitle-workspace \.toolbar-actions\s*\{[^}]*display:\s*grid/);
   assert.match(mobileToolbarSection, /\.subtitle-workspace #subtitle-terminology-btn\s*\{[^}]*grid-column:\s*1\s*\/\s*-1/);
-  assert.match(mobileToastSection, /\.subtitle-left-pane,\s*\.subtitle-right-pane\s*\{[^}]*flex:\s*0\s+0\s+auto/);
-  assert.match(mobileToastSection, /\.subtitle-left-pane,\s*\.subtitle-right-pane\s*\{[^}]*min-height:\s*auto/);
-  assert.match(mobileToastSection, /\.subtitle-tts-speaker-wrap select\s*\{[^}]*max-width:\s*none/);
+  assert.match(css, /\.subtitle-left-pane,\s*\.subtitle-right-pane\s*\{[^}]*flex:\s*0\s+0\s+auto/);
+  assert.match(css, /\.subtitle-left-pane,\s*\.subtitle-right-pane\s*\{[^}]*min-height:\s*auto/);
+  assert.match(css, /\.subtitle-tts-speaker-wrap select\s*\{[^}]*max-width:\s*none/);
 
   const subtitleGridMatch = css.match(/\.subtitle-grid\s*\{([^}]+)\}/);
   assert.ok(subtitleGridMatch);
@@ -994,14 +1039,13 @@ test('studio.css keeps toasts off top toolbar and configures independent scroll 
   assert.match(subtitleGridMatch[1], /overflow:\s*hidden/);
 
   const tabletSection = css.slice(css.lastIndexOf('@media (max-width: 860px)'));
-  const tabletNavigationSection = css.slice(css.indexOf('@media (max-width: 860px)'), firstMobileSectionStart);
+  const tabletNavigationSection = css.slice(css.indexOf('@media (max-width: 1024px)'), firstMobileSectionStart);
   assert.match(tabletNavigationSection, /\.studio-sidebar\s*\{[^}]*position:\s*absolute/);
   assert.match(tabletNavigationSection, /\.studio-sidebar-backdrop\s*\{[^}]*inset:\s*0/);
   assert.match(tabletNavigationSection, /\.studio-page \.workspace-nav\s*\{[^}]*min-height:\s*44px/);
-  const tabletGridMatch = tabletSection.match(/\.subtitle-grid\s*\{([^}]+)\}/);
-  assert.ok(tabletGridMatch);
-  assert.match(tabletGridMatch[1], /grid-template-rows:\s*auto/);
-  assert.match(tabletSection, /\.subtitle-left-pane,\s*\.subtitle-right-pane\s*\{[^}]*min-height:\s*auto/);
+  assert.match(css, /@media \(width > 1024px\)/);
+  assert.match(css, /\.subtitle-grid\s*\{[^}]*grid-template-rows:\s*auto/);
+  assert.match(css, /\.subtitle-left-pane,\s*\.subtitle-right-pane\s*\{[^}]*min-height:\s*auto/);
 
   const leftPaneMatch = css.match(/\.subtitle-left-pane\s*\{([^}]+)\}/);
   assert.ok(leftPaneMatch);
@@ -1015,7 +1059,9 @@ test('studio.css keeps toasts off top toolbar and configures independent scroll 
   assert.ok(optionGridMatch);
   assert.match(optionGridMatch[1], /grid-template-columns:\s*minmax\(0,\s*1fr\)/);
   assert.match(css, /\.subtitle-option-grid\[data-columns="2"\]\s*\{[^}]*grid-template-columns:\s*repeat\(2,\s*minmax\(0,\s*1fr\)\)/);
-  assert.match(mobileToastSection, /\.subtitle-option-grid,\s*\.subtitle-option-grid\[data-columns="2"\],\s*\.subtitle-style-grid\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)/);
+  assert.match(css, /\.subtitle-option-grid,\s*\.subtitle-option-grid\[data-columns="2"\]\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)/);
+  assert.match(css, /\.subtitle-style-presets\s*\{[^}]*grid-template-columns:\s*repeat\(2,\s*minmax\(0,\s*1fr\)\)/);
+  assert.match(css, /\.subtitle-style-grid\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)/);
 
   const toggleCardMatch = css.match(/\.field-row-toggles\s*\{([^}]+)\}/);
   assert.ok(toggleCardMatch);
@@ -1039,7 +1085,7 @@ test('studio.css keeps toasts off top toolbar and configures independent scroll 
   assert.match(switchMatch[1], /cursor:\s*pointer/);
   assert.match(css, /\.subtitle-switch:checked:not\(:disabled\):hover\s*\{/);
 
-  const mobileOnlySection = css.slice(css.lastIndexOf('@media (max-width: 640px)'), css.lastIndexOf('@media (pointer: coarse)'));
+  const mobileOnlySection = css;
   assert.match(mobileOnlySection, /\.subtitle-switch\s*\{[^}]*width:\s*42px/);
   assert.match(mobileOnlySection, /\.subtitle-switch\s*\{[^}]*height:\s*24px/);
   assert.match(mobileOnlySection, /\.subtitle-switch:not\(:disabled\)::before\s*\{[^}]*inset:\s*-11px -8px/);

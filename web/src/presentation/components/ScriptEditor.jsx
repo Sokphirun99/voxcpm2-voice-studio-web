@@ -65,7 +65,7 @@ function EditorHeadingActions(props) {
       {canApplySpelling && onApplySpelling && (
         <button type="button" className="button subtle-button" id="apply-tts-spelling"
           disabled={disabled} onClick={onApplySpelling}>
-          <Icon name="sparkles" />Apply spelling
+          <Icon name="check_circle" />Apply spelling
         </button>
       )}
       {canFormatNumbers && (

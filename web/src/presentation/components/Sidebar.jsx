@@ -72,7 +72,7 @@ export function Sidebar({
         <div className="brand">
           <span className="brand-mark"><Icon name="waveform" /></span>
           <span className="brand-label">Voice Studio</span>
-          <button type="button" className="button sidebar-close" aria-label="Close sidebar" title="Close sidebar" onClick={onClose}>×</button>
+          <button type="button" className="button sidebar-close" aria-label="Close sidebar" title="Close sidebar" onClick={onClose}><Icon name="xmark" /></button>
         </div>
       </header>
       <nav className="studio-nav" aria-label="Workspace">
