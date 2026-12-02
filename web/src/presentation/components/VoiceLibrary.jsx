@@ -74,7 +74,7 @@ function VoiceRowActions({ voice, isPinned, isFavorite, busy, preview, sampleLan
           <p>
             {pendingAction === 'delete'
               ? `Delete ${voice.name} and remove any saved reference audio? Project references are checked first.`
-              : `Clear ${voice.name}'s saved voice lock or reference audio? The profile remains, but future generations may sound different.`}
+              : `Clear ${voice.name}'s saved voice lock or reference audio? The profile remains, future generations may sound different, and existing generated audio and project records are preserved.`}
           </p>
           {actionError && <p className="library-preview-error" role="alert">{actionError}</p>}
           <div className="library-action-confirm-buttons">

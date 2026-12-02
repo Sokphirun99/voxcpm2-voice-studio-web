@@ -112,6 +112,27 @@ async function resetCharacterVoice(characterId, ctx) {
   });
 }
 
+function findCurrentVoiceProfileProjectReference(id, ctx) {
+  const snapshots = ctx.getCurrentProjectSnapshots?.() ?? [];
+  if (!Array.isArray(snapshots)) {
+    throw new Error('The current editor project snapshots could not be verified.');
+  }
+  for (const snapshot of snapshots) {
+    if (snapshot == null) continue;
+    if (typeof snapshot !== 'object' || Array.isArray(snapshot)) {
+      throw new Error('The current editor project snapshots could not be verified.');
+    }
+    if (!projectReferencesVoiceProfile(snapshot, id)) continue;
+    return {
+      id: snapshot.id || '',
+      title: snapshot.title || snapshot.name || 'Current project',
+      current: true,
+      unsaved: !snapshot.id,
+    };
+  }
+  return null;
+}
+
 async function pinCurrentTakeForCharacter(recordingArg, ctx) {
   const { activeCharacter, anchorApi, uploadedRefsRef, rerolledIdsRef, logger } = ctx;
   const rec = recordingArg || ctx.synthesis?.recording;
@@ -179,16 +200,8 @@ async function unpinDeletedAnchor(id, label, ctx, reportStatus) {
 }
 
 async function findVoiceProfileProjectReference(id, ctx) {
-  const currentSnapshots = ctx.getCurrentProjectSnapshots?.() || [];
-  for (const snapshot of currentSnapshots) {
-    if (!projectReferencesVoiceProfile(snapshot, id)) continue;
-    return {
-      id: snapshot.id || '',
-      title: snapshot.title || snapshot.name || 'Current project',
-      current: true,
-      unsaved: !snapshot.id,
-    };
-  }
+  const currentReference = findCurrentVoiceProfileProjectReference(id, ctx);
+  if (currentReference) return currentReference;
   if (typeof ctx.findVoiceProjectReference !== 'function') {
     throw new Error('Project storage is unavailable, so voice references cannot be verified.');
   }
@@ -202,6 +215,10 @@ async function deleteCharacterWithAnchor(id, ctx) {
   let reference;
   try {
     reference = await findVoiceProfileProjectReference(id, ctx);
+    if (!reference) {
+      // The editor snapshot is read again after storage verification, immediately before deletion.
+      reference = findCurrentVoiceProfileProjectReference(id, ctx);
+    }
   } catch (error) {
     ctx.logger?.error?.('useCharacterActions.handleDeleteCharacter.referenceCheck', error, { id });
     reportStatus({
@@ -216,6 +233,8 @@ async function deleteCharacterWithAnchor(id, ctx) {
       ? (reference.unsaved ? 'current unsaved project' : 'current open project')
       : reference.recoverableDraft
         ? 'recoverable local draft'
+        : reference.localOnly
+          ? 'local-only project'
         : 'saved or recoverable project';
     reportStatus({
       message: `Cannot delete ${label}: the ${stateLabel} ${projectLabel} uses this voice. Remove or replace that voice assignment first.`,
@@ -271,17 +290,61 @@ function selectCharacterAction(character, fromLibrary, ctx) {
  * @returns {object} Action handler bundle.
  */
 export function createCharacterActionHandlers(ctx) {
+  const mutationLockRef = ctx.mutationLockRef || { active: 0, verifying: false };
+  const withMutationLock = (action, exclusive = false) => async (...args) => {
+    if (exclusive && ctx.canVerifyProjectReferences) {
+      try {
+        if (!ctx.canVerifyProjectReferences()) {
+          resolveStatusReporter(ctx)({
+            message: 'Finish active generation or project processing before verifying voice references for deletion.',
+            error: true,
+          });
+          return false;
+        }
+      } catch (error) {
+        ctx.logger?.error?.('useCharacterActions.handleDeleteCharacter.referenceCheck', error);
+        resolveStatusReporter(ctx)({
+          message: 'Could not confirm that project processing is idle. Nothing was deleted; try again when it is safe.',
+          error: true,
+        });
+        return false;
+      }
+    }
+    if (mutationLockRef.verifying || (exclusive && mutationLockRef.active > 0)) {
+      resolveStatusReporter(ctx)({
+        message: 'A voice profile change is in progress. Wait for it to finish, then try again.',
+        error: true,
+      });
+      return false;
+    }
+    if (exclusive) {
+      mutationLockRef.verifying = true;
+      ctx.onMutationLockChange?.(true);
+    } else {
+      mutationLockRef.active += 1;
+    }
+    try {
+      return await action(...args);
+    } finally {
+      if (exclusive) {
+        mutationLockRef.verifying = false;
+        ctx.onMutationLockChange?.(false);
+      } else {
+        mutationLockRef.active = Math.max(0, mutationLockRef.active - 1);
+      }
+    }
+  };
   return {
     uploadedRefsRef: ctx.uploadedRefsRef,
     rerolledIdsRef: ctx.rerolledIdsRef,
     setCachedUpload: (characterId, fileData) => setCachedUploadEntry(ctx.uploadedRefsRef, characterId, fileData),
     handleSelectCharacter: (character, opts = null) => selectCharacterAction(character, Boolean(opts?.fromLibrary), ctx),
-    handleUploadSample: (file, characterId = ctx.activeCharacter?.id) => uploadSampleForCharacter(file, characterId, ctx),
-    handleResetVoice: (characterId = ctx.activeCharacter?.id) => resetCharacterVoice(characterId, ctx),
-    handlePinCurrentTake: recording => pinCurrentTakeForCharacter(recording, ctx),
-    handleUpdateAnchor: (characterId, patch) => updateCharacterAnchorAction(characterId, patch, ctx),
-    handleCreateCharacter: input => createCharacterWithAnchor(input, ctx),
-    handleDeleteCharacter: id => deleteCharacterWithAnchor(id, ctx),
+    handleUploadSample: withMutationLock((file, characterId = ctx.activeCharacter?.id) => uploadSampleForCharacter(file, characterId, ctx)),
+    handleResetVoice: withMutationLock((characterId = ctx.activeCharacter?.id) => resetCharacterVoice(characterId, ctx)),
+    handlePinCurrentTake: withMutationLock(recording => pinCurrentTakeForCharacter(recording, ctx)),
+    handleUpdateAnchor: withMutationLock((characterId, patch) => updateCharacterAnchorAction(characterId, patch, ctx)),
+    handleCreateCharacter: withMutationLock(input => createCharacterWithAnchor(input, ctx)),
+    handleDeleteCharacter: withMutationLock(id => deleteCharacterWithAnchor(id, ctx), true),
   };
 }
 
@@ -298,11 +361,13 @@ export function useCharacterActions(params) {
   const { lockReferenceAudio, logger, voiceProjectReference } = useStudioServices();
   const uploadedRefsRef = useRef({});
   const rerolledIdsRef = useRef(new Set());
+  const mutationLockRef = useRef({ active: 0, verifying: false });
   return createCharacterActionHandlers({
     ...params,
     lockReferenceAudio,
     logger,
     findVoiceProjectReference: voiceProjectReference?.execute,
+    mutationLockRef,
     uploadedRefsRef,
     rerolledIdsRef,
   });

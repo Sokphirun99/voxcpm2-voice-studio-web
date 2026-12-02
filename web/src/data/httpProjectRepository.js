@@ -184,6 +184,148 @@ async function listProjectsFromRepo(ctx, query = {}) {
   }
 }
 
+function readProjectReferenceLocalInventory(ctx) {
+  if (!ctx.storage || typeof ctx.storage.getItem !== 'function') {
+    throw new Error('Local project storage is unavailable, so local-only projects cannot be verified.');
+  }
+
+  let raw;
+  try {
+    raw = ctx.storage.getItem(PROJECTS_STORAGE_KEY);
+  } catch (error) {
+    throw new Error('Local project storage could not be read for reference verification.', { cause: error });
+  }
+  if (raw !== null && typeof raw !== 'string') {
+    throw new Error('Local project storage returned an invalid project inventory.');
+  }
+
+  let persisted = {};
+  if (raw) {
+    try {
+      persisted = JSON.parse(raw);
+    } catch (error) {
+      throw new Error('Local project storage contains an unreadable project inventory.', { cause: error });
+    }
+    if (!persisted || typeof persisted !== 'object' || Array.isArray(persisted)) {
+      throw new Error('Local project storage returned an invalid project inventory.');
+    }
+  }
+
+  const projects = { ...persisted };
+  for (const [id, project] of ctx.localCache) projects[id] = project;
+  for (const [id, project] of Object.entries(projects)) {
+    if (!project || typeof project !== 'object' || Array.isArray(project) || project.id !== id) {
+      throw new Error('Local project storage contains an invalid project record.');
+    }
+  }
+
+  const localOnlyProjects = Object.values(projects).filter(project => project.localOnly === true);
+  for (const project of localOnlyProjects) {
+    if (!project.payload || typeof project.payload !== 'object' || Array.isArray(project.payload)) {
+      throw new Error('A local-only project snapshot is incomplete and cannot be checked safely.');
+    }
+  }
+  return {
+    raw,
+    projects: localOnlyProjects,
+    fingerprint: JSON.stringify(localOnlyProjects.slice().sort((a, b) => a.id.localeCompare(b.id))),
+  };
+}
+
+function assertCompleteProjectSnapshot(project, expectedId) {
+  if (!project || typeof project !== 'object' || Array.isArray(project) || project.id !== expectedId) {
+    throw new Error(`Project storage could not verify the snapshot for ${expectedId}.`);
+  }
+  const hasPayload = project.payload && typeof project.payload === 'object' && !Array.isArray(project.payload);
+  const hasSettings = project.settings && typeof project.settings === 'object' && !Array.isArray(project.settings);
+  const hasSegments = Array.isArray(project.segments);
+  if (!hasPayload && !hasSettings && !hasSegments) {
+    throw new Error(`Project storage returned an incomplete snapshot for ${expectedId}.`);
+  }
+  return project;
+}
+
+async function getProjectForReferenceVerification(ctx, id) {
+  const url = buildStorageApiUrl(ctx.baseUrl, `/projects/${encodeURIComponent(id)}?includeDeleted=true`);
+  const { data } = await requestStorageJson({ fetchImpl: ctx.fetchImpl, url });
+  return assertCompleteProjectSnapshot(data?.project, id);
+}
+
+async function loadProjectReferenceInventory(ctx) {
+  const localInventory = readProjectReferenceLocalInventory(ctx);
+  const remoteSummaries = [];
+  const seenIds = new Set();
+  let offset = 0;
+  let expectedTotal = null;
+
+  while (true) {
+    const params = new URLSearchParams({
+      limit: String(MAX_PAGE_LIMIT),
+      offset: String(offset),
+      includeDeleted: 'true',
+    });
+    const url = buildStorageApiUrl(ctx.baseUrl, `/projects?${params}`);
+    const { data, meta } = await requestStorageJson({ fetchImpl: ctx.fetchImpl, url });
+    if (!Array.isArray(data?.items)) {
+      throw new Error('Project storage returned an incomplete project inventory.');
+    }
+    if (!Number.isSafeInteger(meta?.total) || meta.total < 0
+      || meta.offset !== offset || meta.limit !== MAX_PAGE_LIMIT
+      || typeof meta.hasMore !== 'boolean') {
+      throw new Error('Project storage did not provide verifiable project pagination metadata.');
+    }
+    if (expectedTotal === null) expectedTotal = meta.total;
+    if (meta.total !== expectedTotal) {
+      throw new Error('Project inventory changed while reference verification was in progress.');
+    }
+    if (offset > meta.total || data.items.length > MAX_PAGE_LIMIT
+      || offset + data.items.length > meta.total) {
+      throw new Error('Project storage returned inconsistent project pagination.');
+    }
+    const expectedPageLength = Math.min(MAX_PAGE_LIMIT, meta.total - offset);
+    if (data.items.length !== expectedPageLength
+      || meta.hasMore !== (offset + data.items.length < meta.total)) {
+      throw new Error('Project storage returned an incomplete project page.');
+    }
+    for (const summary of data.items) {
+      if (typeof summary?.id !== 'string' || !summary.id.trim() || seenIds.has(summary.id)) {
+        throw new Error('Project storage returned an invalid or duplicate project summary.');
+      }
+      seenIds.add(summary.id);
+      remoteSummaries.push(summary);
+    }
+    if (!meta.hasMore) break;
+    const nextOffset = offset + data.items.length;
+    if (nextOffset <= offset) {
+      throw new Error('Project storage did not advance project pagination.');
+    }
+    offset = nextOffset;
+  }
+
+  for (const project of localInventory.projects) {
+    if (seenIds.has(project.id)) {
+      throw new Error(`Project storage returned a conflicting local-only project (${project.id}).`);
+    }
+    seenIds.add(project.id);
+  }
+
+  const remoteSnapshots = [];
+  for (let index = 0; index < remoteSummaries.length; index += 8) {
+    const batch = remoteSummaries.slice(index, index + 8);
+    const snapshots = await Promise.all(batch.map(summary => (
+      getProjectForReferenceVerification(ctx, summary.id)
+    )));
+    remoteSnapshots.push(...snapshots);
+  }
+
+  const finalLocalInventory = readProjectReferenceLocalInventory(ctx);
+  if (finalLocalInventory.raw !== localInventory.raw
+    || finalLocalInventory.fingerprint !== localInventory.fingerprint) {
+    throw new Error('Local project inventory changed during reference verification.');
+  }
+  return [...remoteSnapshots, ...localInventory.projects];
+}
+
 function cacheProjectLocally(ctx, project) {
   ctx.localCache.set(project.id, project);
   const map = readLocalProjectMap(ctx.storage, ctx.localCache, ctx.logger);
@@ -409,7 +551,7 @@ async function deleteProjectFromRepo(ctx, id, options = {}) {
  * Creates a project repository backed by `/api/v1/projects` with a localStorage fallback
  * when the Docker storage container is temporarily offline.
  * Inputs: `{ baseUrl, fetchImpl, storage, logger }`.
- * Outputs: `{ listProjects, getProject, saveProject, createProject, duplicateProject, restoreProject, deleteProject }`.
+ * Outputs include normal offline browsing plus a strict, complete voice-reference inventory.
  * Side effects: persists projects to localStorage on offline fallback; logs structured details.
  * Failure modes: logs errors without swallowing silently; surfaces storage failures to callers.
  * @param {{ baseUrl?: string, fetchImpl?: typeof fetch, storage?: Storage, logger?: object }} [deps] - Repository deps.
@@ -427,6 +569,7 @@ export function createHttpProjectRepository({
   return {
     listProjects: query => listProjectsFromRepo(ctx, query),
     getProject: (id, options) => getProjectFromRepo(ctx, id, options),
+    loadProjectReferenceInventory: () => loadProjectReferenceInventory(ctx),
     saveProject: (projectOrId, snapshotOrOptions, maybeOptions) =>
       saveProjectToRepo(ctx, projectOrId, snapshotOrOptions, maybeOptions),
     createProject: project => createProjectInRepo(ctx, project),

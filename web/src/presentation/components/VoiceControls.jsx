@@ -86,6 +86,7 @@ function UploadedTranscriptMatch({ anchor, disabled, transcriptRef, onUpdateAnch
  */
 function CharacterVoiceActions({ hasAnchor, disabled, onUploadSample, onResetVoice }) {
   const fileInput = useRef(null);
+  const [confirmReset, setConfirmReset] = useState(false);
   return (
     <div className="character-actions-row">
       <input ref={fileInput} id="reference-audio-input" type="file" accept="audio/*" hidden
@@ -101,9 +102,20 @@ function CharacterVoiceActions({ hasAnchor, disabled, onUploadSample, onResetVoi
       </button>
       {hasAnchor && (
         <button type="button" className="button subtle-button seed-helper-button" id="reset-character-voice"
-          disabled={disabled} onClick={onResetVoice}>
+          disabled={disabled || confirmReset} onClick={() => setConfirmReset(true)}>
           Reset voice
         </button>
+      )}
+      {hasAnchor && confirmReset && (
+        <div className="library-action-confirm" role="group" aria-label="Confirm reset voice">
+          <p>Clear this saved voice lock or reference audio? Future generations may sound different. Existing generated audio and project records are preserved.</p>
+          <div className="library-action-confirm-buttons">
+            <button type="button" className="button subtle-button" disabled={disabled}
+              onClick={() => setConfirmReset(false)}>Cancel</button>
+            <button type="button" className="button subtle-button library-confirm-destructive" disabled={disabled}
+              onClick={() => { setConfirmReset(false); onResetVoice(); }}>Confirm reset</button>
+          </div>
+        </div>
       )}
     </div>
   );

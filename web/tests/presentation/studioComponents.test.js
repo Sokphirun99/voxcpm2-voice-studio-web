@@ -676,7 +676,10 @@ test('character actions handle onUpdateAnchor errors, prevent false delete succe
     let projectReference = null;
     let currentProjectSnapshots = [];
     let projectLookupShouldThrow = false;
+    let injectEditorReferenceAfterLookup = false;
+    let projectLookupGate = null;
     let deleteAttempts = 0;
+    const mutationLockStates = [];
 
     const ctx = {
       activeCharacter: customChar,
@@ -710,8 +713,14 @@ test('character actions handle onUpdateAnchor errors, prevent false delete succe
       onCharacterSelected: id => selectedIds.push(id),
       onCloseLibrary: () => {},
       getCurrentProjectSnapshots: () => currentProjectSnapshots,
+      onMutationLockChange: state => mutationLockStates.push(state),
       findVoiceProjectReference: async () => {
+        if (projectLookupGate) await projectLookupGate;
         if (projectLookupShouldThrow) throw new Error('Project storage is unavailable.');
+        if (injectEditorReferenceAfterLookup) {
+          currentProjectSnapshots = [{ id: 'new-editor-ref', title: 'Changed during check', payload: { voiceId: customChar.id } }];
+          injectEditorReferenceAfterLookup = false;
+        }
         return projectReference;
       },
     };
@@ -755,6 +764,27 @@ test('character actions handle onUpdateAnchor errors, prevent false delete succe
     assert.equal(deleteAttempts, 0);
     assert.match(statuses.at(-1).message, /Nothing was deleted/);
     projectLookupShouldThrow = false;
+
+    // The editor is checked again after saved-project verification, immediately before delete.
+    currentProjectSnapshots = [];
+    injectEditorReferenceAfterLookup = true;
+    await handlers.handleDeleteCharacter(customChar.id);
+    assert.equal(deleteAttempts, 0);
+    assert.match(statuses.at(-1).message, /current open project “Changed during check” uses this voice/);
+    currentProjectSnapshots = [];
+
+    // Conflicting profile mutations are rejected while reference verification is in flight.
+    let finishProjectLookup;
+    projectLookupGate = new Promise(resolve => { finishProjectLookup = resolve; });
+    const deleteInFlight = handlers.handleDeleteCharacter(customChar.id);
+    await Promise.resolve();
+    assert.equal(await handlers.handleResetVoice(customChar.id), false);
+    assert.deepEqual(unpinnedIds, []);
+    finishProjectLookup();
+    projectLookupGate = null;
+    await deleteInFlight;
+    assert.equal(mutationLockStates.includes(true), true);
+    assert.equal(mutationLockStates.at(-1), false);
 
     // 3. Delete failure in localStorage must NOT unpin IndexedDB, switch character, or report success
     await handlers.handleDeleteCharacter(customChar.id);

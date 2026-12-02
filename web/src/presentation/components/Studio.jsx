@@ -143,12 +143,13 @@ function selectWorkspace(id, setActiveWorkspace, ttsRef) {
   if (id === 'tts') ttsRef.current?.focusScript?.();
 }
 
-function useSharedCharacterCatalog({ ttsRef, subtitlesRef, onNotify, onUnlockSound }) {
+function useSharedCharacterCatalog({ ttsRef, subtitlesRef, onNotify, onUnlockSound, canVerifyProjectReferences }) {
   const library = useVoiceLibrary();
   const anchorApi = useVoiceAnchors();
   const [selectedCharacterId, setSelectedCharacterId] = useState(DEFAULT_CHARACTER_ID);
   const [lockedSeeds, setLockedSeeds] = useState({});
   const [actionStatus, setActionStatus] = useState(null);
+  const [mutationBusy, setMutationBusy] = useState(false);
 
   const activeCharacter = useMemo(
     () => findCharacterById(library.allVoices, selectedCharacterId),
@@ -169,13 +170,15 @@ function useSharedCharacterCatalog({ ttsRef, subtitlesRef, onNotify, onUnlockSou
     },
     onNotify,
     onUnlockSound,
+    onMutationLockChange: setMutationBusy,
+    canVerifyProjectReferences,
     getCurrentProjectSnapshots: () => [
       ttsRef.current?.getCurrentProjectSnapshot?.(),
       subtitlesRef.current?.getCurrentProjectSnapshot?.(),
     ],
   });
 
-  return { library, anchorApi, activeCharacter, activeAnchor, lockedSeeds, setLockedSeeds, actions, actionStatus };
+  return { library, anchorApi, activeCharacter, activeAnchor, lockedSeeds, setLockedSeeds, actions, actionStatus, mutationBusy };
 }
 
 async function resolveProjectSnapshot(project, repo, logger) {
@@ -697,8 +700,14 @@ export function Studio() {
     subtitlesRef,
     onNotify: notifications.notify,
     onUnlockSound: notifications.unlockSound,
+    canVerifyProjectReferences: () => (
+      !ttsState.busy
+      && !subtitleState.busy
+      && productionJobs.summary.active === 0
+      && !projectTransitionPending
+    ),
   });
-  const voiceManagementBusy = Boolean(ttsState.busy || subtitleState.busy || productionJobs.summary.active > 0);
+  const voiceManagementBusy = Boolean(catalog.mutationBusy || ttsState.busy || subtitleState.busy || productionJobs.summary.active > 0);
   const canAutoReload = !ttsState.libraryOpen && !ttsState.busy && !ttsState.hasScript && !subtitleState.busy && !subtitleState.hasVideo && !(productionJobs.summary.active > 0);
   const versionCheck = useAppVersionCheck({ canAutoReload });
   const ttsNotices = <WorkspaceNotices engineMeta={engineMeta} refreshEngine={refreshEngine} versionCheck={versionCheck} />;
@@ -776,7 +785,7 @@ export function Studio() {
           </button>
         </div>
       </header>
-      <main className="studio-workspace" inert={projectTransitionPending} aria-busy={projectTransitionPending}>
+      <main className="studio-workspace" inert={projectTransitionPending || catalog.mutationBusy} aria-busy={projectTransitionPending || catalog.mutationBusy}>
         <HomeWorkspace
           hidden={activeWorkspace !== 'home'}
           projects={recentProjects.projects}

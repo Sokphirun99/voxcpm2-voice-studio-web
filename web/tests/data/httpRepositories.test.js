@@ -169,6 +169,140 @@ test('createHttpProjectRepository forwards recoverable-project queries for compl
   ]);
 });
 
+test('strict voice-reference inventory rejects offline storage without breaking cached offline browsing', async () => {
+  const offlineProject = {
+    id: 'local-offline',
+    title: 'Offline draft',
+    kind: 'tts',
+    payload: { voiceId: 'char-pisey' },
+    localOnly: true,
+    deletedAt: null,
+  };
+  const storage = createMemoryStorage();
+  storage.setItem('voxcpm.projects.v1', JSON.stringify({ [offlineProject.id]: offlineProject }));
+  const repository = createHttpProjectRepository({
+    storage,
+    fetchImpl: async () => { throw new TypeError('network offline'); },
+  });
+
+  assert.equal((await repository.listProjects()).items[0].id, offlineProject.id);
+  await assert.rejects(repository.loadProjectReferenceInventory(), /Backend voice storage is unreachable/);
+});
+
+test('strict voice-reference inventory requires readable local storage and rejects incomplete local caches', async () => {
+  const withoutStorage = createHttpProjectRepository({ storage: null, fetchImpl: async () => { throw new Error('should not fetch'); } });
+  await assert.rejects(withoutStorage.loadProjectReferenceInventory(), /Local project storage is unavailable/);
+
+  const corruptStorage = createMemoryStorage();
+  corruptStorage.setItem('voxcpm.projects.v1', '{not-json');
+  const repository = createHttpProjectRepository({
+    storage: corruptStorage,
+    fetchImpl: async () => { throw new Error('should not fetch'); },
+  });
+  await assert.rejects(repository.loadProjectReferenceInventory(), /unreadable project inventory/);
+});
+
+test('strict voice-reference inventory validates mixed server and local-only pagination', async () => {
+  const remoteIds = Array.from({ length: 201 }, (_, index) => (
+    `10000000-0000-4000-8000-${String(index + 1).padStart(12, '0')}`
+  ));
+  const remoteSummaries = remoteIds.map(id => ({ id, title: `Project ${id}` }));
+  const localOnly = [
+    {
+      id: 'local-only-active',
+      title: 'Offline TTS',
+      payload: { voiceId: 'char-other' },
+      localOnly: true,
+      deletedAt: null,
+    },
+    {
+      id: 'local-only-deleted',
+      title: 'Deleted offline subtitle',
+      payload: { segments: [{ characterId: 'char-pisey' }] },
+      localOnly: true,
+      deletedAt: '2026-12-01T00:00:00.000Z',
+    },
+  ];
+  const storage = createMemoryStorage();
+  storage.setItem('voxcpm.projects.v1', JSON.stringify(Object.fromEntries(localOnly.map(project => [project.id, project]))));
+  const pageOffsets = [];
+  const detailIds = [];
+  const repository = createHttpProjectRepository({
+    storage,
+    fetchImpl: async rawUrl => {
+      const url = new URL(rawUrl, 'http://voice-studio.test');
+      if (url.pathname === '/api/v1/projects') {
+        const offset = Number(url.searchParams.get('offset'));
+        pageOffsets.push(offset);
+        const items = remoteSummaries.slice(offset, offset + 200);
+        return new Response(JSON.stringify({
+          data: { items },
+          error: null,
+          meta: { total: remoteSummaries.length, limit: 200, offset, hasMore: offset + items.length < remoteSummaries.length },
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      const id = decodeURIComponent(url.pathname.split('/').at(-1));
+      detailIds.push(id);
+      return new Response(JSON.stringify({
+        data: {
+          project: {
+            id,
+            title: `Project ${id}`,
+            deletedAt: id === remoteIds[200] ? '2026-12-01T00:00:00.000Z' : null,
+            payload: { voiceId: id === remoteIds[200] ? 'char-pisey' : 'char-other' },
+          },
+        },
+        error: null,
+        meta: {},
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    },
+  });
+
+  const inventory = await repository.loadProjectReferenceInventory();
+  assert.equal(inventory.length, 203);
+  assert.deepEqual(pageOffsets, [0, 200]);
+  assert.equal(detailIds.length, 201);
+  assert.equal(inventory.some(project => project.id === 'local-only-active'), true);
+  assert.equal(inventory.some(project => project.id === 'local-only-deleted'), true);
+  assert.equal(inventory.find(project => project.id === remoteIds[200]).deletedAt !== null, true);
+});
+
+test('strict voice-reference inventory fails closed on misleading pagination and detail verification failures', async () => {
+  const storage = createMemoryStorage();
+  const paginationRepository = createHttpProjectRepository({
+    storage,
+    fetchImpl: async () => new Response(JSON.stringify({
+      data: { items: [{ id: 'project-1' }] },
+      error: null,
+      meta: { total: 2, limit: 200, offset: 0, hasMore: false },
+    }), { status: 200, headers: { 'Content-Type': 'application/json' } }),
+  });
+  await assert.rejects(paginationRepository.loadProjectReferenceInventory(), /incomplete project page/);
+
+  const cached = {
+    id: 'project-1',
+    title: 'Cached offline project',
+    payload: { voiceId: 'char-pisey' },
+    localOnly: false,
+  };
+  storage.setItem('voxcpm.projects.v1', JSON.stringify({ [cached.id]: cached }));
+  const detailFailureRepository = createHttpProjectRepository({
+    storage,
+    fetchImpl: async rawUrl => {
+      const url = new URL(rawUrl, 'http://voice-studio.test');
+      if (url.pathname === '/api/v1/projects') {
+        return new Response(JSON.stringify({
+          data: { items: [{ id: cached.id }] },
+          error: null,
+          meta: { total: 1, limit: 200, offset: 0, hasMore: false },
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      throw new TypeError('network lost after listing');
+    },
+  });
+  await assert.rejects(detailFailureRepository.loadProjectReferenceInventory(), /Backend voice storage is unreachable/);
+});
+
 test('createDockerVoiceAnchorRepository normalizes legacy octet-stream MIME and retries failed migrations', async () => {
   const localMap = new Map([
     ['char-nisa', {

@@ -535,9 +535,16 @@ test('mounted Studio auto-locks takes and shares profile selection between My Vo
     });
     assert.equal(advancedOutput.hasAttribute('hidden'), false);
 
-    // Reset voice unpins anchor and reverts card to Locks on 1st take
+    // Advanced TTS reset requires confirmation and preserves generated audio.
     await act(async () => {
       container.querySelector('#reset-character-voice').dispatchEvent({ type: 'click', bubbles: true });
+    });
+    const resetConfirmation = container.querySelector('.library-action-confirm');
+    assert.ok(resetConfirmation);
+    assert.match(resetConfirmation.textContent, /future generations may sound different/i);
+    assert.match(resetConfirmation.textContent, /generated audio and project records are preserved/i);
+    await act(async () => {
+      resetConfirmation.querySelector('.library-confirm-destructive').dispatchEvent({ type: 'click', bubbles: true });
       await new Promise(r => setTimeout(r, 15));
     });
     assert.equal(anchorMap.has(CHAR_NISA.id), false);

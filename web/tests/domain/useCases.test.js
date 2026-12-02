@@ -362,23 +362,17 @@ test('voiceLibrary use cases create, list, and delete custom characters via Voic
   assert.equal(remaining.length, 0);
 });
 
-test('voice project reference lookup scans paginated and recoverable project snapshots', async () => {
-  const listCalls = [];
-  const getCalls = [];
-  const records = {
-    first: { id: 'first', title: 'No match', deletedAt: null, payload: { voiceId: 'char-other' } },
-    second: { id: 'second', title: 'Recoverable dub', deletedAt: '2026-12-01T00:00:00.000Z', payload: { settings: { voiceId: 'char-pisey' } } },
-  };
+test('voice project reference lookup scans the strict inventory including soft-deleted snapshots', async () => {
+  const inventoryCalls = [];
   const useCase = createVoiceProjectReferenceUseCase({
     projectRepository: {
-      async listProjects(query) {
-        listCalls.push(query);
-        if (query.offset === 0) return { items: [{ id: 'first' }], total: 2, hasMore: true };
-        return { items: [{ id: 'second' }], total: 2, hasMore: false };
-      },
-      async getProject(id, options) {
-        getCalls.push({ id, options });
-        return records[id];
+      async loadProjectReferenceInventory() {
+        inventoryCalls.push(true);
+        return [
+          { id: 'first', title: 'No match', deletedAt: null, payload: { voiceId: 'char-other' } },
+          { id: 'second', title: 'Recoverable dub', deletedAt: '2026-12-01T00:00:00.000Z', payload: { settings: { voiceId: 'char-pisey' } } },
+          { id: 'local-project', title: 'Offline dub', localOnly: true, payload: { voiceId: 'char-other' } },
+        ];
       },
     },
   });
@@ -388,19 +382,35 @@ test('voice project reference lookup scans paginated and recoverable project sna
     title: 'Recoverable dub',
     deletedAt: '2026-12-01T00:00:00.000Z',
   });
-  assert.deepEqual(listCalls.map(({ offset, includeDeleted }) => ({ offset, includeDeleted })), [
-    { offset: 0, includeDeleted: true },
-    { offset: 1, includeDeleted: true },
-  ]);
-  assert.ok(getCalls.every(call => call.options.includeDeleted));
+  assert.equal(inventoryCalls.length, 1);
   assert.equal(await useCase.execute('char-missing'), null);
+});
+
+test('voice project reference lookup identifies local-only project references', async () => {
+  const useCase = createVoiceProjectReferenceUseCase({
+    projectRepository: {
+      async loadProjectReferenceInventory() {
+        return [{
+          id: 'local-offline',
+          title: 'Offline voice draft',
+          localOnly: true,
+          payload: { settings: { characterId: 'char-pisey' } },
+        }];
+      },
+    },
+  });
+  assert.deepEqual(await useCase.execute('char-pisey'), {
+    id: 'local-offline',
+    title: 'Offline voice draft',
+    deletedAt: null,
+    localOnly: true,
+  });
 });
 
 test('voice project reference lookup blocks deletion for an otherwise unlisted local recovery draft', async () => {
   const useCase = createVoiceProjectReferenceUseCase({
     projectRepository: {
-      async listProjects() { throw new Error('A matching local draft should be checked first.'); },
-      async getProject() { return null; },
+      async loadProjectReferenceInventory() { throw new Error('A matching local draft should be checked first.'); },
     },
     listRecoverableDrafts: async () => [{
       projectId: null,
@@ -416,24 +426,34 @@ test('voice project reference lookup blocks deletion for an otherwise unlisted l
   });
 });
 
-test('voice project reference lookup rejects incomplete pagination instead of permitting unsafe deletion', async () => {
+test('voice project reference lookup rejects a missing strict inventory instead of permitting unsafe deletion', async () => {
   const useCase = createVoiceProjectReferenceUseCase({
     projectRepository: {
-      async listProjects() { return { items: [], total: 1, hasMore: true }; },
-      async getProject() { return null; },
+      async loadProjectReferenceInventory() { return { items: [], total: 1, hasMore: true }; },
     },
   });
-  await assert.rejects(() => useCase.execute('char-pisey'), /empty page with more projects remaining/);
+  await assert.rejects(() => useCase.execute('char-pisey'), /incomplete project inventory/);
 });
 
-test('voice project reference lookup fails closed when a listed project snapshot cannot be loaded', async () => {
+test('voice project reference lookup fails closed when inventory verification fails', async () => {
   const useCase = createVoiceProjectReferenceUseCase({
     projectRepository: {
-      async listProjects() { return { items: [{ id: 'missing-snapshot' }], total: 1, hasMore: false }; },
-      async getProject() { return null; },
+      async loadProjectReferenceInventory() { throw new Error('storage offline'); },
     },
   });
-  await assert.rejects(() => useCase.execute('char-pisey'), /could not verify every project snapshot/);
+  await assert.rejects(() => useCase.execute('char-pisey'), /storage offline/);
+});
+
+test('voice project reference lookup fails closed for duplicate or incomplete inventory snapshots', async () => {
+  for (const inventory of [
+    [{ id: 'same', payload: {} }, { id: 'same', payload: {} }],
+    [{ id: 'no-payload' }],
+  ]) {
+    const useCase = createVoiceProjectReferenceUseCase({
+      projectRepository: { async loadProjectReferenceInventory() { return inventory; } },
+    });
+    await assert.rejects(() => useCase.execute('char-pisey'), /invalid or duplicate|incomplete project snapshot/);
+  }
 });
 
 test('voiceAnchor use cases validate, pin, update, load, and unpin character anchors', async () => {

@@ -688,21 +688,18 @@ export function createVoiceLibraryUseCases({ voiceRepository, remoteRepository =
   };
 }
 
-const VOICE_REFERENCE_PROJECT_PAGE_SIZE = 200;
-const VOICE_REFERENCE_LOOKUP_CONCURRENCY = 8;
-
 /**
  * Creates a fail-closed lookup for saved and recoverable project references to a voice profile.
- * Inputs: `{ projectRepository }`.
+ * Inputs: `{ projectRepository, listRecoverableDrafts }`.
  * Outputs: `{ execute(voiceId) }`, returning the first referencing project or `null`.
- * Side effects: lists project summaries and fetches full snapshots for reference inspection.
- * Failure modes: propagates list/get errors and rejects incomplete pagination so callers can
- * preserve the profile rather than risk orphaning a project reference.
- * @param {{ projectRepository: import('./ports.js').ProjectRepositoryPort }} deps - Project repository.
+ * Side effects: loads a strict complete inventory of saved, soft-deleted, and local-only projects.
+ * Failure modes: propagates storage or inventory errors so callers preserve the profile rather
+ * than risk orphaning a project reference.
+ * @param {{ projectRepository: import('./ports.js').ProjectRepositoryPort, listRecoverableDrafts?: Function }} deps - Dependencies.
  * @returns {{ execute: (voiceId: string) => Promise<object|null> }} Reference lookup use case.
  */
 export function createVoiceProjectReferenceUseCase({ projectRepository, listRecoverableDrafts = async () => [] }) {
-  assertPort(projectRepository, 'projectRepository', ['listProjects', 'getProject']);
+  assertPort(projectRepository, 'projectRepository', ['loadProjectReferenceInventory']);
   if (typeof listRecoverableDrafts !== 'function') {
     throw new TypeError('listRecoverableDrafts must be a function.');
   }
@@ -725,63 +722,36 @@ export function createVoiceProjectReferenceUseCase({ projectRepository, listReco
           };
         }
       }
-      let offset = 0;
-      while (true) {
-        const page = await projectRepository.listProjects({
-          limit: VOICE_REFERENCE_PROJECT_PAGE_SIZE,
-          offset,
-          includeDeleted: true,
-        });
-        if (!page || !Array.isArray(page.items)) {
-          throw new Error('Project storage returned an incomplete project list.');
-        }
-        if (typeof page.hasMore !== 'boolean') {
-          throw new Error('Project storage did not confirm whether the project list is complete.');
-        }
-        if (!Number.isSafeInteger(page.total) || page.total < 0) {
-          throw new Error('Project storage returned an invalid project count.');
-        }
-        if (!page.hasMore && offset + page.items.length !== page.total) {
-          throw new Error('Project storage returned an incomplete project page.');
-        }
-        if (page.hasMore && offset + page.items.length >= page.total) {
-          throw new Error('Project storage returned inconsistent project pagination.');
-        }
-        if (page.items.some(project => typeof project?.id !== 'string' || !project.id)) {
-          throw new Error('Project storage returned an invalid project summary.');
-        }
-        const summaries = page.items;
-        for (let index = 0; index < summaries.length; index += VOICE_REFERENCE_LOOKUP_CONCURRENCY) {
-          const batch = summaries.slice(index, index + VOICE_REFERENCE_LOOKUP_CONCURRENCY);
-          const projects = await Promise.all(batch.map(summary => (
-            projectRepository.getProject(summary.id, { includeDeleted: true })
-          )));
-          if (projects.some((project, projectIndex) => (
-            !project || typeof project !== 'object' || Array.isArray(project)
-            || (project.id && project.id !== batch[projectIndex].id)
-          ))) {
-            throw new Error('Project storage could not verify every project snapshot.');
-          }
-          const matchIndex = projects.findIndex(project => projectReferencesVoiceProfile(project, voiceId));
-          if (matchIndex >= 0) {
-            const project = projects[matchIndex];
-            return {
-              id: project.id || batch[matchIndex].id,
-              title: project.title || project.name || 'Untitled project',
-              deletedAt: project.deletedAt || null,
-            };
-          }
-        }
-        if (!page.hasMore) return null;
-        if (summaries.length === 0) {
-          throw new Error('Project storage returned an empty page with more projects remaining.');
-        }
-        const nextOffset = offset + page.items.length;
-        if (nextOffset <= offset) {
-          throw new Error('Project storage did not advance project pagination.');
-        }
-        offset = nextOffset;
+      const projects = await projectRepository.loadProjectReferenceInventory();
+      if (!Array.isArray(projects)) {
+        throw new Error('Project storage returned an incomplete project inventory.');
       }
+      const seenProjectIds = new Set();
+      for (const project of projects) {
+        if (!project || typeof project !== 'object' || Array.isArray(project)
+          || typeof project.id !== 'string' || !project.id.trim()
+          || seenProjectIds.has(project.id)) {
+          throw new Error('Project storage returned an invalid or duplicate project snapshot.');
+        }
+        seenProjectIds.add(project.id);
+        const hasSnapshotContent = (
+          (project.payload && typeof project.payload === 'object' && !Array.isArray(project.payload))
+          || (project.settings && typeof project.settings === 'object' && !Array.isArray(project.settings))
+          || Array.isArray(project.segments)
+        );
+        if (!hasSnapshotContent) {
+          throw new Error('Project storage returned an incomplete project snapshot.');
+        }
+        if (projectReferencesVoiceProfile(project, voiceId)) {
+          return {
+            id: project.id,
+            title: project.title || project.name || 'Untitled project',
+            deletedAt: project.deletedAt || null,
+            ...(project.localOnly === true ? { localOnly: true } : {}),
+          };
+        }
+      }
+      return null;
     },
   };
 }
