@@ -1073,6 +1073,11 @@ function useTextToSpeechWorkspace({ shared, hidden, actionsRef, externalScript: 
         || recovery.showDraftBanner
       ),
       hasPersistableWork: () => Boolean(projectIdRef.current || scriptValueRef.current.trim() || segmentsRef.current.length),
+      getCurrentProjectSnapshot: () => (
+        projectIdRef.current || scriptValueRef.current.trim() || segmentsRef.current.length
+          ? currentProjectSnapshot
+          : null
+      ),
       preserveRecoverableDraftForNewProject: recovery.preserveDraftForNewProject,
       resetForNewProject: () => {
         if (synthesis.busy || synthesis.regeneratingChunk) return false;
@@ -1290,11 +1295,12 @@ export function TextToSpeechWorkspace({ shared, notices, hidden = false, actions
         }}
         onPlaybackError={() => ctrl.synthesis.setStatus({ message: 'Could not play this audio in the browser. You can still download the WAV.', error: true })} />
       <VoiceLibrary open={state.libraryModal.open} openSaveForm={state.libraryModal.openForm}
-        busy={ctrl.synthesis.busy} library={state.library} anchors={state.anchorApi.anchors}
+        busy={shared.voiceManagementBusy ?? ctrl.synthesis.busy} library={state.library} anchors={state.anchorApi.anchors}
+        actionStatus={shared.actionStatus}
         onSelectVoice={voice => ctrl.actions.handleSelectCharacter(voice)}
         onCreateCharacter={input => ctrl.actions.handleCreateCharacter(input)}
-        onDeleteCharacter={id => void ctrl.actions.handleDeleteCharacter(id)}
-        onUnpinAnchor={id => void ctrl.actions.handleResetVoice(id)}
+        onDeleteCharacter={id => ctrl.actions.handleDeleteCharacter(id)}
+        onUnpinAnchor={id => ctrl.actions.handleResetVoice(id)}
         onClose={() => state.setLibraryModal({ open: false, openForm: false })} />
       <TerminologyManagerModal
         open={state.terminologyModalOpen}

@@ -19,7 +19,7 @@ import { Icon } from './Icon.jsx';
 import { PronunciationRulesControl } from './PronunciationRulesControl.jsx';
 
 /**
- * Renders the Character dropdown grouped by category alongside a New-character button.
+ * Renders the voice profile dropdown grouped by category alongside a create-profile button.
  * @param {{ characters: Array<object>, anchors: Record<string, object>, selectedId: string, onSelectId: (id: string) => void, onNewCharacter: () => void }} props - Selector props.
  * @returns {React.ReactElement} Character selector field.
  */
@@ -28,10 +28,10 @@ function CharacterSelector({ characters, anchors, selectedId, onSelectId, onNewC
   return (
     <div className="character-selector-block">
       <div className="field-label-row">
-        <label className="field-label" htmlFor="character-select">Character</label>
+        <label className="field-label" htmlFor="character-select">Voice profile</label>
         <button type="button" className="button subtle-button save-voice-trigger" id="new-character-button"
           hidden={!showNewCharacter} onClick={onNewCharacter}>
-            + New character
+            + New voice profile
         </button>
       </div>
       <div className="select-field">

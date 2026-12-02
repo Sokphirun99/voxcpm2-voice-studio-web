@@ -24,6 +24,8 @@ export function createMemoryStorage(store = fallbackMemoryStore) {
     setItem: (key, val) => store.set(key, String(val)),
     removeItem: key => store.delete(key),
     clear: () => store.clear(),
+    key: index => Array.from(store.keys())[index] ?? null,
+    get length() { return store.size; },
   };
 }
 
@@ -194,6 +196,66 @@ export function getProjectDraft({ projectId = null, workspace = 'tts', storage: 
   } catch (error) {
     logger?.error?.('projectRecoveryStorage.getDraftFailed', error, { key });
     return null;
+  }
+}
+
+function resolveEnumerableStorage(storageOpt) {
+  const store = storageOpt === undefined ? globalThis.localStorage : storageOpt;
+  if (!store || typeof store.getItem !== 'function' || typeof store.key !== 'function') {
+    throw new Error('Project draft storage cannot be enumerated safely.');
+  }
+  return store;
+}
+
+/**
+ * Lists every persisted recovery draft so integrity checks can include drafts not currently open.
+ * Inputs: `{ storage, logger }`.
+ * Outputs: all validated project draft records stored under the recovery key prefix.
+ * Side effects: reads Web Storage.
+ * Failure modes: throws if storage cannot be enumerated, changes during the scan, or contains a
+ * malformed draft; callers must treat an unverifiable result as unsafe to delete.
+ * @param {object} [params] - Storage options.
+ * @returns {Array<object>} Recoverable draft records.
+ */
+export function listProjectDrafts({ storage: storageOpt, logger } = {}) {
+  let store;
+  try {
+    store = resolveEnumerableStorage(storageOpt);
+    const length = store.length;
+    if (!Number.isSafeInteger(length) || length < 0) {
+      throw new Error('Project draft storage returned an invalid entry count.');
+    }
+    const keys = [];
+    for (let index = 0; index < length; index += 1) {
+      const key = store.key(index);
+      if (typeof key !== 'string') throw new Error('Project draft storage changed during enumeration.');
+      keys.push(key);
+    }
+    const entries = [];
+    for (const key of keys) {
+      if (!key.startsWith(PROJECT_DRAFT_KEY_PREFIX)) continue;
+      const raw = store.getItem(key);
+      if (typeof raw !== 'string') throw new Error('A recoverable project draft changed during verification.');
+      let parsed;
+      try {
+        parsed = JSON.parse(raw);
+      } catch (error) {
+        throw new Error('A recoverable project draft could not be read.', { cause: error });
+      }
+      try {
+        entries.push({ key, raw, draft: buildProjectDraft(parsed) });
+      } catch (error) {
+        throw new Error('A recoverable project draft could not be validated.', { cause: error });
+      }
+    }
+    const changed = store.length !== length
+      || keys.some((key, index) => store.key(index) !== key)
+      || entries.some(entry => store.getItem(entry.key) !== entry.raw);
+    if (changed) throw new Error('Project draft storage changed during verification.');
+    return entries.map(entry => entry.draft);
+  } catch (error) {
+    logger?.error?.('projectRecoveryStorage.listDraftsFailed', error);
+    throw error;
   }
 }
 

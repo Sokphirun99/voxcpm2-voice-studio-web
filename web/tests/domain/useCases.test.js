@@ -6,6 +6,7 @@ import {
   createSynthesizeSpeechUseCase,
   createVoiceAnchorUseCases,
   createVoiceLibraryUseCases,
+  createVoiceProjectReferenceUseCase,
 } from '../../src/domain/useCases.js';
 import { segmentSingleSpeakerScript } from '../../src/domain/scriptSegmentation.js';
 import { BUILT_IN_VOICES } from '../../src/domain/voiceLibrary.js';
@@ -359,6 +360,80 @@ test('voiceLibrary use cases create, list, and delete custom characters via Voic
 
   const remaining = useCases.deleteCustom('char-custom-1');
   assert.equal(remaining.length, 0);
+});
+
+test('voice project reference lookup scans paginated and recoverable project snapshots', async () => {
+  const listCalls = [];
+  const getCalls = [];
+  const records = {
+    first: { id: 'first', title: 'No match', deletedAt: null, payload: { voiceId: 'char-other' } },
+    second: { id: 'second', title: 'Recoverable dub', deletedAt: '2026-12-01T00:00:00.000Z', payload: { settings: { voiceId: 'char-pisey' } } },
+  };
+  const useCase = createVoiceProjectReferenceUseCase({
+    projectRepository: {
+      async listProjects(query) {
+        listCalls.push(query);
+        if (query.offset === 0) return { items: [{ id: 'first' }], total: 2, hasMore: true };
+        return { items: [{ id: 'second' }], total: 2, hasMore: false };
+      },
+      async getProject(id, options) {
+        getCalls.push({ id, options });
+        return records[id];
+      },
+    },
+  });
+
+  assert.deepEqual(await useCase.execute('char-pisey'), {
+    id: 'second',
+    title: 'Recoverable dub',
+    deletedAt: '2026-12-01T00:00:00.000Z',
+  });
+  assert.deepEqual(listCalls.map(({ offset, includeDeleted }) => ({ offset, includeDeleted })), [
+    { offset: 0, includeDeleted: true },
+    { offset: 1, includeDeleted: true },
+  ]);
+  assert.ok(getCalls.every(call => call.options.includeDeleted));
+  assert.equal(await useCase.execute('char-missing'), null);
+});
+
+test('voice project reference lookup blocks deletion for an otherwise unlisted local recovery draft', async () => {
+  const useCase = createVoiceProjectReferenceUseCase({
+    projectRepository: {
+      async listProjects() { throw new Error('A matching local draft should be checked first.'); },
+      async getProject() { return null; },
+    },
+    listRecoverableDrafts: async () => [{
+      projectId: null,
+      workspace: 'tts',
+      snapshot: { title: 'Crash recovery copy', payload: { voiceId: 'char-pisey' } },
+    }],
+  });
+
+  assert.deepEqual(await useCase.execute('char-pisey'), {
+    id: '',
+    title: 'Crash recovery copy',
+    recoverableDraft: true,
+  });
+});
+
+test('voice project reference lookup rejects incomplete pagination instead of permitting unsafe deletion', async () => {
+  const useCase = createVoiceProjectReferenceUseCase({
+    projectRepository: {
+      async listProjects() { return { items: [], total: 1, hasMore: true }; },
+      async getProject() { return null; },
+    },
+  });
+  await assert.rejects(() => useCase.execute('char-pisey'), /empty page with more projects remaining/);
+});
+
+test('voice project reference lookup fails closed when a listed project snapshot cannot be loaded', async () => {
+  const useCase = createVoiceProjectReferenceUseCase({
+    projectRepository: {
+      async listProjects() { return { items: [{ id: 'missing-snapshot' }], total: 1, hasMore: false }; },
+      async getProject() { return null; },
+    },
+  });
+  await assert.rejects(() => useCase.execute('char-pisey'), /could not verify every project snapshot/);
 });
 
 test('voiceAnchor use cases validate, pin, update, load, and unpin character anchors', async () => {
@@ -1007,4 +1082,3 @@ test('createSynthesizeSpeechUseCase applies approved Stage 3 terminology with pr
   });
   assert.equal(spokenCalls[2], 'VoxCPM runs ធីធីអេស');
 });
-

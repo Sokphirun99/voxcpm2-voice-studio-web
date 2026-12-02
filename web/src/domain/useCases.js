@@ -8,6 +8,7 @@ import { SynthesisError, ValidationError } from './errors.js';
 import { assertFeatureOfflineReady } from './offlineReadiness.js';
 import { assertPort } from './ports.js';
 import { validateGenerationInput } from './presets.js';
+import { projectReferencesVoiceProfile } from './projects.js';
 import { getSegmentActiveTake } from './projectSegments.js';
 import { hasPauseMarkers, segmentScriptWithPauses, stripPauseMarkers } from './scriptSegmentation.js';
 import { resolveEffectiveTerminology } from './terminology.js';
@@ -684,6 +685,104 @@ export function createVoiceLibraryUseCases({ voiceRepository, remoteRepository =
     persistCustomRemote: entry => (remoteRepository ? remoteRepository.upsertRemoteEntry(entry) : Promise.resolve(entry)),
     deleteCustomRemote: id => (remoteRepository ? remoteRepository.deleteRemoteEntry(id) : Promise.resolve()),
     loadStorageStats: () => (typeof remoteRepository?.fetchStats === 'function' ? remoteRepository.fetchStats() : Promise.resolve(null)),
+  };
+}
+
+const VOICE_REFERENCE_PROJECT_PAGE_SIZE = 200;
+const VOICE_REFERENCE_LOOKUP_CONCURRENCY = 8;
+
+/**
+ * Creates a fail-closed lookup for saved and recoverable project references to a voice profile.
+ * Inputs: `{ projectRepository }`.
+ * Outputs: `{ execute(voiceId) }`, returning the first referencing project or `null`.
+ * Side effects: lists project summaries and fetches full snapshots for reference inspection.
+ * Failure modes: propagates list/get errors and rejects incomplete pagination so callers can
+ * preserve the profile rather than risk orphaning a project reference.
+ * @param {{ projectRepository: import('./ports.js').ProjectRepositoryPort }} deps - Project repository.
+ * @returns {{ execute: (voiceId: string) => Promise<object|null> }} Reference lookup use case.
+ */
+export function createVoiceProjectReferenceUseCase({ projectRepository, listRecoverableDrafts = async () => [] }) {
+  assertPort(projectRepository, 'projectRepository', ['listProjects', 'getProject']);
+  if (typeof listRecoverableDrafts !== 'function') {
+    throw new TypeError('listRecoverableDrafts must be a function.');
+  }
+  return {
+    async execute(voiceId) {
+      if (typeof voiceId !== 'string' || !voiceId.trim()) return null;
+      const drafts = await listRecoverableDrafts();
+      if (!Array.isArray(drafts)) {
+        throw new Error('Project recovery storage returned an incomplete draft list.');
+      }
+      for (const draft of drafts) {
+        if (!draft?.snapshot || typeof draft.snapshot !== 'object' || Array.isArray(draft.snapshot)) {
+          throw new Error('Project recovery storage returned an invalid draft snapshot.');
+        }
+        if (projectReferencesVoiceProfile(draft.snapshot, voiceId)) {
+          return {
+            id: draft.projectId || '',
+            title: draft.snapshot.title || draft.snapshot.name || 'Recoverable draft',
+            recoverableDraft: true,
+          };
+        }
+      }
+      let offset = 0;
+      while (true) {
+        const page = await projectRepository.listProjects({
+          limit: VOICE_REFERENCE_PROJECT_PAGE_SIZE,
+          offset,
+          includeDeleted: true,
+        });
+        if (!page || !Array.isArray(page.items)) {
+          throw new Error('Project storage returned an incomplete project list.');
+        }
+        if (typeof page.hasMore !== 'boolean') {
+          throw new Error('Project storage did not confirm whether the project list is complete.');
+        }
+        if (!Number.isSafeInteger(page.total) || page.total < 0) {
+          throw new Error('Project storage returned an invalid project count.');
+        }
+        if (!page.hasMore && offset + page.items.length !== page.total) {
+          throw new Error('Project storage returned an incomplete project page.');
+        }
+        if (page.hasMore && offset + page.items.length >= page.total) {
+          throw new Error('Project storage returned inconsistent project pagination.');
+        }
+        if (page.items.some(project => typeof project?.id !== 'string' || !project.id)) {
+          throw new Error('Project storage returned an invalid project summary.');
+        }
+        const summaries = page.items;
+        for (let index = 0; index < summaries.length; index += VOICE_REFERENCE_LOOKUP_CONCURRENCY) {
+          const batch = summaries.slice(index, index + VOICE_REFERENCE_LOOKUP_CONCURRENCY);
+          const projects = await Promise.all(batch.map(summary => (
+            projectRepository.getProject(summary.id, { includeDeleted: true })
+          )));
+          if (projects.some((project, projectIndex) => (
+            !project || typeof project !== 'object' || Array.isArray(project)
+            || (project.id && project.id !== batch[projectIndex].id)
+          ))) {
+            throw new Error('Project storage could not verify every project snapshot.');
+          }
+          const matchIndex = projects.findIndex(project => projectReferencesVoiceProfile(project, voiceId));
+          if (matchIndex >= 0) {
+            const project = projects[matchIndex];
+            return {
+              id: project.id || batch[matchIndex].id,
+              title: project.title || project.name || 'Untitled project',
+              deletedAt: project.deletedAt || null,
+            };
+          }
+        }
+        if (!page.hasMore) return null;
+        if (summaries.length === 0) {
+          throw new Error('Project storage returned an empty page with more projects remaining.');
+        }
+        const nextOffset = offset + page.items.length;
+        if (nextOffset <= offset) {
+          throw new Error('Project storage did not advance project pagination.');
+        }
+        offset = nextOffset;
+      }
+    },
   };
 }
 

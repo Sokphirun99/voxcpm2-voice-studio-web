@@ -1,5 +1,5 @@
 /**
- * @fileoverview Connected Character Library modal dialog for picking, creating, or resetting 1-person speaking characters.
+ * @fileoverview Shared voice profile library for browsing, creating, and managing reusable voices.
  */
 
 import React, { useCallback, useContext, useEffect, useRef, useState } from 'react';
@@ -24,29 +24,68 @@ const IDLE_PREVIEW = { voiceId: '', status: 'idle', language: '', url: '', messa
  */
 function VoiceRowActions({ voice, isPinned, isFavorite, busy, preview, sampleLanguage, onPreview, onToggleFavorite, onSelect, onDelete, onUnpin }) {
   const isGeneratingPreview = preview.voiceId === voice.id && preview.status === 'generating';
+  const [pendingAction, setPendingAction] = useState('');
+  const [runningAction, setRunningAction] = useState('');
+  const [actionError, setActionError] = useState('');
+  const confirmAction = async () => {
+    if (!pendingAction || runningAction) return;
+    const action = pendingAction;
+    setRunningAction(action);
+    setActionError('');
+    try {
+      await (action === 'delete' ? onDelete(voice.id) : onUnpin(voice.id));
+      setPendingAction('');
+    } catch (error) {
+      setActionError(error?.message || 'The voice profile could not be updated.');
+    } finally {
+      setRunningAction('');
+    }
+  };
   return (
-    <div className="library-row-actions">
-      <button type="button" className={`button subtle-button library-favorite${isFavorite ? ' is-favorite' : ''}`}
-        aria-pressed={isFavorite} aria-label={`${isFavorite ? 'Remove' : 'Add'} ${voice.name} ${isFavorite ? 'from' : 'to'} favorites`}
-        onClick={() => onToggleFavorite(voice.id)}>
-        <span aria-hidden="true">{isFavorite ? '★' : '☆'}</span>
-        <span>{isFavorite ? 'Favorited' : 'Favorite'}</span>
-      </button>
-      <button type="button" className="button subtle-button library-preview-button" disabled={busy || isGeneratingPreview}
-        aria-label={`${isGeneratingPreview ? 'Generating' : 'Preview'} ${voice.name} in ${sampleLanguage === 'km' ? 'Khmer' : 'English'}`}
-        onClick={() => void onPreview(voice)}>
-        {isGeneratingPreview ? 'Generating…' : preview.voiceId === voice.id && preview.status === 'ready' ? 'Generate again' : 'Preview voice'}
-      </button>
-      <button type="button" className="button library-use" onClick={() => onSelect(voice)}
-        aria-label={`Use ${voice.name}`}>Use character</button>
-      {isPinned && (
-        <button type="button" className="button subtle-button library-unpin" disabled={busy} onClick={() => onUnpin(voice.id)}>
-          Reset voice
+    <div className="library-row-action-area">
+      <div className="library-row-actions">
+        <button type="button" className={`button subtle-button library-favorite${isFavorite ? ' is-favorite' : ''}`}
+          aria-pressed={isFavorite} aria-label={`${isFavorite ? 'Remove' : 'Add'} ${voice.name} ${isFavorite ? 'from' : 'to'} favorites`}
+          onClick={() => onToggleFavorite(voice.id)}>
+          <span aria-hidden="true">{isFavorite ? '★' : '☆'}</span>
+          <span>{isFavorite ? 'Favorited' : 'Favorite'}</span>
         </button>
-      )}
-      {!voice.isBuiltIn && (
-        <button type="button" className="button subtle-button library-delete" disabled={busy} onClick={() => onDelete(voice.id)}
-          aria-label={`Delete ${voice.name}`}>Delete</button>
+        <button type="button" className="button subtle-button library-preview-button" disabled={busy || isGeneratingPreview}
+          aria-label={`${isGeneratingPreview ? 'Generating' : 'Preview'} ${voice.name} in ${sampleLanguage === 'km' ? 'Khmer' : 'English'}`}
+          onClick={() => void onPreview(voice)}>
+          {isGeneratingPreview ? 'Generating…' : preview.voiceId === voice.id && preview.status === 'ready' ? 'Generate again' : 'Preview voice'}
+        </button>
+        <button type="button" className="button library-use" onClick={() => onSelect(voice)}
+          aria-label={`Use ${voice.name}`}>Use voice</button>
+        {isPinned && (
+          <button type="button" className="button subtle-button library-unpin" disabled={busy}
+            onClick={() => { setActionError(''); setPendingAction('reset'); }}>
+            Reset voice
+          </button>
+        )}
+        {!voice.isBuiltIn && (
+          <button type="button" className="button subtle-button library-delete" disabled={busy}
+            onClick={() => { setActionError(''); setPendingAction('delete'); }}
+            aria-label={`Delete ${voice.name}`}>Delete</button>
+        )}
+      </div>
+      {pendingAction && (
+        <div className="library-action-confirm" role="group" aria-label={`${pendingAction === 'delete' ? 'Delete' : 'Reset'} ${voice.name}`}>
+          <p>
+            {pendingAction === 'delete'
+              ? `Delete ${voice.name} and remove any saved reference audio? Project references are checked first.`
+              : `Clear ${voice.name}'s saved voice lock or reference audio? The profile remains, but future generations may sound different.`}
+          </p>
+          {actionError && <p className="library-preview-error" role="alert">{actionError}</p>}
+          <div className="library-action-confirm-buttons">
+            <button type="button" className="button subtle-button" disabled={Boolean(runningAction)}
+              onClick={() => { setPendingAction(''); setActionError(''); }}>Cancel</button>
+            <button type="button" className="button subtle-button library-confirm-destructive" disabled={busy || Boolean(runningAction)}
+              onClick={() => void confirmAction()}>
+              {runningAction ? 'Checking…' : pendingAction === 'delete' ? 'Confirm delete' : 'Confirm reset'}
+            </button>
+          </div>
+        </div>
       )}
     </div>
   );
@@ -57,9 +96,15 @@ function VoiceRowActions({ voice, isPinned, isFavorite, busy, preview, sampleLan
  * @param {{ voice: object, isPinned: boolean, busy: boolean, onSelect: (voice: object) => void, onDelete: (id: string) => void, onUnpin: (id: string) => void }} props - Row props.
  * @returns {React.ReactElement} List item element.
  */
-function VoiceRow({ voice, isPinned, isSelected, isFavorite, busy, preview, sampleLanguage, onPreview, onToggleFavorite, onSelect, onDelete, onUnpin }) {
-  const styleLabel = voice.isBuiltIn ? `Speaking style: ${voice.role || 'Style not specified'}` : 'Custom speaking style';
-  const metaParts = [voice.isBuiltIn ? 'Built-in' : 'Custom', CATEGORY_LABELS[voice.category], styleLabel, `ID: ${voice.id}`];
+function VoiceRow({ voice, anchor, isPinned, isSelected, isFavorite, busy, preview, sampleLanguage, onPreview, onToggleFavorite, onSelect, onDelete, onUnpin }) {
+  const hasStyleRole = Boolean(voice.role && voice.role !== 'Custom character');
+  const styleLabel = hasStyleRole ? voice.role : 'User-described style';
+  const sampleLabel = anchor?.source === 'upload'
+    ? 'Reference sample saved'
+    : anchor
+      ? 'Voice lock saved from a generated take'
+      : 'No saved reference sample';
+  const metaParts = [voice.isBuiltIn ? 'Built-in profile' : 'Custom profile', CATEGORY_LABELS[voice.category], `Style: ${styleLabel}`, sampleLabel, `ID: ${voice.id}`];
   const hasPreview = preview.voiceId === voice.id && preview.status === 'ready' && preview.url;
   const previewProgress = preview.voiceId === voice.id && preview.status === 'generating';
   const previewError = preview.voiceId === voice.id && preview.status === 'error' ? preview.message : '';
@@ -68,7 +113,7 @@ function VoiceRow({ voice, isPinned, isSelected, isFavorite, busy, preview, samp
     <li>
       <div>
         <div className="library-name-row">
-          <strong>{voice.name}{voice.role ? ` — ${voice.role}` : ''}</strong>
+          <strong>{voice.name}{hasStyleRole ? ` — ${voice.role}` : ''}</strong>
           {isSelected && <span className="library-active-badge">Active</span>}
           {isPinned && <span className="anchor-badge">Voice locked</span>}
         </div>
@@ -91,18 +136,22 @@ function VoiceRow({ voice, isPinned, isSelected, isFavorite, busy, preview, samp
  * @param {{ name: string, setName: Function, category: string, setCategory: Function }} props - Field props.
  * @returns {React.ReactElement} Identity grid element.
  */
-function VoiceIdentityFields({ name, setName, category, setCategory }) {
+function resolveFieldId(prefix, id) {
+  return prefix ? `${prefix}-${id}` : id;
+}
+
+function VoiceIdentityFields({ name, setName, category, setCategory, idPrefix = '' }) {
   return (
     <div className="library-save-grid">
       <label>
-        <span>Character name</span>
-        <input type="text" id="save-voice-name" maxLength={MAX_VOICE_NAME_LENGTH} required
+        <span>Voice profile name</span>
+        <input type="text" id={resolveFieldId(idPrefix, 'save-voice-name')} maxLength={MAX_VOICE_NAME_LENGTH} required
           placeholder="e.g. Pisey" value={name} onChange={event => setName(event.target.value)} />
       </label>
       <label>
         <span>Category</span>
         <div className="select-field select-field--plain">
-          <select id="save-voice-category" value={category} onChange={event => setCategory(event.target.value)}>
+          <select id={resolveFieldId(idPrefix, 'save-voice-category')} value={category} onChange={event => setCategory(event.target.value)}>
             <option value="female">Female</option>
             <option value="male">Male</option>
             <option value="character">Character</option>
@@ -119,7 +168,7 @@ function VoiceIdentityFields({ name, setName, category, setCategory }) {
  * @param {{ audioFile: File|null, setAudioFile: Function }} props - Audio file props.
  * @returns {React.ReactElement} File input field.
  */
-function VoiceAudioField({ audioFile, setAudioFile }) {
+function VoiceAudioField({ audioFile, setAudioFile, idPrefix = '' }) {
   const fileInputRef = useRef(null);
   function clearAudioFile() {
     setAudioFile(null);
@@ -127,10 +176,12 @@ function VoiceAudioField({ audioFile, setAudioFile }) {
   }
   return (
     <label>
-      <span>Voice sample (optional)</span>
-      <span className="library-language-note">Only upload your own voice or a recording you have permission to use for voice synthesis.</span>
+        <span>Reference sample (optional)</span>
+        <span className="library-language-note">
+          Only upload your own voice or a recording you have permission to use for voice synthesis. The reference is stored with this local studio profile and can be reset later.
+        </span>
       <div className="save-file-picker">
-        <input ref={fileInputRef} type="file" id="save-voice-audio" accept="audio/*"
+        <input ref={fileInputRef} type="file" id={resolveFieldId(idPrefix, 'save-voice-audio')} accept="audio/*"
           onChange={event => setAudioFile(event.currentTarget.files?.[0] || null)} />
         {audioFile && (
           <button type="button" className="button subtle-button save-file-clear" onClick={clearAudioFile}>Clear</button>
@@ -145,17 +196,17 @@ function VoiceAudioField({ audioFile, setAudioFile }) {
  * @param {object} props - Form field state and setters.
  * @returns {React.ReactElement} Form fields fragment.
  */
-function SaveVoiceFields({ name, setName, category, setCategory, description, setDescription, audioFile, setAudioFile }) {
+function SaveVoiceFields({ name, setName, category, setCategory, description, setDescription, audioFile, setAudioFile, idPrefix = '' }) {
   return (
     <>
-      <VoiceIdentityFields name={name} setName={setName} category={category} setCategory={setCategory} />
+      <VoiceIdentityFields name={name} setName={setName} category={category} setCategory={setCategory} idPrefix={idPrefix} />
       <label>
         <span>Speaking traits {audioFile ? '(optional with voice sample)' : ''}</span>
-        <textarea id="save-voice-description" rows={2} maxLength={MAX_DESCRIPTION_LENGTH} required={!audioFile}
+        <textarea id={resolveFieldId(idPrefix, 'save-voice-description')} rows={2} maxLength={MAX_DESCRIPTION_LENGTH} required={!audioFile}
           placeholder="One young woman speaking alone, gentle warm voice, clear articulation"
           value={description} onChange={event => setDescription(event.target.value)} />
       </label>
-      <VoiceAudioField audioFile={audioFile} setAudioFile={setAudioFile} />
+      <VoiceAudioField audioFile={audioFile} setAudioFile={setAudioFile} idPrefix={idPrefix} />
     </>
   );
 }
@@ -183,14 +234,14 @@ async function submitSaveVoice({ input, submitting, setSubmitting, setError, onS
  * @param {{ error: string, submitting: boolean, onCancel: Function }} props - Action props.
  * @returns {React.ReactElement} Form actions fragment.
  */
-function SaveFormActions({ error, submitting, onCancel }) {
+function SaveFormActions({ error, submitting, onCancel, idPrefix = '' }) {
   return (
     <>
       {error && <p className="library-form-error" role="alert">{error}</p>}
       <div className="library-save-actions">
         <button type="button" className="button subtle-button" disabled={submitting} onClick={onCancel}>Cancel</button>
-        <button type="submit" className="button generate" id="confirm-save-voice" disabled={submitting}>
-          {submitting ? 'Saving…' : 'Save character'}
+        <button type="submit" className="button generate" id={resolveFieldId(idPrefix, 'confirm-save-voice')} disabled={submitting}>
+          {submitting ? 'Saving…' : 'Save voice profile'}
         </button>
       </div>
     </>
@@ -202,7 +253,7 @@ function SaveFormActions({ error, submitting, onCancel }) {
  * @param {{ onSave: (input: object) => Promise<void>, onCancel: () => void }} props - Form props.
  * @returns {React.ReactElement} Form element.
  */
-export function SaveVoiceForm({ onSave, onCancel }) {
+export function SaveVoiceForm({ onSave, onCancel, idPrefix = '' }) {
   const [name, setName] = useState('');
   const [category, setCategory] = useState('female');
   const [description, setDescription] = useState('');
@@ -217,21 +268,22 @@ export function SaveVoiceForm({ onSave, onCancel }) {
     <form className="library-save-form" onSubmit={handleSubmit}>
       <div className="library-save-fields">
         <SaveVoiceFields name={name} setName={setName} category={category} setCategory={setCategory}
-          description={description} setDescription={setDescription} audioFile={audioFile} setAudioFile={setAudioFile} />
+          description={description} setDescription={setDescription} audioFile={audioFile} setAudioFile={setAudioFile}
+          idPrefix={idPrefix} />
       </div>
-      <SaveFormActions error={error} submitting={submitting} onCancel={onCancel} />
+      <SaveFormActions error={error} submitting={submitting} onCancel={onCancel} idPrefix={idPrefix} />
     </form>
   );
 }
 
 /**
- * Renders the Character Library header with create toggle and close button.
+ * Renders the voice library header with create toggle and close button.
  * @param {{ showSaveForm: boolean, onOpenSave: () => void, onCloseClick: () => void }} props - Header props.
  * @returns {React.ReactElement} Dialog header.
  */
 function LibraryHeader({ showSaveForm, onOpenSave, onCloseClick }) {
-  const title = showSaveForm ? 'New character' : 'Character library';
-  const subtitle = showSaveForm ? 'Describe a voice or attach a 5–15s audio sample.' : 'Preview a character before you choose it.';
+  const title = showSaveForm ? 'New voice profile' : 'Voice library';
+  const subtitle = showSaveForm ? 'Describe a voice or attach a 5–15s audio sample.' : 'Preview a voice profile before you choose it.';
   return (
     <div className="library-header">
       <div>
@@ -240,10 +292,10 @@ function LibraryHeader({ showSaveForm, onOpenSave, onCloseClick }) {
       </div>
       <div className="library-header-actions">
         {!showSaveForm && (
-          <button type="button" className="button subtle-button" id="new-saved-voice" onClick={onOpenSave}>+ New character</button>
+          <button type="button" className="button subtle-button" id="new-saved-voice" onClick={onOpenSave}>+ New voice profile</button>
         )}
         <button type="button" className="button subtle-button" id="close-voice-library"
-          aria-label="Close character library" onClick={onCloseClick}><Icon name="xmark" /></button>
+          aria-label="Close voice library" onClick={onCloseClick}><Icon name="xmark" /></button>
       </div>
     </div>
   );
@@ -254,12 +306,12 @@ function LibraryHeader({ showSaveForm, onOpenSave, onCloseClick }) {
  * @param {object} props - Select label, attributes, options, and change handler.
  * @returns {React.ReactElement} Select filter element.
  */
-function LibrarySelectField({ label, id, name, value, options, onChange }) {
+function LibrarySelectField({ label, id, idPrefix = '', name, value, options, onChange }) {
   return (
     <label>
       <span>{label}</span>
       <div className="select-field select-field--plain">
-        <select id={id} name={name} value={value} onChange={onChange}>
+        <select id={resolveFieldId(idPrefix, id)} name={name} value={value} onChange={onChange}>
           {options.map(([optValue, optLabel]) => <option key={optValue} value={optValue}>{optLabel}</option>)}
         </select>
         <Icon name="chevron_down" className="select-chevron" />
@@ -273,21 +325,21 @@ function LibrarySelectField({ label, id, name, value, options, onChange }) {
  * @param {{ filters: { search: string, source: string, category: string }, onFilterChange: (event: Event) => void }} props - Filter bar props.
  * @returns {React.ReactElement} Filter bar.
  */
-function LibraryFilters({ filters, onFilterChange }) {
+function LibraryFilters({ filters, onFilterChange, idPrefix = '' }) {
   return (
     <div className="library-filters">
       <label className="library-search">
-        <span>Search characters</span>
-        <input type="search" id="library-search" name="search" placeholder="Name, ID, traits, or description"
+        <span>Search voice profiles</span>
+        <input type="search" id={resolveFieldId(idPrefix, 'library-search')} name="search" placeholder="Name, ID, traits, or description"
           value={filters.search} onChange={onFilterChange} />
       </label>
-      <LibrarySelectField label="Source" id="library-source" name="source" value={filters.source} onChange={onFilterChange}
-        options={[['', 'All characters'], ['saved', 'Custom characters'], ['builtin', 'Built-in characters']]} />
-      <LibrarySelectField label="Category" id="library-category" name="category" value={filters.category} onChange={onFilterChange}
+      <LibrarySelectField label="Source" id="library-source" idPrefix={idPrefix} name="source" value={filters.source} onChange={onFilterChange}
+        options={[['', 'All profiles'], ['saved', 'Custom profiles'], ['builtin', 'Built-in profiles']]} />
+      <LibrarySelectField label="Category" id="library-category" idPrefix={idPrefix} name="category" value={filters.category} onChange={onFilterChange}
         options={[['', 'All categories'], ['female', 'Female'], ['male', 'Male'], ['character', 'Character']]} />
-      <LibrarySelectField label="Show" id="library-show" name="showFavorites" value={filters.showFavorites || ''} onChange={onFilterChange}
-        options={[[ '', 'All characters' ], ['favorites', 'Favorites only']]} />
-      <LibrarySelectField label="Preview language" id="library-preview-language" name="sampleLanguage" value={filters.sampleLanguage || 'km'} onChange={onFilterChange}
+      <LibrarySelectField label="Show" id="library-show" idPrefix={idPrefix} name="showFavorites" value={filters.showFavorites || ''} onChange={onFilterChange}
+        options={[[ '', 'All profiles' ], ['favorites', 'Favorites only']]} />
+      <LibrarySelectField label="Preview language" id="library-preview-language" idPrefix={idPrefix} name="sampleLanguage" value={filters.sampleLanguage || 'km'} onChange={onFilterChange}
         options={[[ 'km', 'Khmer' ], ['en', 'English']]} />
       <p className="library-language-note">Previews use generated Khmer or English text and are not saved to your project.</p>
     </div>
@@ -318,7 +370,7 @@ function formatStorageSummary(storageStats) {
  * @returns {string} Status string.
  */
 export function formatLibraryStatus(count, warning, storageStats = null) {
-  const countText = count ? `${count.toLocaleString()} ${count === 1 ? 'character' : 'characters'}` : 'No characters match these filters.';
+  const countText = count ? `${count.toLocaleString()} ${count === 1 ? 'voice profile' : 'voice profiles'}` : 'No voice profiles match these filters.';
   const parts = [];
   if (warning) parts.push(warning);
   parts.push(countText);
@@ -354,7 +406,7 @@ function useLibraryDialogSync(dialog, open, openSaveForm, setShowSaveForm) {
  * @param {{ open: boolean, anchors: Record<string, object>, sampleLanguage: string, busy: boolean }} options - Preview context.
  * @returns {{ preview: object, previewVoice: (voice: object) => Promise<void> }} Preview state/actions.
  */
-function useCharacterPreview({ open, anchors, sampleLanguage, busy }) {
+export function useCharacterPreview({ open, anchors, sampleLanguage, busy }) {
   const { synthesizeSpeech, logger } = useContext(StudioContext) ?? {};
   const [preview, setPreview] = useState(IDLE_PREVIEW);
   const abortRef = useRef(null);
@@ -460,12 +512,12 @@ function useCharacterPreview({ open, anchors, sampleLanguage, busy }) {
  * @param {object} props - Scroll ref, matches, anchors, busy flag, and row callbacks.
  * @returns {React.ReactElement} Scrollable results list.
  */
-function LibraryResultsList({ scroller, matches, anchors, selectedCharacterId, favoriteIds, busy, preview, sampleLanguage, onPreviewVoice, onToggleFavorite, onSelectVoice, onDeleteCharacter, onUnpinAnchor }) {
+function LibraryResultsList({ scroller, matches, anchors, selectedCharacterId, favoriteIds, busy, preview, sampleLanguage, onPreviewVoice, onToggleFavorite, onSelectVoice, onDeleteCharacter, onUnpinAnchor, idPrefix = '' }) {
   return (
     <div className="library-scroll" ref={scroller}>
-      <ul className="library-results" id="library-results" aria-label="Available characters">
+      <ul className="library-results" id={resolveFieldId(idPrefix, 'library-results')} aria-label="Available voice profiles">
         {matches.map(voice => (
-          <VoiceRow voice={voice} key={voice.id} isPinned={Boolean(anchors?.[voice.id])} isSelected={voice.id === selectedCharacterId}
+          <VoiceRow voice={voice} key={voice.id} anchor={anchors?.[voice.id]} isPinned={Boolean(anchors?.[voice.id])} isSelected={voice.id === selectedCharacterId}
             isFavorite={favoriteIds.includes(voice.id)} busy={busy} preview={preview} sampleLanguage={sampleLanguage}
             onPreview={onPreviewVoice} onToggleFavorite={onToggleFavorite} onSelect={onSelectVoice}
             onDelete={onDeleteCharacter} onUnpin={onUnpinAnchor} />
@@ -492,18 +544,18 @@ function applyLibraryFilterChange(event, updateFilter, scroller) {
  * @returns {React.ReactElement} Browse view fragment.
  */
 export function LibraryBrowseSection({ filters, scroller, matches, warning, storageStats, anchors, selectedCharacterId = '', favoriteIds = [], busy,
-  preview = IDLE_PREVIEW, updateFilter, onPreviewVoice, onToggleFavorite, onSelectVoice, onDeleteCharacter, onUnpinAnchor }) {
+  preview = IDLE_PREVIEW, updateFilter, onPreviewVoice, onToggleFavorite, onSelectVoice, onDeleteCharacter, onUnpinAnchor, idPrefix = '' }) {
   const visibleMatches = filters.showFavorites === 'favorites'
     ? matches.filter(voice => favoriteIds.includes(voice.id))
     : matches;
   return (
     <>
-      <LibraryFilters filters={filters} onFilterChange={event => applyLibraryFilterChange(event, updateFilter, scroller)} />
-      <p className="library-count" id="library-status" role="status">{formatLibraryStatus(visibleMatches.length, warning, storageStats)}</p>
+      <LibraryFilters filters={filters} idPrefix={idPrefix} onFilterChange={event => applyLibraryFilterChange(event, updateFilter, scroller)} />
+      <p className="library-count" id={resolveFieldId(idPrefix, 'library-status')} role="status">{formatLibraryStatus(visibleMatches.length, warning, storageStats)}</p>
       <LibraryResultsList scroller={scroller} matches={visibleMatches} anchors={anchors} selectedCharacterId={selectedCharacterId}
         favoriteIds={favoriteIds} busy={busy} preview={preview} sampleLanguage={filters.sampleLanguage || 'km'}
         onPreviewVoice={onPreviewVoice} onToggleFavorite={onToggleFavorite} onSelectVoice={onSelectVoice}
-        onDeleteCharacter={onDeleteCharacter} onUnpinAnchor={onUnpinAnchor} />
+        onDeleteCharacter={onDeleteCharacter} onUnpinAnchor={onUnpinAnchor} idPrefix={idPrefix} />
     </>
   );
 }
@@ -517,7 +569,7 @@ export function LibraryBrowseSection({ filters, scroller, matches, warning, stor
  * @param {object} props - Dialog props.
  * @returns {React.ReactElement} Character library modal dialog.
  */
-export function VoiceLibrary({ open, openSaveForm, busy, library, anchors, onSelectVoice, onCreateCharacter, onDeleteCharacter, onUnpinAnchor, onClose }) {
+export function VoiceLibrary({ open, openSaveForm, busy, library, anchors, actionStatus = null, onSelectVoice, onCreateCharacter, onDeleteCharacter, onUnpinAnchor, onClose }) {
   const dialog = useRef(null);
   const scroller = useRef(null);
   const [showSaveForm, setShowSaveForm] = useState(Boolean(openSaveForm));
@@ -535,6 +587,12 @@ export function VoiceLibrary({ open, openSaveForm, busy, library, anchors, onSel
     <dialog className="voice-library" id="voice-library" aria-labelledby="library-title"
       aria-describedby="library-description" ref={dialog} onClose={onClose}>
       <LibraryHeader showSaveForm={showSaveForm} onOpenSave={() => setShowSaveForm(true)} onCloseClick={() => dialog.current?.close()} />
+      {actionStatus?.message && (
+        <p className={actionStatus.error ? 'voice-library-action-status is-error' : 'voice-library-action-status'}
+          role={actionStatus.error ? 'alert' : 'status'}>
+          {actionStatus.message}
+        </p>
+      )}
       {showSaveForm ? (
         <SaveVoiceForm onSave={handleSaveCharacter} onCancel={() => setShowSaveForm(false)} />
       ) : (

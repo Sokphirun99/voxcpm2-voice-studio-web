@@ -23,12 +23,14 @@ import { createHttpProjectRepository } from './data/httpProjectRepository.js';
 import { createHttpAssetRepository } from './data/httpAssetRepository.js';
 import { createHttpJobRepository } from './data/httpJobRepository.js';
 import { createNotificationSoundPlayer } from './data/notificationSound.js';
+import { listProjectDrafts } from './data/projectRecoveryStorage.js';
 import { createWebAudioDecoder } from './data/webAudioDecoder.js';
 import {
   createLockReferenceAudioUseCase,
   createSynthesizeSpeechUseCase,
   createVoiceAnchorUseCases,
   createVoiceLibraryUseCases,
+  createVoiceProjectReferenceUseCase,
 } from './domain/useCases.js';
 import { StudioProvider } from './presentation/StudioContext.jsx';
 import { ErrorBoundary } from './presentation/components/ErrorBoundary.jsx';
@@ -67,6 +69,10 @@ function createStudioServices() {
     mediaSubtitleGateway,
     diagnosticsGateway,
     projectRepository,
+    voiceProjectReference: createVoiceProjectReferenceUseCase({
+      projectRepository,
+      listRecoverableDrafts: () => listProjectDrafts({ logger }),
+    }),
     assetRepository,
     jobRepository,
     glossaryRepository,

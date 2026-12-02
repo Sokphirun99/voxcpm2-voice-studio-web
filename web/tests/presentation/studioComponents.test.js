@@ -409,6 +409,47 @@ test('VoiceLibrary disables mutations when busy and renders Create character mod
   });
 });
 
+test('dedicated Voice Library workspace reuses catalog metadata without inventing per-profile languages', async () => {
+  await withViteSsr(async vite => {
+    const { VoiceLibraryWorkspace } = await vite.ssrLoadModule('/src/presentation/components/VoiceLibraryWorkspace.jsx');
+    const customVoice = {
+      id: 'char-pisey',
+      name: 'Pisey',
+      role: 'Custom character',
+      category: 'female',
+      traits: '1 person · Saved character',
+      description: 'Gentle storytelling voice',
+      isBuiltIn: false,
+    };
+    const html = renderToStaticMarkup(React.createElement(VoiceLibraryWorkspace, {
+      hidden: false,
+      library: {
+        matches: [customVoice],
+        favoriteIds: [],
+        filters: { search: '', source: '', category: '', showFavorites: '', sampleLanguage: 'en' },
+        updateFilter() {},
+      },
+      anchors: { [customVoice.id]: { source: 'upload', blob: new Blob(['RIFF']) } },
+      selectedCharacterId: customVoice.id,
+      actionStatus: { message: 'Selected Pisey.', error: false },
+      onSelectVoice() {},
+      onCreateCharacter: async () => {},
+      onDeleteCharacter() {},
+      onUnpinAnchor() {},
+    }));
+
+    assert.match(html, /<h1[^>]*>My Voices<\/h1>/);
+    assert.match(html, /Gentle storytelling voice/);
+    assert.match(html, /Reference sample saved/);
+    assert.match(html, /Previews are generated on demand in Khmer or English/);
+    assert.match(html, /Language availability is not assigned per profile/);
+    assert.match(html, /voice-workspace-library-search/);
+    assert.doesNotMatch(html, /id="library-search"/);
+    assert.match(html, /Use voice/);
+    assert.match(html, /Selected Pisey/);
+  });
+});
+
 test('finalizeCharacterGeneration pins first take and guards against mid-flight upload, reset, or deletion races', async () => {
   await withViteSsr(async vite => {
     const { finalizeCharacterGeneration } = await vite.ssrLoadModule('/src/presentation/components/Studio.jsx');
@@ -632,6 +673,10 @@ test('character actions handle onUpdateAnchor errors, prevent false delete succe
     let cancelled = false;
     let deleteShouldThrow = true;
     let unpinShouldThrow = false;
+    let projectReference = null;
+    let currentProjectSnapshots = [];
+    let projectLookupShouldThrow = false;
+    let deleteAttempts = 0;
 
     const ctx = {
       activeCharacter: customChar,
@@ -639,6 +684,7 @@ test('character actions handle onUpdateAnchor errors, prevent false delete succe
         allVoices: [customChar, ...BUILT_IN_VOICES],
         saveVoice: () => ({ id: 'char-custom-2', name: 'NewChar' }),
         deleteVoice: id => {
+          deleteAttempts += 1;
           if (deleteShouldThrow) throw new StorageError('Could not save voices to browser storage.');
           return id;
         },
@@ -663,6 +709,11 @@ test('character actions handle onUpdateAnchor errors, prevent false delete succe
       rerolledIdsRef: { current: new Set() },
       onCharacterSelected: id => selectedIds.push(id),
       onCloseLibrary: () => {},
+      getCurrentProjectSnapshots: () => currentProjectSnapshots,
+      findVoiceProjectReference: async () => {
+        if (projectLookupShouldThrow) throw new Error('Project storage is unavailable.');
+        return projectReference;
+      },
     };
 
     const handlers = createCharacterActionHandlers(ctx);
@@ -679,7 +730,33 @@ test('character actions handle onUpdateAnchor errors, prevent false delete succe
     assert.equal(errors[0].loc, 'useCharacterActions.handleUpdateAnchor');
     assert.deepEqual(statuses[0], { message: 'IDB write failed', error: true });
 
-    // 2. Delete failure in localStorage must NOT unpin IndexedDB, switch character, or report success
+    // 2. Existing and unsaved project references prevent any profile or anchor mutation
+    projectReference = { id: 'saved-project-1', title: 'Saved dub' };
+    await handlers.handleDeleteCharacter(customChar.id);
+    assert.equal(deleteAttempts, 0);
+    assert.deepEqual(unpinnedIds, []);
+    assert.deepEqual(selectedIds, []);
+    assert.match(statuses.at(-1).message, /saved or recoverable project “Saved dub” uses this voice/);
+
+    projectReference = { id: '', title: 'Crash recovery copy', recoverableDraft: true };
+    await handlers.handleDeleteCharacter(customChar.id);
+    assert.equal(deleteAttempts, 0);
+    assert.match(statuses.at(-1).message, /recoverable local draft “Crash recovery copy” uses this voice/);
+
+    projectReference = null;
+    currentProjectSnapshots = [{ id: 'draft-1', title: 'Current draft', payload: { voiceId: customChar.id } }];
+    await handlers.handleDeleteCharacter(customChar.id);
+    assert.equal(deleteAttempts, 0);
+    assert.match(statuses.at(-1).message, /current open project “Current draft” uses this voice/);
+
+    currentProjectSnapshots = [];
+    projectLookupShouldThrow = true;
+    await handlers.handleDeleteCharacter(customChar.id);
+    assert.equal(deleteAttempts, 0);
+    assert.match(statuses.at(-1).message, /Nothing was deleted/);
+    projectLookupShouldThrow = false;
+
+    // 3. Delete failure in localStorage must NOT unpin IndexedDB, switch character, or report success
     await handlers.handleDeleteCharacter(customChar.id);
     assert.deepEqual(unpinnedIds, []);
     assert.deepEqual(selectedIds, []);
@@ -688,16 +765,16 @@ test('character actions handle onUpdateAnchor errors, prevent false delete succe
     assert.equal(statuses.at(-1).error, true);
     assert.doesNotMatch(statuses.at(-1).message, /Deleted character/);
 
-    // 3. Delete success cleans cache, resets active character, unpins IndexedDB, and reports success
+    // 4. Delete success cleans cache, resets active character, unpins IndexedDB, and reports success
     deleteShouldThrow = false;
     await handlers.handleDeleteCharacter(customChar.id);
     assert.equal(cancelled, true);
     assert.equal(ctx.uploadedRefsRef.current[customChar.id], undefined);
     assert.deepEqual(selectedIds, [DEFAULT_CHARACTER_ID]);
     assert.deepEqual(unpinnedIds, [customChar.id]);
-    assert.deepEqual(statuses.at(-1), { message: 'Deleted character Pisey (char-custom-1).', error: false });
+    assert.deepEqual(statuses.at(-1), { message: 'Deleted voice profile Pisey (char-custom-1).', error: false });
 
-    // 4. Create character rollback when pin fails, even if rollback deleteVoice also throws
+    // 5. Create character rollback when pin fails, even if rollback deleteVoice also throws
     deleteShouldThrow = true;
     await assert.rejects(
       () => handlers.handleCreateCharacter({ name: 'NewChar', audioFile: new Blob(['RIFF']) }),
@@ -705,7 +782,7 @@ test('character actions handle onUpdateAnchor errors, prevent false delete succe
     );
     assert.equal(errors.at(-1).loc, 'useCharacterActions.handleCreateCharacter.rollback');
 
-    // 5. Unpin failure after successful localStorage delete logs and warns clearly
+    // 6. Unpin failure after successful localStorage delete logs and warns clearly
     deleteShouldThrow = false;
     unpinShouldThrow = true;
     await handlers.handleDeleteCharacter(customChar.id);
@@ -920,7 +997,7 @@ test('EngineAlertBanner SSR renders top offline alert only when engine is down',
 test('formatLibraryStatus formats concise storage capacity summary alongside character count', async () => {
   await withViteSsr(async vite => {
     const { formatLibraryStatus } = await vite.ssrLoadModule('/src/presentation/components/VoiceLibrary.jsx');
-    assert.equal(formatLibraryStatus(12, null, null), '12 characters');
+    assert.equal(formatLibraryStatus(12, null, null), '12 voice profiles');
     const summary = formatLibraryStatus(12, null, {
       storage: {
         usedBytes: 4.8 * 1024 * 1024,
@@ -930,11 +1007,11 @@ test('formatLibraryStatus formats concise storage capacity summary alongside cha
       },
       container: { rssBytes: 62 * 1024 * 1024 },
     });
-    assert.equal(summary, '12 characters · Storage 4.8 MB · 12/100 cached · 84.2 GB free · 62.0 MB RAM');
+    assert.equal(summary, '12 voice profiles · Storage 4.8 MB · 12/100 cached · 84.2 GB free · 62.0 MB RAM');
   });
 });
 
-test('Sidebar SSR renders only top-level Text to speech and Video to subtitle functions without Character library', async () => {
+test('Sidebar SSR exposes the dedicated voice workspace without embedding the quick-selection dialog', async () => {
   await withViteSsr(async vite => {
     const { Sidebar } = await vite.ssrLoadModule('/src/presentation/components/Sidebar.jsx');
     const html = renderToStaticMarkup(
@@ -942,10 +1019,11 @@ test('Sidebar SSR renders only top-level Text to speech and Video to subtitle fu
     );
     assert.ok(html.includes('id="nav-tts"'));
     assert.ok(html.includes('id="nav-subtitles"'));
+    assert.ok(html.includes('id="nav-voices"'));
+    assert.ok(html.includes('My Voices'));
     assert.ok(html.includes('Text to speech'));
     assert.ok(html.includes('Video to subtitle'));
     assert.equal(html.includes('id="open-voice-library"'), false);
-    assert.equal(html.includes('Character library'), false);
   });
 });
 

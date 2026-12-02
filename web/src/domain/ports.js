@@ -31,8 +31,8 @@
 
 /**
  * @typedef {object} ProjectRepositoryPort
- * @property {(query?: { limit?: number, offset?: number, type?: string, kind?: string, status?: string, search?: string }) => Promise<{ items: Array<object>, total: number, limit: number, offset: number, hasMore: boolean }>} listProjects
- * @property {(id: string) => Promise<object|null>} getProject
+ * @property {(query?: { limit?: number, offset?: number, type?: string, kind?: string, status?: string, search?: string, includeDeleted?: boolean }) => Promise<{ items: Array<object>, total: number, limit: number, offset: number, hasMore: boolean }>} listProjects
+ * @property {(id: string, options?: { includeDeleted?: boolean }) => Promise<object|null>} getProject
  * @property {(project: object, options?: { expectedRevision?: number }) => Promise<{ project: object, isCreated: boolean }>} saveProject
  * @property {(id: string, options?: { expectedRevision?: number }) => Promise<{ deleted: boolean, id: string }>} deleteProject
  * @property {(project: object) => Promise<{ project: object, isCreated: boolean }>} [createProject]

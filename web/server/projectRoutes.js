@@ -38,6 +38,7 @@ function buildProjectListQuery(url) {
     kind: url.searchParams.get('kind') || undefined,
     status: url.searchParams.get('status') || undefined,
     search: url.searchParams.get('search') || url.searchParams.get('q') || undefined,
+    includeDeleted: url.searchParams.get('includeDeleted') === 'true',
   };
 }
 
@@ -62,8 +63,8 @@ async function handleProjectCollectionRoute(ctx) {
   return false;
 }
 
-async function getProjectRoute({ res, store, requestId, id }) {
-  const project = await store.getProject(id);
+async function getProjectRoute({ res, url, store, requestId, id }) {
+  const project = await store.getProject(id, { includeDeleted: url.searchParams.get('includeDeleted') === 'true' });
   if (!project) throw new HttpApiError(404, 'PROJECT_NOT_FOUND', 'Project snapshot not found.');
   sendJson({ res, status: 200, payload: { data: { project } }, requestId });
   return true;

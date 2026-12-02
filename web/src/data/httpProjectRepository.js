@@ -45,6 +45,7 @@ function buildProjectListQueryString(query = {}) {
   if (query.kind) params.set('kind', String(query.kind));
   if (query.status) params.set('status', String(query.status));
   if (query.search || query.q) params.set('search', String(query.search || query.q));
+  if (query.includeDeleted) params.set('includeDeleted', 'true');
   return { queryString: params.toString(), bounds, listOffset };
 }
 
@@ -190,26 +191,27 @@ function cacheProjectLocally(ctx, project) {
   writeLocalProjectMap(ctx.storage, map, ctx.logger);
 }
 
-function handleGetProjectFallback(ctx, id, error) {
+function handleGetProjectFallback(ctx, id, error, options = {}) {
   if (error instanceof StorageUnavailableError) {
     const item = readLocalProjectMap(ctx.storage, ctx.localCache, ctx.logger)[id];
-    return item && !item.deletedAt ? item : null;
+    return item && (options.includeDeleted || !item.deletedAt) ? item : null;
   }
   if (error?.code === 'PROJECT_NOT_FOUND' || error?.status === 404) {
     const cached = readLocalProjectMap(ctx.storage, ctx.localCache, ctx.logger)[id];
-    return cached?.localOnly && !cached.deletedAt ? cached : null;
+    return cached?.localOnly && (options.includeDeleted || !cached.deletedAt) ? cached : null;
   }
   throw error;
 }
 
-async function getProjectFromRepo(ctx, id) {
-  const url = buildStorageApiUrl(ctx.baseUrl, `/projects/${encodeURIComponent(id)}`);
+async function getProjectFromRepo(ctx, id, options = {}) {
+  const query = options.includeDeleted ? '?includeDeleted=true' : '';
+  const url = buildStorageApiUrl(ctx.baseUrl, `/projects/${encodeURIComponent(id)}${query}`);
   try {
     const { data } = await requestStorageJson({ fetchImpl: ctx.fetchImpl, url });
     if (data?.project) cacheProjectLocally(ctx, data.project);
     return data?.project ?? null;
   } catch (error) {
-    return handleGetProjectFallback(ctx, id, error);
+    return handleGetProjectFallback(ctx, id, error, options);
   }
 }
 
@@ -424,7 +426,7 @@ export function createHttpProjectRepository({
   const ctx = { baseUrl, fetchImpl, storage, localCache, logger };
   return {
     listProjects: query => listProjectsFromRepo(ctx, query),
-    getProject: id => getProjectFromRepo(ctx, id),
+    getProject: (id, options) => getProjectFromRepo(ctx, id, options),
     saveProject: (projectOrId, snapshotOrOptions, maybeOptions) =>
       saveProjectToRepo(ctx, projectOrId, snapshotOrOptions, maybeOptions),
     createProject: project => createProjectInRepo(ctx, project),

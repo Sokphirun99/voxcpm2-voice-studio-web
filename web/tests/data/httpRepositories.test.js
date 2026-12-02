@@ -133,6 +133,42 @@ test('createHttpVoiceRepository syncs local custom characters up to backend and 
   assert.equal(remote.has('char-local-1'), false);
 });
 
+test('createHttpProjectRepository forwards recoverable-project queries for complete voice reference checks', async () => {
+  const projectId = '11111111-1111-4111-8111-111111111111';
+  const seenUrls = [];
+  const repository = createHttpProjectRepository({
+    storage: null,
+    fetchImpl: async url => {
+      seenUrls.push(url);
+      if (url === '/api/v1/projects?limit=200&offset=0&includeDeleted=true') {
+        return new Response(JSON.stringify({
+          data: { items: [{ id: projectId, title: 'Recoverable project' }] },
+          error: null,
+          meta: { total: 1, limit: 200, offset: 0, hasMore: false },
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      if (url === `/api/v1/projects/${projectId}?includeDeleted=true`) {
+        return new Response(JSON.stringify({
+          data: { project: { id: projectId, title: 'Recoverable project', deletedAt: '2026-12-01T00:00:00.000Z', payload: { voiceId: 'char-pisey' } } },
+          error: null,
+          meta: {},
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    },
+  });
+
+  const page = await repository.listProjects({ limit: 200, offset: 0, includeDeleted: true });
+  const project = await repository.getProject(projectId, { includeDeleted: true });
+  assert.equal(page.items[0].id, projectId);
+  assert.equal(project.payload.voiceId, 'char-pisey');
+  assert.equal(project.deletedAt !== null, true);
+  assert.deepEqual(seenUrls, [
+    '/api/v1/projects?limit=200&offset=0&includeDeleted=true',
+    `/api/v1/projects/${projectId}?includeDeleted=true`,
+  ]);
+});
+
 test('createDockerVoiceAnchorRepository normalizes legacy octet-stream MIME and retries failed migrations', async () => {
   const localMap = new Map([
     ['char-nisa', {

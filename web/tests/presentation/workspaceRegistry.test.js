@@ -12,11 +12,12 @@ const WEB_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../
 test('navigation groups contain only implemented workspaces with unique stable IDs', () => {
   assert.equal(DEFAULT_WORKSPACE_ID, 'home');
   assert.deepEqual(WORKSPACE_GROUPS.map(group => group.id), ['start', 'create', 'library', 'system']);
-  assert.deepEqual(WORKSPACES.map(workspace => workspace.id), ['home', 'tts', 'subtitles', 'projects', 'jobs', 'models']);
+  assert.deepEqual(WORKSPACES.map(workspace => workspace.id), ['home', 'tts', 'subtitles', 'voices', 'projects', 'jobs', 'models']);
   assert.equal(new Set(WORKSPACES.map(workspace => workspace.id)).size, WORKSPACES.length);
   assert.ok(WORKSPACES.every(workspace => WORKSPACE_GROUPS.some(group => group.id === workspace.group)));
   assert.ok(WORKSPACES.every(workspace => isWorkspaceId(workspace.id)));
   assert.equal(isWorkspaceId('home'), true);
+  assert.equal(isWorkspaceId('voices'), true);
   assert.equal(isWorkspaceId('translation'), false);
   assert.equal(isWorkspaceId('dubbing'), false);
   assert.equal(isMediaWorkspace('subtitles'), true);
@@ -48,7 +49,8 @@ test('grouped navigation preserves active state and job count without presenting
     assert.match(html, /id="nav-jobs"[^>]*aria-current="page"/);
     assert.match(html, /3 pending or interrupted/);
     assert.match(html, /id="nav-home"/);
-    assert.doesNotMatch(html, /id="nav-(translation|dubbing|voices)"/);
+    assert.match(html, /id="nav-voices"/);
+    assert.doesNotMatch(html, /id="nav-(translation|dubbing)"/);
   } finally {
     await vite.close();
   }

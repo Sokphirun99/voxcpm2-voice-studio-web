@@ -349,7 +349,7 @@ test('Sidebar SSR renders Home and Projects alongside the two Create workflows',
     assert.ok(html.includes('Projects'));
     assert.ok(html.includes('Text to speech'));
     assert.ok(html.includes('Video to subtitle'));
-    assert.equal((html.match(/class="button sidebar-item workspace-nav"/g) || []).length, 6);
+    assert.equal((html.match(/class="button sidebar-item workspace-nav"/g) || []).length, 7);
   });
 });
 

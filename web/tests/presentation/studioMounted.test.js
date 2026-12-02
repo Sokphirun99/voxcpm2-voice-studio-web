@@ -247,6 +247,10 @@ test('mounted Studio preserves controlled locked-transcript cursor/value across 
         characterId: CHAR_NISA.id, label: 'Nisa', source: 'upload', fileName: 'nisa.wav',
         exactClone: true, promptText: 'សួស្តី', blob: new Blob(['RIFF']), updatedAt: 1,
       }],
+      [customChar.id, {
+        characterId: customChar.id, label: 'Pisey', source: 'upload', fileName: 'pisey.wav',
+        exactClone: false, promptText: '', blob: new Blob(['RIFF']), updatedAt: 1,
+      }],
     ]);
     const saveGates = [];
     let failAnchorSave = false;
@@ -284,6 +288,7 @@ test('mounted Studio preserves controlled locked-transcript cursor/value across 
       lockReferenceAudio: { execute: async f => ({ blob: f, fileName: f.name }) },
       voiceLibrary,
       voiceAnchors,
+      voiceProjectReference: { execute: async () => null },
     };
 
     const container = dom.doc.createElement('div');
@@ -328,15 +333,51 @@ test('mounted Studio preserves controlled locked-transcript cursor/value across 
     await act(async () => {
       container.querySelector('#open-voice-library').dispatchEvent({ type: 'click', bubbles: true });
     });
-    const deleteButtons = container.querySelectorAll('.library-delete');
+    const voiceLibraryDialog = container.querySelector('#voice-library');
+    const deleteButtons = voiceLibraryDialog.querySelectorAll('.library-delete');
     assert.equal(deleteButtons.length, 1);
     await act(async () => {
       deleteButtons[0].dispatchEvent({ type: 'click', bubbles: true });
     });
+    assert.equal(voiceLibraryDialog.querySelectorAll('.library-confirm-destructive').length, 1);
+    assert.equal(voiceLibraryDialog.querySelectorAll('.library-delete').length, 1);
+    await act(async () => {
+      voiceLibraryDialog.querySelector('.library-action-confirm').querySelectorAll('button')[0].dispatchEvent({ type: 'click', bubbles: true });
+    });
+    assert.equal(voiceLibraryDialog.querySelectorAll('.library-confirm-destructive').length, 0);
+    await act(async () => {
+      voiceLibraryDialog.querySelector('.library-delete').dispatchEvent({ type: 'click', bubbles: true });
+    });
+    await act(async () => {
+      voiceLibraryDialog.querySelector('.library-confirm-destructive').dispatchEvent({ type: 'click', bubbles: true });
+      await new Promise(r => setTimeout(r, 0));
+    });
     assert.deepEqual(deletedAnchors, []);
-    assert.equal(container.querySelectorAll('.library-delete').length, 1);
+    assert.equal(voiceLibraryDialog.querySelectorAll('.library-delete').length, 1);
     assert.match(container.querySelector('#library-status').textContent, /localStorage quota exceeded/);
     assert.doesNotMatch(container.querySelector('#generation-status').textContent, /Deleted character/);
+
+    const resetButton = voiceLibraryDialog.querySelector('.library-unpin');
+    assert.ok(resetButton);
+    await act(async () => {
+      resetButton.dispatchEvent({ type: 'click', bubbles: true });
+    });
+    assert.match(voiceLibraryDialog.querySelector('.library-action-confirm').textContent, /future generations may sound different/);
+    await act(async () => {
+      voiceLibraryDialog.querySelector('.library-action-confirm').querySelectorAll('button')[0].dispatchEvent({ type: 'click', bubbles: true });
+    });
+    assert.equal(voiceLibraryDialog.querySelectorAll('.library-action-confirm').length, 0);
+    assert.deepEqual(deletedAnchors, []);
+
+    await act(async () => {
+      voiceLibraryDialog.querySelector('.library-unpin').dispatchEvent({ type: 'click', bubbles: true });
+    });
+    await act(async () => {
+      voiceLibraryDialog.querySelector('.library-confirm-destructive').dispatchEvent({ type: 'click', bubbles: true });
+      await new Promise(r => setTimeout(r, 0));
+    });
+    assert.deepEqual(deletedAnchors, [customChar.id]);
+    assert.equal(anchorMap.has(customChar.id), false);
   } finally {
     process.off('unhandledRejection', onUnhandled);
     if (root) {
@@ -347,7 +388,7 @@ test('mounted Studio preserves controlled locked-transcript cursor/value across 
   }
 });
 
-test('mounted Studio auto-locks Take 1 voice for Take 2, ignores duplicate submits, and resets anchor cleanly', async () => {
+test('mounted Studio auto-locks takes and shares profile selection between My Voices and TTS', async () => {
   const dom = installTestDom();
   const React = (await import('react')).default;
   const { act } = await import('react');
@@ -368,6 +409,15 @@ test('mounted Studio auto-locks Take 1 voice for Take 2, ignores duplicate submi
     const anchorMap = new Map();
     const synthCalls = [];
     const uploadCalls = [];
+    const customVoice = {
+      id: 'char-mounted-pisey',
+      name: 'Pisey',
+      role: 'Custom character',
+      category: 'female',
+      traits: '1 person · Saved character',
+      description: 'Gentle mounted test voice',
+      isBuiltIn: false,
+    };
     const takeGate = createDeferred();
     let callIdx = 0;
 
@@ -391,7 +441,7 @@ test('mounted Studio auto-locks Take 1 voice for Take 2, ignores duplicate submi
       synthesizeSpeech: createSynthesizeSpeechUseCase({ speechGateway, seedGenerator: () => 555 }),
       lockReferenceAudio: { execute: async f => ({ blob: f, fileName: f.name }) },
       voiceLibrary: createVoiceLibraryUseCases({
-        voiceRepository: { loadSavedEntries: () => ({ entries: [], warning: null }), saveEntries() {} },
+        voiceRepository: { loadSavedEntries: () => ({ entries: [customVoice], warning: null }), saveEntries() {} },
       }),
       voiceAnchors: createVoiceAnchorUseCases({
         anchorRepository: {
@@ -400,6 +450,7 @@ test('mounted Studio auto-locks Take 1 voice for Take 2, ignores duplicate submi
           deleteAnchor: async id => anchorMap.delete(id),
         },
       }),
+      voiceProjectReference: { execute: async () => null },
     };
 
     const container = dom.doc.createElement('div');
@@ -507,6 +558,25 @@ test('mounted Studio auto-locks Take 1 voice for Take 2, ignores duplicate submi
     });
     assert.equal(detailsToggle.getAttribute('aria-expanded'), 'false');
     assert.equal(detailsPanel.hasAttribute('hidden'), true);
+
+    // Selecting in My Voices updates the same TTS profile selector and preserves the in-progress result.
+    await act(async () => {
+      container.querySelector('#nav-voices').dispatchEvent({ type: 'click', bubbles: true });
+    });
+    const voiceWorkspaceList = container.querySelector('#voice-workspace-library-results');
+    const usePisey = voiceWorkspaceList.querySelectorAll('.library-use').find(button => (
+      button.getAttribute('aria-label') === 'Use Pisey'
+    ));
+    assert.ok(usePisey);
+    await act(async () => {
+      usePisey.dispatchEvent({ type: 'click', bubbles: true });
+    });
+    assert.match(container.querySelector('#active-character-card').textContent, /Pisey/);
+    await act(async () => {
+      container.querySelector('#nav-tts').dispatchEvent({ type: 'click', bubbles: true });
+    });
+    assert.match(container.querySelector('#active-character-card').textContent, /Pisey/);
+    assert.strictEqual(container.querySelector('#audio'), audioElement);
   } finally {
     if (root) {
       await act(async () => { root.unmount(); });

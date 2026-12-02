@@ -1921,6 +1921,16 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
       || stateRef.current.segments.length
       || stateRef.current.exportHistory.length
     ),
+    getCurrentProjectSnapshot: () => (
+      stateRef.current.projectId
+      || stateRef.current.videoFile
+      || stateRef.current.videoFileName
+      || stateRef.current.sourceAssetId
+      || stateRef.current.segments.length
+      || stateRef.current.exportHistory.length
+        ? currentProjectSnapshot
+        : null
+    ),
     clearExpiredJobId,
     selectVideoFile,
     importSubtitleFile,

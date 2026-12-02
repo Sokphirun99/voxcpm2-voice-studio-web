@@ -4,6 +4,7 @@
 
 import { useRef } from 'react';
 import { DEFAULT_CHARACTER_ID } from '../../domain/voiceLibrary.js';
+import { projectReferencesVoiceProfile } from '../../domain/projects.js';
 import { useStudioServices } from '../StudioContext.jsx';
 
 /**
@@ -160,7 +161,7 @@ async function createCharacterWithAnchor(input, ctx) {
   }
   onCharacterSelected(entry.id);
   onCloseLibrary?.();
-  reportStatus({ message: `Created character ${entry.name} (${entry.id}).`, error: false });
+  reportStatus({ message: `Created voice profile ${entry.name} (${entry.id}).`, error: false });
 }
 
 async function unpinDeletedAnchor(id, label, ctx, reportStatus) {
@@ -172,22 +173,63 @@ async function unpinDeletedAnchor(id, label, ctx, reportStatus) {
     setStatus: reportStatus,
     task: async () => {
       await ctx.anchorApi.unpinCharacterAnchor(id);
-      reportStatus({ message: `Deleted character ${label}.`, error: false });
+    reportStatus({ message: `Deleted voice profile ${label}.`, error: false });
     },
   });
+}
+
+async function findVoiceProfileProjectReference(id, ctx) {
+  const currentSnapshots = ctx.getCurrentProjectSnapshots?.() || [];
+  for (const snapshot of currentSnapshots) {
+    if (!projectReferencesVoiceProfile(snapshot, id)) continue;
+    return {
+      id: snapshot.id || '',
+      title: snapshot.title || snapshot.name || 'Current project',
+      current: true,
+      unsaved: !snapshot.id,
+    };
+  }
+  if (typeof ctx.findVoiceProjectReference !== 'function') {
+    throw new Error('Project storage is unavailable, so voice references cannot be verified.');
+  }
+  return ctx.findVoiceProjectReference(id);
 }
 
 async function deleteCharacterWithAnchor(id, ctx) {
   if (!id) return;
   const label = formatCharacterLabel(ctx.library.allVoices, id);
   const reportStatus = resolveStatusReporter(ctx);
+  let reference;
+  try {
+    reference = await findVoiceProfileProjectReference(id, ctx);
+  } catch (error) {
+    ctx.logger?.error?.('useCharacterActions.handleDeleteCharacter.referenceCheck', error, { id });
+    reportStatus({
+      message: 'Could not verify whether a project uses this voice. Nothing was deleted; resolve project or recovery storage issues and try again.',
+      error: true,
+    });
+    return false;
+  }
+  if (reference) {
+    const projectLabel = reference.title ? `“${reference.title}”` : 'a project';
+    const stateLabel = reference.current
+      ? (reference.unsaved ? 'current unsaved project' : 'current open project')
+      : reference.recoverableDraft
+        ? 'recoverable local draft'
+        : 'saved or recoverable project';
+    reportStatus({
+      message: `Cannot delete ${label}: the ${stateLabel} ${projectLabel} uses this voice. Remove or replace that voice assignment first.`,
+      error: true,
+    });
+    return false;
+  }
   try {
     await ctx.library.deleteVoiceRemote?.(id);
     ctx.library.deleteVoice(id);
   } catch (error) {
-    ctx.logger.error('useCharacterActions.handleDeleteCharacter', error, { id });
+    ctx.logger?.error?.('useCharacterActions.handleDeleteCharacter', error, { id });
     reportStatus({ message: error.message || `Could not delete character ${label}.`, error: true });
-    return;
+    return false;
   }
   cancelIfSynthesizing(ctx, id);
   setCachedUploadEntry(ctx.uploadedRefsRef, id, null);
@@ -195,6 +237,7 @@ async function deleteCharacterWithAnchor(id, ctx) {
   ctx.onClearLockedSeed?.(id);
   if (id === ctx.activeCharacter?.id) ctx.onCharacterSelected(DEFAULT_CHARACTER_ID);
   await unpinDeletedAnchor(id, label, ctx, reportStatus);
+  return true;
 }
 
 function updateCharacterAnchorAction(characterId, patch, ctx) {
@@ -252,13 +295,14 @@ export function createCharacterActionHandlers(ctx) {
  * @returns {object} Shared character action handlers.
  */
 export function useCharacterActions(params) {
-  const { lockReferenceAudio, logger } = useStudioServices();
+  const { lockReferenceAudio, logger, voiceProjectReference } = useStudioServices();
   const uploadedRefsRef = useRef({});
   const rerolledIdsRef = useRef(new Set());
   return createCharacterActionHandlers({
     ...params,
     lockReferenceAudio,
     logger,
+    findVoiceProjectReference: voiceProjectReference?.execute,
     uploadedRefsRef,
     rerolledIdsRef,
   });

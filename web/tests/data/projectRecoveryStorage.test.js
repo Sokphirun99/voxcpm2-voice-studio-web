@@ -12,6 +12,7 @@ import {
   getProjectDraft,
   clearProjectDraft,
   buildDraftStorageKey,
+  listProjectDrafts,
   resolveStorage,
 } from '../../src/data/projectRecoveryStorage.js';
 
@@ -21,6 +22,8 @@ function createMockStorage() {
     getItem: key => (store.has(key) ? store.get(key) : null),
     setItem: (key, val) => store.set(key, String(val)),
     removeItem: key => store.delete(key),
+    key: index => Array.from(store.keys())[index] ?? null,
+    get length() { return store.size; },
   };
 }
 
@@ -67,6 +70,32 @@ test('saveProjectDraft and getProjectDraft persist and clear in-flight drafts', 
 
   clearProjectDraft({ projectId: id, workspace: 'tts', storage });
   assert.equal(getProjectDraft({ projectId: id, workspace: 'tts', storage }), null);
+});
+
+test('listProjectDrafts enumerates recoverable drafts without including unrelated storage entries', () => {
+  const storage = createMockStorage();
+  const ttsId = '11111111-1111-4111-8111-111111111111';
+  const subtitleId = '22222222-2222-4222-8222-222222222222';
+  storage.setItem('unrelated-key', JSON.stringify({ snapshot: { voiceId: 'char-ignored' } }));
+  saveProjectDraft({
+    draft: { projectId: ttsId, workspace: 'tts', snapshot: { title: 'TTS draft', payload: { voiceId: 'char-pisey' } } },
+    storage,
+  });
+  saveProjectDraft({
+    draft: { projectId: subtitleId, workspace: 'subtitles', snapshot: { title: 'Subtitle draft', segments: [] } },
+    storage,
+  });
+
+  const drafts = listProjectDrafts({ storage });
+  assert.equal(drafts.length, 2);
+  assert.deepEqual(drafts.map(draft => draft.snapshot.title), ['TTS draft', 'Subtitle draft']);
+});
+
+test('listProjectDrafts fails closed for malformed recovery drafts or non-enumerable storage', () => {
+  const malformedStorage = createMockStorage();
+  malformedStorage.setItem(buildDraftStorageKey('bad-id', 'tts'), '{ invalid: json');
+  assert.throws(() => listProjectDrafts({ storage: malformedStorage }), /could not be read/);
+  assert.throws(() => listProjectDrafts({ storage: { getItem() { return null; } } }), /cannot be enumerated safely/);
 });
 
 test('getProjectDraft and getLastActiveProject recover cleanly from corrupted JSON in storage', () => {

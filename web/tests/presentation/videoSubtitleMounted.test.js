@@ -420,7 +420,7 @@ test('mounted Studio switches to Video to subtitle, extracts speakers, burns MP4
     assert.equal(subPanel.hasAttribute('hidden'), true);
     assert.equal(dom.container.querySelector('#script').value, 'សួស្តីពេលល្ងាច។ សូមស្វាគមន៍ការត្រឡប់មកវិញ។');
 
-    // Verify Sidebar contains only Text to speech and Video to subtitle, while Character library lives inside TTS Voice pane
+    // Verify Sidebar keeps quick voice selection separate from the dedicated My Voices workspace
     const sidebar = dom.container.querySelector('.studio-sidebar');
     assert.equal(sidebar.querySelector('#open-voice-library'), null);
     assert.equal(subPanel.querySelector('#open-voice-library'), null);

@@ -1043,6 +1043,7 @@ export function VideoSubtitleWorkspace({
         || ctrl.recovery?.showDraftBanner
       ),
       hasPersistableWork: ctrl.hasPersistableWork,
+      getCurrentProjectSnapshot: ctrl.getCurrentProjectSnapshot,
       preserveRecoverableDraftForNewProject: ctrl.recovery?.preserveDraftForNewProject,
       preserveSourceMediaForNewProject: ctrl.preserveSourceMediaForNewProject,
       resetForNewProject: () => {

@@ -587,6 +587,30 @@ export function toProjectSummary(record) {
   };
 }
 
+/**
+ * Checks whether a saved project snapshot contains a voice profile reference.
+ * Inputs: a project snapshot and a voice profile identifier.
+ * Outputs: `true` when a `voiceId` or `characterId` field matches the identifier.
+ * Side effects: none.
+ * Failure modes: returns `false` for invalid snapshots or identifiers.
+ * @param {object|null|undefined} project - Full project snapshot, including legacy nested payloads.
+ * @param {string} voiceId - Voice profile identifier to find.
+ * @returns {boolean} Whether the project references the voice profile.
+ */
+export function projectReferencesVoiceProfile(project, voiceId) {
+  if (!project || typeof project !== 'object' || !voiceId) return false;
+  const visited = new WeakSet();
+  const visit = value => {
+    if (!value || typeof value !== 'object' || visited.has(value)) return false;
+    visited.add(value);
+    if (Array.isArray(value)) return value.some(visit);
+    return Object.entries(value).some(([key, nested]) => (
+      ((key === 'voiceId' || key === 'characterId') && nested === voiceId) || visit(nested)
+    ));
+  };
+  return visit(project);
+}
+
 function buildSubtitleSnapshotPayload(spec) {
   const rawDur = Number(spec.mediaDuration ?? spec.payload?.mediaDuration);
   const mediaDuration = Number.isFinite(rawDur) && rawDur > 0 ? Math.round(rawDur * 1000) / 1000 : null;

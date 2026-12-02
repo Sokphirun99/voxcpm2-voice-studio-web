@@ -25,6 +25,7 @@ import {
   normalizeProjectRecord,
   isProjectActive,
   toProjectSummary,
+  projectReferencesVoiceProfile,
   createSubtitleProjectSnapshot,
   createTtsProjectSnapshot,
 } from '../../src/domain/projects.js';
@@ -302,6 +303,21 @@ test('domain projects: toProjectSummary strips payload', () => {
     createdAt: '2026-01-01T00:00:00.000Z',
     updatedAt: '2026-01-02T00:00:00.000Z',
   });
+});
+
+test('domain projects: voice profile reference detection covers nested and cyclic snapshots', () => {
+  const project = {
+    payload: {
+      settings: { voiceId: 'char-pisey' },
+      segments: [{ takes: [{ metadata: { characterId: 'char-malis' } }] }],
+    },
+  };
+  project.payload.parent = project;
+  assert.equal(projectReferencesVoiceProfile(project, 'char-pisey'), true);
+  assert.equal(projectReferencesVoiceProfile(project, 'char-malis'), true);
+  assert.equal(projectReferencesVoiceProfile(project, 'char-missing'), false);
+  assert.equal(projectReferencesVoiceProfile(null, 'char-pisey'), false);
+  assert.equal(projectReferencesVoiceProfile(project, ''), false);
 });
 
 test('domain projects: createSubtitleProjectSnapshot stores metadata not blobs', () => {

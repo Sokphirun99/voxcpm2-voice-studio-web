@@ -1,9 +1,12 @@
-.voice-library .library-filters {
+.voice-library .library-filters,
+.voice-library-workspace .library-filters {
   grid-template-columns: repeat(3, minmax(0, 1fr));
 }
 
 .voice-library .library-search,
-.voice-library .library-language-note {
+.voice-library .library-language-note,
+.voice-library-workspace .library-search,
+.voice-library-workspace .library-language-note {
   grid-column: 1 / -1;
 }
 
@@ -17,6 +20,40 @@
 .library-row-actions {
   flex-wrap: wrap;
   justify-content: flex-end;
+}
+
+.library-row-action-area {
+  display: grid;
+  justify-items: end;
+  gap: 8px;
+  min-width: 0;
+}
+
+.library-action-confirm {
+  max-width: 420px;
+  padding: 9px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--inspector);
+  color: var(--text);
+  font-size: 12px;
+}
+
+.library-action-confirm p {
+  margin: 0;
+  line-height: 1.4;
+}
+
+.library-action-confirm-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.library-confirm-destructive {
+  color: var(--error);
 }
 
 .studio-page .library-favorite,
@@ -50,8 +87,122 @@
   font-size: 12px;
 }
 
+.voice-library-workspace {
+  grid-template-rows: auto minmax(0, 1fr);
+  overflow: hidden;
+  background: var(--window);
+}
+
+.voice-library-workspace-toolbar {
+  align-items: center;
+}
+
+.voice-library-workspace-toolbar > div {
+  min-width: 0;
+}
+
+.voice-library-workspace-toolbar p {
+  margin: 4px 0 0;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.voice-library-workspace-body {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow: auto;
+  padding: 14px 20px 18px;
+}
+
+.voice-library-guidance {
+  display: grid;
+  gap: 5px;
+  margin: 0 0 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--inspector);
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.voice-library-guidance p {
+  margin: 0;
+}
+
+.voice-library-guidance strong {
+  color: var(--text);
+}
+
+.voice-library-action-status {
+  margin: 0 0 8px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.voice-library .voice-library-action-status {
+  margin: 0;
+  padding: 9px 16px;
+  border-bottom: 1px solid var(--line);
+  background: var(--inspector);
+}
+
+.voice-library-action-status.is-error {
+  color: var(--error);
+}
+
+.voice-library-workspace .library-filters {
+  padding: 10px 0 0;
+}
+
+.voice-library-workspace .library-count {
+  margin-inline: 0;
+}
+
+.voice-library-workspace .library-scroll {
+  flex: 1 1 auto;
+  min-height: 150px;
+  overflow-y: auto;
+  padding-inline: 0;
+}
+
+.voice-library-create-panel {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-height: 0;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  overflow: hidden;
+  background: var(--inspector);
+}
+
+.voice-library-create-heading {
+  padding: 12px 16px 0;
+}
+
+.voice-library-create-heading h2 {
+  margin: 0;
+  font-size: 16px;
+}
+
+.voice-library-create-heading p {
+  margin: 4px 0 0;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.voice-library-workspace .library-save-form {
+  flex: 1 1 auto;
+}
+
 @media (max-width: 520px) {
-  .voice-library .library-filters {
+  .voice-library .library-filters,
+  .voice-library-workspace .library-filters {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
@@ -62,5 +213,33 @@
 
   .library-row-actions {
     justify-content: flex-start;
+  }
+
+  .voice-library-workspace-body {
+    padding-inline: 12px;
+  }
+
+  .voice-library-workspace-toolbar {
+    align-items: flex-start;
+  }
+
+  .voice-library-workspace .studio-toolbar h1 {
+    display: block;
+  }
+
+  .voice-library-workspace-toolbar .button {
+    flex-shrink: 0;
+  }
+
+  .voice-library-workspace .library-results li {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .voice-library-workspace .library-row-action-area {
+    justify-items: start;
+  }
+
+  .voice-library .library-row-action-area {
+    justify-items: start;
   }
 }

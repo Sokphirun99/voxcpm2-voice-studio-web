@@ -26,6 +26,7 @@ import { DEFAULT_WORKSPACES, Sidebar } from './Sidebar.jsx';
 import { TextToSpeechWorkspace, buildVoiceActions, clearCharacterLockedSeed, finalizeCharacterGeneration } from './TextToSpeechWorkspace.jsx';
 import { ToastRegion } from './ToastRegion.jsx';
 import { VideoSubtitleWorkspace } from './VideoSubtitleWorkspace.jsx';
+import { VoiceLibraryWorkspace } from './VoiceLibraryWorkspace.jsx';
 import { DEFAULT_WORKSPACE_ID, isMediaWorkspace, isWorkspaceId, workspaceForProject } from '../workspaceRegistry.js';
 
 export { buildVoiceActions, finalizeCharacterGeneration };
@@ -142,11 +143,12 @@ function selectWorkspace(id, setActiveWorkspace, ttsRef) {
   if (id === 'tts') ttsRef.current?.focusScript?.();
 }
 
-function useSharedCharacterCatalog({ ttsRef, onNotify, onUnlockSound }) {
+function useSharedCharacterCatalog({ ttsRef, subtitlesRef, onNotify, onUnlockSound }) {
   const library = useVoiceLibrary();
   const anchorApi = useVoiceAnchors();
   const [selectedCharacterId, setSelectedCharacterId] = useState(DEFAULT_CHARACTER_ID);
   const [lockedSeeds, setLockedSeeds] = useState({});
+  const [actionStatus, setActionStatus] = useState(null);
 
   const activeCharacter = useMemo(
     () => findCharacterById(library.allVoices, selectedCharacterId),
@@ -161,12 +163,19 @@ function useSharedCharacterCatalog({ ttsRef, onNotify, onUnlockSound }) {
     onClearLockedSeed: id => clearCharacterLockedSeed(setLockedSeeds, id),
     onCancelCharacterSynthesis: id => ttsRef.current?.cancelIfCharacter?.(id),
     onCloseLibrary: () => ttsRef.current?.closeLibrary?.(),
-    onStatus: next => ttsRef.current?.setStatus?.(next),
+    onStatus: next => {
+      setActionStatus(next);
+      ttsRef.current?.setStatus?.(next);
+    },
     onNotify,
     onUnlockSound,
+    getCurrentProjectSnapshots: () => [
+      ttsRef.current?.getCurrentProjectSnapshot?.(),
+      subtitlesRef.current?.getCurrentProjectSnapshot?.(),
+    ],
   });
 
-  return { library, anchorApi, activeCharacter, activeAnchor, lockedSeeds, setLockedSeeds, actions };
+  return { library, anchorApi, activeCharacter, activeAnchor, lockedSeeds, setLockedSeeds, actions, actionStatus };
 }
 
 async function resolveProjectSnapshot(project, repo, logger) {
@@ -685,9 +694,11 @@ export function Studio() {
   }, [newProjectTarget, beginNewProject]);
   const catalog = useSharedCharacterCatalog({
     ttsRef,
+    subtitlesRef,
     onNotify: notifications.notify,
     onUnlockSound: notifications.unlockSound,
   });
+  const voiceManagementBusy = Boolean(ttsState.busy || subtitleState.busy || productionJobs.summary.active > 0);
   const canAutoReload = !ttsState.libraryOpen && !ttsState.busy && !ttsState.hasScript && !subtitleState.busy && !subtitleState.hasVideo && !(productionJobs.summary.active > 0);
   const versionCheck = useAppVersionCheck({ canAutoReload });
   const ttsNotices = <WorkspaceNotices engineMeta={engineMeta} refreshEngine={refreshEngine} versionCheck={versionCheck} />;
@@ -697,6 +708,7 @@ export function Studio() {
     anchorApi: catalog.anchorApi,
     activeCharacter: catalog.activeCharacter,
     activeAnchor: catalog.activeAnchor,
+    actionStatus: catalog.actionStatus,
     lockedSeeds: catalog.lockedSeeds,
     setLockedSeeds: catalog.setLockedSeeds,
     characterActions: catalog.actions,
@@ -709,6 +721,7 @@ export function Studio() {
     onUnlockSound: notifications.unlockSound,
     globalTerminology,
     productionJobs,
+    voiceManagementBusy,
   };
 
   const subtitleVoiceCatalog = useMemo(() => ({
@@ -791,6 +804,18 @@ export function Studio() {
           onNotify={notifications.notify}
           projectRepository={services?.projectRepository}
           globalTerminology={globalTerminology}
+        />
+        <VoiceLibraryWorkspace
+          hidden={activeWorkspace !== 'voices'}
+          busy={voiceManagementBusy}
+          library={catalog.library}
+          anchors={catalog.anchorApi.anchors}
+          selectedCharacterId={catalog.activeCharacter.id}
+          actionStatus={catalog.actionStatus}
+          onSelectVoice={voice => catalog.actions.handleSelectCharacter(voice, { fromLibrary: true })}
+          onCreateCharacter={catalog.actions.handleCreateCharacter}
+          onDeleteCharacter={catalog.actions.handleDeleteCharacter}
+          onUnpinAnchor={catalog.actions.handleResetVoice}
         />
         <TextToSpeechWorkspace shared={sharedTts} notices={ttsNotices} hidden={activeWorkspace !== 'tts'} actionsRef={ttsRef}
           externalScript={externalScript} onConsumeExternalScript={handleConsumeExternalScript} autoRestoreLatest={false} />
