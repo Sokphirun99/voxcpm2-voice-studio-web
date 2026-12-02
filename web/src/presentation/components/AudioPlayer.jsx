@@ -7,6 +7,7 @@ import { formatTime, readPlaybackDuration, readPlaybackSeconds } from '../../dom
 import { formatVerificationSummary } from '../../domain/speechVerification.js';
 import { useStudioServices } from '../StudioContext.jsx';
 import { useRecordingMedia } from '../hooks/useRecordingMedia.js';
+import { getSpeechProgressMessage, getSpeechStageDetails } from '../speechWorkflowPresentation.js';
 import { Icon } from './Icon.jsx';
 import { LiveStatusText } from './LiveStatusText.jsx';
 
@@ -111,7 +112,24 @@ function Waveform({ peaks, progress }) {
  * @param {{ status: { message: string, error: boolean } }} props - Status props.
  * @returns {React.ReactElement} Status block.
  */
-function PlaybackInfo({ status, busyMeta }) {
+function GenerationStageDetails({ workflowRun, status }) {
+  const details = getSpeechStageDetails(workflowRun);
+  if (details.length === 0) return null;
+  return (
+    <details className="generation-details">
+      <summary>Generation details</summary>
+      <ol>
+        {details.map((label, index) => <li key={`${label}-${index}`}>{label}</li>)}
+      </ol>
+      {status?.message && <p>{status.message}</p>}
+    </details>
+  );
+}
+
+function PlaybackInfo({ status, busyMeta, mode = 'advanced', workflowRun, recording }) {
+  const simpleMessage = getSpeechProgressMessage({ busy: Boolean(busyMeta?.startedAt), workflowRun, status, recording });
+  const displayedStatus = mode === 'simple' ? { ...status, message: simpleMessage } : status;
+  const busyMessage = mode === 'simple' ? simpleMessage : busyMeta?.message || '';
   return (
     <div className="playback-info">
       <div className="playback-heading">
@@ -122,10 +140,11 @@ function PlaybackInfo({ status, busyMeta }) {
         id="generation-status"
         className={status.error ? 'generation-status is-error' : 'generation-status'}
         role="status"
-        status={status}
+        status={displayedStatus}
         busyStartedAt={busyMeta?.startedAt || null}
-        busyMessage={busyMeta?.message || ''}
+        busyMessage={busyMessage}
       />
+      <GenerationStageDetails workflowRun={workflowRun} status={status} />
     </div>
   );
 }
@@ -325,7 +344,7 @@ function resolveNarrationDownloadName(recording) {
   return 'voxcpm2.wav';
 }
 
-function PlaybackActionButtons({ media, recording, activeCharacter, activeAnchor, verification, onPinTake, onDownload }) {
+function PlaybackActionButtons({ media, recording, activeCharacter, activeAnchor, verification, onPinTake, onDownload, mode = 'advanced' }) {
   const downloadName = resolveNarrationDownloadName(recording);
   const downloadLabel = recording?.isAssembled ? 'Export Narration' : 'Download WAV';
   const downloadTitle = recording?.isAssembled ? 'Export complete assembled narration WAV' : 'Download WAV';
@@ -341,17 +360,19 @@ function PlaybackActionButtons({ media, recording, activeCharacter, activeAnchor
   };
   return (
     <div className="player-actions">
-      {verification?.onVerify && (
-        <button type="button" className="button subtle-button verify-button" id="verify-speech-btn"
-          disabled={!canVerify || verification.checking} aria-busy={verification.checking || undefined}
-          title="Double-check spoken Khmer words using Whisper" onClick={verification.onVerify}>
-          <Icon name="check_circle" /><span>{verification.checking ? 'Checking…' : 'Check words'}</span>
+      <div className="player-advanced-actions" hidden={mode !== 'advanced'}>
+        {verification?.onVerify && (
+          <button type="button" className="button subtle-button verify-button" id="verify-speech-btn"
+            disabled={!canVerify || verification.checking} aria-busy={verification.checking || undefined}
+            title="Double-check spoken Khmer words using Whisper" onClick={verification.onVerify}>
+            <Icon name="check_circle" /><span>{verification.checking ? 'Checking…' : 'Check words'}</span>
+          </button>
+        )}
+        <button type="button" className={pin.isLocked ? 'button lock-button is-locked' : 'button lock-button'}
+          id="lock-voice" disabled={pin.disabled} aria-pressed={pin.isLocked} onClick={onPinTake} title={pin.title}>
+          <Icon name="lock" /><span>{pin.label}</span>
         </button>
-      )}
-      <button type="button" className={pin.isLocked ? 'button lock-button is-locked' : 'button lock-button'}
-        id="lock-voice" disabled={pin.disabled} aria-pressed={pin.isLocked} onClick={onPinTake} title={pin.title}>
-        <Icon name="lock" /><span>{pin.label}</span>
-      </button>
+      </div>
       <a className="button download-button" id="download" href={media.url || undefined}
         download={downloadName} aria-disabled={media.url ? undefined : true} title={downloadTitle}
         onClick={handleDownloadClick}>
@@ -492,7 +513,12 @@ function PlaybackAudioElement({ audioRef, url, logger, setMedia, onPlaybackError
  * @param {object} props - Player props.
  * @returns {React.ReactElement} Audio player dock.
  */
-export function AudioPlayer({ recording, takes = [], activeTakeId = null, activeCharacter, activeAnchor, status, busyMeta = null, verification = null, onPinTake, onSelectTake, onDeleteTake, onPlaybackError, onAudioPlay, onDownload = null }) {
+export function AudioPlayer({
+  recording, takes = [], activeTakeId = null, activeCharacter, activeAnchor,
+  status, busyMeta = null, verification = null, onPinTake, onSelectTake,
+  onDeleteTake, onPlaybackError, onAudioPlay, onDownload = null,
+  mode = 'advanced', workflowRun = null,
+}) {
   const { logger } = useStudioServices();
   const audio = useRef(null);
   const [media, setMedia] = useRecordingMedia(recording);
@@ -518,15 +544,18 @@ export function AudioPlayer({ recording, takes = [], activeTakeId = null, active
 
   return (
     <section className="playback" data-has-audio={media.url ? 'true' : 'false'} aria-labelledby="playback-title">
-      <PlaybackInfo status={status} busyMeta={busyMeta} />
+      <PlaybackInfo status={status} busyMeta={busyMeta} mode={mode}
+        workflowRun={workflowRun} recording={recording} />
       <PlaybackControls media={media} recording={recording} activeCharacter={activeCharacter}
         activeAnchor={activeAnchor} verification={verification} onSeek={handleSeek}
         previewVolumePercent={previewVolumePercent} onPreviewVolumeChange={handlePreviewVolumeChange}
-        onPinTake={onPinTake} onDownload={onDownload}
+        onPinTake={onPinTake} onDownload={onDownload} mode={mode}
         onTogglePlay={() => void toggleAudioElement({ element: audio.current, logger, onPlaybackError })} />
-      <TakeHistoryPills takes={takes} activeTakeId={activeTakeId || recording?.id || null}
-        onSelectTake={onSelectTake} onDeleteTake={onDeleteTake} />
-      <SpeechVerificationPanel verification={verification} />
+      <div className="player-advanced-output" hidden={mode !== 'advanced'}>
+        <TakeHistoryPills takes={takes} activeTakeId={activeTakeId || recording?.id || null}
+          onSelectTake={onSelectTake} onDeleteTake={onDeleteTake} />
+        <SpeechVerificationPanel verification={verification} />
+      </div>
       <PlaybackAudioElement audioRef={audio} url={media.url} logger={logger} setMedia={setMedia} onPlaybackError={onPlaybackError} onPlay={onAudioPlay} />
     </section>
   );

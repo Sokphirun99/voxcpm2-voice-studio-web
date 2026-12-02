@@ -461,6 +461,29 @@ test('mounted Studio auto-locks Take 1 voice for Take 2, ignores duplicate submi
     assert.equal(synthCalls[2].text, 'តម្លៃ ម្ភៃប្រាំដុល្លារ ម៉ោង ដប់ម៉ោងសាមសិបនាទី អស្ចារ្យ!');
     assert.match(synthCalls[2].instruction, /energetic upbeat/i);
 
+    const audioElement = container.querySelector('#audio');
+    const audioSource = audioElement.getAttribute('src');
+    await act(async () => {
+      container.querySelector('#tts-mode-advanced').dispatchEvent({ type: 'click', bubbles: true });
+    });
+    const advancedOutput = container.querySelector('.player-advanced-output');
+    assert.equal(advancedOutput.hasAttribute('hidden'), false);
+    const takeHistory = advancedOutput.querySelector('.take-history');
+    assert.ok(takeHistory);
+    assert.match(takeHistory.textContent, /Take 1/);
+    assert.match(takeHistory.textContent, /Take 2/);
+    assert.match(takeHistory.textContent, /Take 3/);
+    await act(async () => {
+      container.querySelector('#tts-mode-simple').dispatchEvent({ type: 'click', bubbles: true });
+    });
+    assert.strictEqual(container.querySelector('#audio'), audioElement);
+    assert.equal(audioElement.getAttribute('src'), audioSource);
+    assert.equal(advancedOutput.hasAttribute('hidden'), true);
+    await act(async () => {
+      container.querySelector('#tts-mode-advanced').dispatchEvent({ type: 'click', bubbles: true });
+    });
+    assert.equal(advancedOutput.hasAttribute('hidden'), false);
+
     // Reset voice unpins anchor and reverts card to Locks on 1st take
     await act(async () => {
       container.querySelector('#reset-character-voice').dispatchEvent({ type: 'click', bubbles: true });

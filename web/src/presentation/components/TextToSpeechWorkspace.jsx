@@ -63,6 +63,7 @@ import { ExportProjectModal } from './ExportProjectModal.jsx';
 import { Icon } from './Icon.jsx';
 import { MissingAssetBanner } from './MissingAssetBanner.jsx';
 import { ScriptEditor } from './ScriptEditor.jsx';
+import { SpeechCreationFlow } from './SpeechCreationFlow.jsx';
 import { TerminologyManagerModal } from './TerminologyManagerModal.jsx';
 import { Toolbar } from './Toolbar.jsx';
 import { VoiceControls } from './VoiceControls.jsx';
@@ -93,9 +94,9 @@ export function canInsertSampleIntoDraft({
   hasRecoverableDraft = false,
   hasOutput = false,
 } = {}) {
-  const hasGeneratedWork = segments.some(segment => Array.isArray(segment.takes) && segment.takes.length > 0);
+  const hasSegments = Array.isArray(segments) && segments.length > 0;
   return restorationReady && !busy && !hasRecoverableDraft && !hasOutput
-    && !String(script).trim() && !projectId && !hasGeneratedWork;
+    && !String(script).trim() && !projectId && !hasSegments;
 }
 
 function isApplePlatform() {
@@ -331,7 +332,7 @@ function focusValidationField(refs, field) {
   }
 }
 
-function TtsSpeechForm({ state, ctrl, voiceActions, onOpenLibrary }) {
+function TtsSpeechForm({ state, ctrl, voiceActions, onOpenLibrary, presentationMode }) {
   const activeRecording = ctrl.synthesis.recording;
   const chunkCount = Array.isArray(activeRecording?.chunks) ? activeRecording.chunks.length : 0;
   const belongsToOtherCharacter = Boolean(activeRecording?.characterId && activeRecording.characterId !== ctrl.activeCharacter.id);
@@ -396,6 +397,8 @@ function TtsSpeechForm({ state, ctrl, voiceActions, onOpenLibrary }) {
         pronunciationSignature={ctrl.terminologyCtrl?.pronunciationSignature}
         viewMode={state.viewMode}
         onViewModeChange={state.setViewMode}
+        mode={presentationMode}
+        canInsertSample={state.canInsertSample}
         voices={state.library.allVoices}
         defaultVoiceId={ctrl.activeCharacter.id}
         disabled={ctrl.synthesis.busy}
@@ -404,12 +407,14 @@ function TtsSpeechForm({ state, ctrl, voiceActions, onOpenLibrary }) {
         <div className="pane-heading">
           <h2 id="voice-title">Voice</h2>
           <button type="button" className="button subtle-button" id="open-voice-library"
-            aria-haspopup="dialog" onClick={onOpenLibrary}>
-            <Icon name="list_bullet" /><span>Character library</span>
+            aria-haspopup="dialog" onClick={onOpenLibrary}
+            title={presentationMode === 'simple' ? 'Open the library to generate an optional voice preview' : 'Open the full character library'}>
+            <Icon name="list_bullet" /><span>{presentationMode === 'simple' ? 'Browse & preview voices' : 'Character library'}</span>
           </button>
         </div>
         <VoiceControls characters={state.library.allVoices} anchors={state.anchorApi.anchors} activeCharacter={ctrl.activeCharacter}
           activeAnchor={ctrl.activeAnchor} anchorWarning={state.anchorApi.anchorWarning} busy={ctrl.synthesis.busy}
+          mode={presentationMode}
           options={state.options} lastSeed={ctrl.synthesis.lastSeed} lockedSeed={state.lockedSeeds[ctrl.activeCharacter.id] ?? null}
           transcriptRef={state.transcriptRef} actions={voiceActions} glossaryRepository={ctrl.glossaryRepository}
           onOpenTerminology={() => state.setTerminologyModalOpen(true)}
@@ -1127,6 +1132,15 @@ function useTextToSpeechWorkspace({ shared, hidden, actionsRef, externalScript: 
   const count = countGraphemes(script);
   const isOverLimit = count > MAX_SCRIPT_LENGTH;
   const generateDisabled = synthesis.busy || Boolean(synthesis.regeneratingChunk) || !anchorApi.isLoaded || !hasScript || isOverLimit;
+  const canInsertSample = canInsertSampleIntoDraft({
+    script,
+    projectId,
+    segments,
+    busy: synthesis.busy,
+    restorationReady: projectsReady,
+    hasRecoverableDraft: recovery.showDraftBanner,
+    hasOutput: Boolean(synthesis.recording),
+  });
   const state = {
     scriptRef, transcriptRef, script, setScript,
     segments, setSegments, activeSegmentId, setActiveSegmentId,
@@ -1143,7 +1157,7 @@ function useTextToSpeechWorkspace({ shared, hidden, actionsRef, externalScript: 
     canApplySpelling, handleApplySpelling,
     projectTerminology, setProjectTerminology, terminologyModalOpen, setTerminologyModalOpen,
     exportHistory, recordExportHistory, exportModalOpen, setExportModalOpen,
-    options, setOptions, lockedSeeds, setLockedSeeds, library, anchorApi,
+    options, setOptions, lockedSeeds, setLockedSeeds, library, anchorApi, canInsertSample,
     charactersRef, libraryModal, setLibraryModal,
   };
   const ctrl = {
@@ -1165,6 +1179,10 @@ function useTextToSpeechWorkspace({ shared, hidden, actionsRef, externalScript: 
  * @returns {React.ReactElement} Text-to-Speech function workspace.
  */
 export function TextToSpeechWorkspace({ shared, notices, hidden = false, actionsRef, externalScript = '', onConsumeExternalScript, autoRestoreLatest = true }) {
+  const [presentationMode, setPresentationMode] = useState('simple');
+  const handleModeChange = useCallback(mode => {
+    setPresentationMode(mode);
+  }, []);
   const { state, ctrl } = useTextToSpeechWorkspace({ shared, hidden, actionsRef, externalScript, onConsumeExternalScript, autoRestoreLatest });
   const verification = useSpeechVerification({
     recording: ctrl.synthesis.recording,
@@ -1182,7 +1200,7 @@ export function TextToSpeechWorkspace({ shared, notices, hidden = false, actions
     detectedLanguage: ctrl.projectSourceLanguage || '',
   }), [ctrl.projectTitle, ctrl.synthesis.recording, state.segments, ctrl.projectSourceLanguage]);
   return (
-    <div className="workspace-panel" hidden={hidden}>
+    <div className="workspace-panel tts-workspace-panel" data-mode={presentationMode} hidden={hidden}>
       <div className="workspace-notices">
         {notices}
         <DraftRecoveryBanner
@@ -1203,11 +1221,24 @@ export function TextToSpeechWorkspace({ shared, notices, hidden = false, actions
       <Toolbar busy={ctrl.synthesis.busy} generateDisabled={ctrl.generateDisabled}
         shortcut={isApplePlatform() ? '⌘ Enter' : 'Ctrl Enter'} onCancel={ctrl.synthesis.cancel}
         autosave={ctrl.autosave}
+        mode={presentationMode}
+        onModeChange={handleModeChange}
         onOpenExport={() => state.setExportModalOpen(true)}
         exportHistoryCount={ctrl.exportHistory.length} />
-      <TtsSpeechForm state={state} ctrl={ctrl} voiceActions={voiceActions}
+      {presentationMode === 'simple' && (
+        <SpeechCreationFlow
+          script={state.script}
+          characterSelected={Boolean(ctrl.activeCharacter)}
+          canGenerate={!ctrl.generateDisabled}
+          isOverLimit={ctrl.isOverLimit}
+          busy={ctrl.synthesis.busy}
+          hasRecording={Boolean(ctrl.synthesis.recording)}
+        />
+      )}
+      <TtsSpeechForm state={state} ctrl={ctrl} voiceActions={voiceActions} presentationMode={presentationMode}
         onOpenLibrary={() => state.setLibraryModal({ open: true, openForm: false })} />
-      <AudioPlayer recording={ctrl.synthesis.recording} takes={ctrl.synthesis.takes}
+      <AudioPlayer mode={presentationMode} workflowRun={shared?.workflowRun || null}
+        recording={ctrl.synthesis.recording} takes={ctrl.synthesis.takes}
         activeTakeId={ctrl.synthesis.activeTakeId} activeCharacter={ctrl.activeCharacter} activeAnchor={ctrl.activeAnchor}
         status={ctrl.synthesis.status} busyMeta={ctrl.synthesis.busyMeta} verification={verification}
         onSelectTake={ctrl.synthesis.selectTake} onDeleteTake={ctrl.synthesis.deleteTake}

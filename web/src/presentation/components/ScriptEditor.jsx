@@ -56,25 +56,32 @@ function EditorSegmentAudioActions({ effectiveMode, hasTakesToRestitch, onRestit
 }
 
 function EditorHeadingActions(props) {
-  const { canFormatNumbers, canApplySpelling, onApplySpelling, script, onReplaceScript, segmentsCount, effectiveMode, onToggleMode, disabled } = props;
+  const {
+    canFormatNumbers, canApplySpelling, onApplySpelling, script, onReplaceScript,
+    segmentsCount, effectiveMode, onToggleMode, disabled, mode, canInsertSample,
+  } = props;
   return (
     <div className="editor-heading-actions">
-      <EditorViewToggle segmentsCount={segmentsCount} effectiveMode={effectiveMode} onToggleMode={onToggleMode} />
-      <EditorSegmentAudioActions {...props} />
-      {canApplySpelling && onApplySpelling && (
-        <button type="button" className="button subtle-button" id="apply-tts-spelling"
-          disabled={disabled} onClick={onApplySpelling}>
-          <Icon name="check_circle" />Apply spelling
-        </button>
-      )}
-      {canFormatNumbers && (
-        <button type="button" className="button subtle-button" id="format-khmer-numbers"
-          onClick={() => onReplaceScript(expandKhmerNumbers(script))}>
-          Speak numbers in Khmer
-        </button>
-      )}
+      <div className="editor-advanced-actions" hidden={mode !== 'advanced'}>
+        <EditorViewToggle segmentsCount={segmentsCount} effectiveMode={effectiveMode} onToggleMode={onToggleMode} />
+        <EditorSegmentAudioActions {...props} />
+        {canApplySpelling && onApplySpelling && (
+          <button type="button" className="button subtle-button" id="apply-tts-spelling"
+            disabled={disabled} onClick={onApplySpelling}>
+            <Icon name="check_circle" />Apply spelling
+          </button>
+        )}
+        {canFormatNumbers && (
+          <button type="button" className="button subtle-button" id="format-khmer-numbers"
+            onClick={() => onReplaceScript(expandKhmerNumbers(script))}>
+            Speak numbers in Khmer
+          </button>
+        )}
+      </div>
       <button type="button" className="button subtle-button" id="khmer-example"
-        onClick={() => onReplaceScript(KHMER_SCRIPT_SAMPLE)}>
+        disabled={!canInsertSample}
+        title={canInsertSample ? 'Insert a Khmer example into a new, empty draft' : 'Khmer sample text is available only in a new, empty audio draft'}
+        onClick={() => { if (canInsertSample) onReplaceScript(KHMER_SCRIPT_SAMPLE); }}>
         <Icon name="text_quote" />Khmer example
       </button>
     </div>
@@ -102,14 +109,32 @@ function EditorSegmentView({ props }) {
 }
 
 function EditorContent({ props, effectiveMode }) {
-  const isSegments = effectiveMode === 'segments' && props.segments?.length > 0;
+  const hasSegments = props.segments?.length > 0;
+  const showSegments = props.mode === 'advanced' && effectiveMode === 'segments' && hasSegments;
+  const hasScript = Boolean(String(props.script || '').trim());
   return (
     <>
-      <textarea id="script" ref={props.scriptInput} aria-label="Script" aria-describedby="character-count"
+      <textarea id="script" ref={props.scriptInput} aria-label="Script"
+        aria-describedby={`script-guidance character-count${!hasScript ? ' script-validation-empty' : ''}${props.isOverLimit ? ' script-validation' : ''}`}
         placeholder="Write or paste the text you want to hear…" spellCheck={false}
-        required={!isSegments} style={isSegments ? { display: 'none' } : undefined}
+        required={!showSegments} style={showSegments ? { display: 'none' } : undefined}
         value={props.script} onChange={event => props.onScriptChange(event.target.value)} onKeyDown={props.onScriptKey} />
-      {isSegments && <EditorSegmentView props={props} />}
+      {!showSegments && (
+        <div className="script-guidance">
+          <p id="script-guidance">Write or paste up to {MAX_SCRIPT_LENGTH.toLocaleString()} characters. Khmer and English are supported.</p>
+          {!hasScript && <p id="script-validation-empty" className="script-validation">Enter text to enable Generate speech.</p>}
+          {props.isOverLimit && (
+            <p id="script-validation" className="script-validation" role="alert">
+              Remove {props.count - MAX_SCRIPT_LENGTH} {props.count - MAX_SCRIPT_LENGTH === 1 ? 'character' : 'characters'} to generate speech.
+            </p>
+          )}
+        </div>
+      )}
+      {hasSegments && (
+        <div className="editor-segment-view" hidden={!showSegments}>
+          <EditorSegmentView props={props} />
+        </div>
+      )}
     </>
   );
 }
@@ -117,8 +142,9 @@ function EditorContent({ props, effectiveMode }) {
 function EditorFooter({ count, isOverLimit, script, onReplaceScript }) {
   return (
     <div className="editor-footer">
-      <span id="character-count" className={isOverLimit ? 'is-limit' : undefined}>
+      <span id="character-count" className={isOverLimit ? 'is-limit' : undefined} role="status" aria-live="polite">
         {count.toLocaleString()} / {MAX_SCRIPT_LENGTH.toLocaleString()} {count === 1 ? 'character' : 'characters'}
+        {isOverLimit ? ` · Remove ${count - MAX_SCRIPT_LENGTH} to continue` : ''}
       </span>
       <button type="button" className="button subtle-button clear-button" id="clear-script"
         disabled={!script} onClick={() => onReplaceScript('')}>Clear</button>
@@ -136,11 +162,15 @@ function EditorFooter({ count, isOverLimit, script, onReplaceScript }) {
  * @returns {React.ReactElement} Script editor section.
  */
 export function ScriptEditor(props) {
-  const { script, count, isOverLimit, onReplaceScript, segmentsPanel = null, segments = [], viewMode, onViewModeChange } = props;
+  const {
+    script, count, isOverLimit, onReplaceScript, segmentsPanel = null, segments = [],
+    viewMode, onViewModeChange, mode = 'advanced',
+  } = props;
   const [localMode, setLocalMode] = useState(viewMode || 'script');
-  const effectiveMode = (segments.length === 0) ? 'script' : (viewMode || localMode);
+  const effectiveMode = segments.length === 0 ? 'script' : (viewMode || localMode);
   const handleToggle = mode => (onViewModeChange ? onViewModeChange(mode) : setLocalMode(mode));
   const canFormatNumbers = hasConvertibleKhmerNumbers(script);
+  const canInsertSample = props.canInsertSample ?? !String(script || '').trim();
 
   return (
     <section className="editor" aria-labelledby="editor-title">
@@ -152,13 +182,14 @@ export function ScriptEditor(props) {
           onReplaceScript={onReplaceScript} segmentsCount={segments.length}
           effectiveMode={effectiveMode} onToggleMode={handleToggle}
           onRestitchSegments={props.onRestitchSegments}
-          onExportNarration={props.onExportNarration}
-          onQueueBatchJob={props.onQueueBatchJob}
-          hasTakesToRestitch={props.hasTakesToRestitch} disabled={props.disabled} />
+           onExportNarration={props.onExportNarration}
+           onQueueBatchJob={props.onQueueBatchJob}
+           hasTakesToRestitch={props.hasTakesToRestitch} disabled={props.disabled}
+           mode={mode} canInsertSample={canInsertSample} />
       </div>
-      <EditorContent props={props} effectiveMode={effectiveMode} />
+      <EditorContent props={{ ...props, count, isOverLimit }} effectiveMode={effectiveMode} />
       <EditorFooter count={count} isOverLimit={isOverLimit} script={script} onReplaceScript={onReplaceScript} />
-      {segmentsPanel}
+      {segmentsPanel && <div className="editor-advanced-output" hidden={mode !== 'advanced'}>{segmentsPanel}</div>}
     </section>
   );
 }

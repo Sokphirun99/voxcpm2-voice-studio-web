@@ -320,6 +320,7 @@ export function Studio() {
     refreshEngine,
     offlineReadiness,
     onWorkflowRun: setSpeechWorkflowRun,
+    workflowRun: speechWorkflowRun,
     onTtsStateChange: handleTtsStateChange,
     onNotify: notifications.notify,
     onUnlockSound: notifications.unlockSound,

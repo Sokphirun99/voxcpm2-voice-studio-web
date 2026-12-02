@@ -7466,3 +7466,181 @@ a {
   .studio-page .player-actions { grid-column: auto; display: flex; gap: 4px; }
   .studio-page :is(.lock-button, .download-button) { min-height: 44px; padding-inline: 8px; font-size: 11px; }
 }
+
+/* Phase 4 TTS simple/advanced presentation. */
+.tts-workspace-panel[data-mode="simple"] {
+  grid-template-rows: auto auto auto minmax(0, 1fr) auto;
+}
+
+.tts-workspace-panel[data-mode="advanced"] {
+  grid-template-rows: auto auto minmax(0, 1fr) auto;
+}
+
+.tts-mode-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: var(--control);
+}
+
+.tts-mode-switch button {
+  min-height: 32px;
+  padding: 5px 10px;
+  border: 0;
+  border-radius: 5px;
+  color: var(--muted);
+  background: transparent;
+  font-size: 12px;
+}
+
+.tts-mode-switch button.is-active {
+  color: var(--text);
+  background: var(--toolbar);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.18);
+}
+
+.tts-simple-flow {
+  min-width: 0;
+  padding: 10px 24px;
+  border-bottom: 1px solid var(--line);
+  background: var(--toolbar);
+}
+
+.tts-simple-flow ol {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+  max-width: 1100px;
+  margin: 0 auto;
+  padding: 0;
+  list-style: none;
+}
+
+.tts-simple-flow li {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+  color: var(--muted);
+}
+
+.tts-step-number {
+  display: grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  flex: 0 0 26px;
+  border: 1px solid var(--line);
+  border-radius: 50%;
+  color: var(--muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.tts-step-copy {
+  display: grid;
+  min-width: 0;
+  gap: 1px;
+}
+
+.tts-step-copy strong {
+  overflow: hidden;
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 550;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tts-step-status {
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.tts-simple-flow li[data-state="complete"] .tts-step-number,
+.tts-simple-flow li[data-state="ready"] .tts-step-number {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.tts-simple-flow li[aria-current="step"] .tts-step-number {
+  border: 2px solid var(--accent);
+  color: var(--text);
+  font-weight: 700;
+}
+
+.tts-simple-flow li[data-state="invalid"] .tts-step-number,
+.tts-simple-flow li[data-state="invalid"] .tts-step-status {
+  border-color: var(--error);
+  color: var(--error);
+}
+
+.script-guidance {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 4px 14px;
+  margin: 8px 24px 0;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.script-guidance p { margin: 0; }
+.script-guidance .script-validation { color: var(--muted); }
+.script-guidance #script-validation { color: var(--error); font-weight: 550; }
+
+.simple-voice-guidance {
+  margin: 12px 0 0;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.generation-details {
+  margin-top: 5px;
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.generation-details summary {
+  width: fit-content;
+  cursor: pointer;
+}
+
+.generation-details ol {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+  margin: 6px 0;
+  padding-inline-start: 18px;
+}
+
+.generation-details p {
+  margin: 4px 0 0;
+  overflow-wrap: anywhere;
+}
+
+.editor-advanced-output[hidden] { display: none !important; }
+.editor-advanced-actions[hidden],
+.character-advanced-actions[hidden],
+.voice-advanced-controls[hidden],
+.editor-segment-view[hidden] { display: none !important; }
+
+.editor-advanced-actions {
+  display: contents;
+}
+.player-advanced-actions { display: contents; }
+.player-advanced-actions[hidden],
+.player-advanced-output[hidden] { display: none !important; }
+
+@media (max-width: 640px) {
+  .tts-mode-switch button { min-height: 44px; }
+  .tts-simple-flow { padding: 10px 14px; }
+  .tts-simple-flow ol { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 8px; }
+  .tts-step-copy strong { white-space: normal; }
+  .script-guidance { margin-inline: 14px; }
+}

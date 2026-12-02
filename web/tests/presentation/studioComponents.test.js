@@ -38,7 +38,7 @@ async function withViteSsr(run) {
   }
 }
 
-test('Studio SSR renders Narakeet-style Character UI without Voice type, Delivery, or Conversation bloat', async () => {
+test('Studio SSR defaults to guided simple flow with advanced controls hidden', async () => {
   await withViteSsr(async vite => {
     const { StudioProvider } = await vite.ssrLoadModule('/src/presentation/StudioContext.jsx');
     const { ErrorBoundary } = await vite.ssrLoadModule('/src/presentation/components/ErrorBoundary.jsx');
@@ -56,13 +56,124 @@ test('Studio SSR renders Narakeet-style Character UI without Voice type, Deliver
     assert.match(html, /aria-label="Collapse sidebar"/);
     assert.match(html, /aria-controls="studio-sidebar"/);
     assert.ok(html.includes('id="character-select"'));
-    assert.ok(html.includes('ID: char-nisa'));
+    assert.ok(html.includes('value="char-nisa"'));
     assert.ok(html.includes('Locks on 1st take'));
     assert.ok(html.includes('Khmer example'));
-    assert.ok(html.includes('Character library'));
+    assert.ok(html.includes('Browse &amp; preview voices'));
+    assert.ok(html.includes('aria-label="Speech creation steps"'));
+    assert.ok(html.includes('data-mode="simple"'));
+    assert.match(html, /class="voice-advanced-controls" hidden=""/);
+    assert.ok(html.includes('id="guidance"'));
     assert.equal(html.includes('id="engine"'), false);
     assert.equal(html.includes('VoxCPM2 online'), false);
     assert.ok(!/Voice type|Speaking speed|Conversation \(2/i.test(html));
+  });
+});
+
+test('TTS toolbar exposes a keyboard-operable simple/advanced mode switch', async () => {
+  await withViteSsr(async vite => {
+    const { Toolbar } = await vite.ssrLoadModule('/src/presentation/components/Toolbar.jsx');
+    const html = renderToStaticMarkup(React.createElement(Toolbar, {
+      busy: false,
+      generateDisabled: true,
+      shortcut: 'Ctrl Enter',
+      mode: 'simple',
+      onModeChange() {},
+    }));
+
+    assert.match(html, /id="tts-mode-simple"[^>]*aria-pressed="true"/);
+    assert.match(html, /id="tts-mode-advanced"[^>]*aria-pressed="false"/);
+    assert.match(html, /aria-label="Speech workspace mode"/);
+  });
+});
+
+test('simple TTS voice controls expose voice preview access without engine settings', async () => {
+  await withViteSsr(async vite => {
+    const { VoiceControls } = await vite.ssrLoadModule('/src/presentation/components/VoiceControls.jsx');
+    const html = renderToStaticMarkup(React.createElement(VoiceControls, {
+      mode: 'simple',
+      characters: BUILT_IN_VOICES,
+      anchors: {},
+      activeCharacter: CHAR_NISA,
+      activeAnchor: null,
+      busy: false,
+      options: { guidance: 2, steps: 10, seed: '' },
+      lastSeed: null,
+      transcriptRef: { current: null },
+      actions: { onSelectCharacter() {}, onOpenNewCharacter() {} },
+      onOpenTerminology() {},
+    }));
+
+    assert.ok(html.includes('id="character-select"'));
+    assert.ok(html.includes('Locks on 1st take'));
+    assert.match(html, /class="voice-advanced-controls" hidden=""/);
+    assert.match(html, /id="guidance"/);
+    assert.match(html, /id="open-tts-terminology"/);
+    assert.match(html, /id="upload-reference-audio"/);
+    assert.match(html, /id="new-character-button" hidden=""/);
+    assert.match(html, /id="character-details-toggle" hidden=""/);
+  });
+});
+
+test('simple ScriptEditor keeps an existing script safe and displays actionable input guidance', async () => {
+  await withViteSsr(async vite => {
+    const { ScriptEditor } = await vite.ssrLoadModule('/src/presentation/components/ScriptEditor.jsx');
+    const html = renderToStaticMarkup(React.createElement(ScriptEditor, {
+      scriptInput: { current: null },
+      script: 'Existing words',
+      count: 14,
+      isOverLimit: false,
+      canInsertSample: false,
+      mode: 'simple',
+      viewMode: 'segments',
+      onReplaceScript() {},
+      onScriptChange() {},
+    }));
+
+    assert.match(html, /id="script-guidance"/);
+    assert.match(html, /10,000/);
+    assert.match(html, /id="khmer-example"[^>]*disabled=""/);
+    assert.match(html, /class="editor-advanced-actions" hidden=""/);
+    assert.equal(html.includes('id="view-mode-segments"'), false);
+    assert.ok(html.includes('id="format-khmer-numbers"') === false);
+
+    const overLimitHtml = renderToStaticMarkup(React.createElement(ScriptEditor, {
+      scriptInput: { current: null },
+      script: ' '.repeat(10_001),
+      count: 10_001,
+      isOverLimit: true,
+      canInsertSample: false,
+      mode: 'simple',
+      onReplaceScript() {},
+      onScriptChange() {},
+    }));
+    assert.match(overLimitHtml, /aria-describedby="script-guidance character-count script-validation-empty script-validation"/);
+    assert.match(overLimitHtml, /Remove 1 character to generate speech/);
+  });
+});
+
+test('simple AudioPlayer shows plain-language progress and keeps cache details optional', async () => {
+  await withViteSsr(async vite => {
+    const { StudioProvider } = await vite.ssrLoadModule('/src/presentation/StudioContext.jsx');
+    const { AudioPlayer } = await vite.ssrLoadModule('/src/presentation/components/AudioPlayer.jsx');
+    const html = renderToStaticMarkup(React.createElement(
+      StudioProvider,
+      { services: createStubServices() },
+      React.createElement(AudioPlayer, {
+        mode: 'simple',
+        workflowRun: { stages: ['prepare', 'cache', 'generate', 'finish', 'ready'], status: 'done' },
+        recording: { id: 'tts-ready', elapsedMs: 120, sizeBytes: 42 },
+        activeCharacter: CHAR_NISA,
+        status: { message: 'Audio ready · cached · Nisa (char-nisa) · Seed 54', error: false },
+      })
+    ));
+
+    assert.match(html, /id="generation-status"[^>]*>Audio ready · 120ms · 42 B/);
+    assert.match(html, /<details class="generation-details">/);
+    assert.ok(html.includes('Matching audio checked'));
+    assert.ok(html.includes('cached · Nisa (char-nisa) · Seed 54'));
+    assert.match(html, /class="player-advanced-actions" hidden=""/);
+    assert.match(html, /class="player-advanced-output" hidden=""/);
   });
 });
 

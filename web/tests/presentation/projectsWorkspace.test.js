@@ -829,5 +829,7 @@ test('audio samples are rejected for saved, busy, non-empty, generated, or recov
     assert.equal(canInsertSampleIntoDraft({ hasOutput: true }), false);
     assert.equal(canInsertSampleIntoDraft({ restorationReady: false }), false);
     assert.equal(canInsertSampleIntoDraft({ segments: [{ takes: [{ id: 'take-1' }] }] }), false);
+    assert.equal(canInsertSampleIntoDraft({ segments: [{ text: 'Unsaved segment' }] }), false);
+    assert.equal(canInsertSampleIntoDraft({ script: '   ' }), true);
   });
 });

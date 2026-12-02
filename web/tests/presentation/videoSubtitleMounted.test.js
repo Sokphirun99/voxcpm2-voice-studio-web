@@ -437,6 +437,7 @@ test('mounted Studio switches to Video to subtitle, extracts speakers, burns MP4
     assert.equal(dialog.open, false);
     assert.notEqual(dom.container.querySelector('#character-select').value, 'char-nisa');
 
+    await act(async () => { dom.container.querySelector('#tts-mode-advanced').click(); });
     await act(async () => { dom.container.querySelector('#new-character-button').click(); });
     assert.equal(dialog.open, true);
     assert.ok(dialog.querySelector('#save-voice-name'));
@@ -2534,6 +2535,101 @@ test('mounted TextToSpeechWorkspace autosaves and restores the current script pr
       await new Promise(resolve => setTimeout(resolve, 0));
     });
     assert.equal(dom.container.querySelector('#script').value, 'Edited script survives refresh');
+  } finally {
+    await act(async () => { root?.unmount(); });
+    await vite.close();
+    dom.restore();
+  }
+});
+
+test('mounted TTS mode switch preserves script and advanced segment view state', async () => {
+  const dom = createDomShim();
+  const React = (await import('react')).default;
+  const { act } = await import('react');
+  const { createRoot } = await import('react-dom/client');
+  const vite = await createServer({
+    root: WEB_ROOT,
+    server: { middlewareMode: true, hmr: false, ws: false, watch: null },
+    appType: 'custom',
+    optimizeDeps: { noDiscovery: true },
+  });
+  let root = null;
+  try {
+    const { StudioProvider } = await vite.ssrLoadModule('/src/presentation/StudioContext.jsx');
+    const { TextToSpeechWorkspace } = await vite.ssrLoadModule('/src/presentation/components/TextToSpeechWorkspace.jsx');
+    const voice = BUILT_IN_VOICES.find(item => item.id === 'char-nisa');
+    const shared = {
+      library: {
+        allVoices: BUILT_IN_VOICES, matches: [], warning: null, storageStats: null,
+        refreshStats() {}, filters: { search: '', source: '', category: '' }, updateFilter() {},
+      },
+      anchorApi: { isLoaded: true, anchors: {}, anchorWarning: null },
+      activeCharacter: voice,
+      activeAnchor: null,
+      lockedSeeds: {},
+      setLockedSeeds() {},
+      characterActions: {
+        handleSelectCharacter() {}, handleUploadSample() {}, handleResetVoice() {}, handleUpdateAnchor() {},
+        handleCreateCharacter() {}, handleDeleteCharacter() {}, handlePinCurrentTake() {},
+      },
+      refreshEngine() {},
+      onTtsStateChange() {},
+      onNotify() {},
+    };
+    const services = {
+      logger: { debug() {}, warn() {}, error() {} },
+      synthesizeSpeech: { execute: async () => ({}) },
+    };
+    function WorkspaceHarness() {
+      const [activeCharacter, setActiveCharacter] = React.useState(voice);
+      const sharedWithVoice = {
+        ...shared,
+        activeCharacter,
+        characterActions: {
+          ...shared.characterActions,
+          handleSelectCharacter: id => setActiveCharacter(BUILT_IN_VOICES.find(item => item.id === id) || voice),
+        },
+      };
+      return React.createElement(StudioProvider, { services },
+        React.createElement(TextToSpeechWorkspace, { shared: sharedWithVoice, autoRestoreLatest: false }));
+    }
+    root = createRoot(dom.container);
+    await act(async () => {
+      root.render(React.createElement(WorkspaceHarness));
+      await new Promise(resolve => setTimeout(resolve, 0));
+    });
+
+    assert.equal(dom.container.querySelector('#tts-mode-simple').getAttribute('aria-pressed'), 'true');
+    const audioElement = dom.container.querySelector('#audio');
+    const voiceSelector = dom.container.querySelector('#character-select');
+    const script = dom.container.querySelector('#script');
+    await act(async () => {
+      script._value = 'One sentence. Another sentence.';
+      script.dispatchEvent({ type: 'input', bubbles: true, target: script });
+    });
+    await act(async () => {
+      voiceSelector.value = 'char-kiri';
+      voiceSelector.dispatchEvent({ type: 'change', bubbles: true, target: voiceSelector });
+    });
+    assert.equal(dom.container.querySelector('#character-select').value, 'char-kiri');
+    await act(async () => { dom.container.querySelector('#tts-mode-advanced').click(); });
+    assert.equal(dom.container.querySelector('#tts-mode-advanced').getAttribute('aria-pressed'), 'true');
+    assert.strictEqual(dom.container.querySelector('#audio'), audioElement);
+    assert.strictEqual(dom.container.querySelector('#character-select'), voiceSelector);
+    assert.ok(dom.container.querySelector('#view-mode-segments'));
+    await act(async () => { dom.container.querySelector('#view-mode-segments').click(); });
+    assert.equal(dom.container.querySelector('#view-mode-segments').getAttribute('aria-selected'), 'true');
+
+    await act(async () => { dom.container.querySelector('#tts-mode-simple').click(); });
+    assert.equal(dom.container.querySelector('#tts-mode-simple').getAttribute('aria-pressed'), 'true');
+    assert.equal(dom.container.querySelector('#script').value, 'One sentence. Another sentence.');
+    assert.equal(dom.container.querySelector('#character-select').value, 'char-kiri');
+    assert.strictEqual(dom.container.querySelector('#audio'), audioElement);
+    assert.equal(dom.container.querySelector('.editor-advanced-actions').hasAttribute('hidden'), true);
+
+    await act(async () => { dom.container.querySelector('#tts-mode-advanced').click(); });
+    assert.equal(dom.container.querySelector('#view-mode-segments').getAttribute('aria-selected'), 'true');
+    assert.equal(dom.container.querySelector('#script').value, 'One sentence. Another sentence.');
   } finally {
     await act(async () => { root?.unmount(); });
     await vite.close();

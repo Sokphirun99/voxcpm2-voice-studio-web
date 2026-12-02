@@ -23,14 +23,15 @@ import { PronunciationRulesControl } from './PronunciationRulesControl.jsx';
  * @param {{ characters: Array<object>, anchors: Record<string, object>, selectedId: string, onSelectId: (id: string) => void, onNewCharacter: () => void }} props - Selector props.
  * @returns {React.ReactElement} Character selector field.
  */
-function CharacterSelector({ characters, anchors, selectedId, onSelectId, onNewCharacter }) {
+function CharacterSelector({ characters, anchors, selectedId, onSelectId, onNewCharacter, showNewCharacter = true }) {
   const groups = groupCharactersByCategory(characters);
   return (
     <div className="character-selector-block">
       <div className="field-label-row">
         <label className="field-label" htmlFor="character-select">Character</label>
-        <button type="button" className="button subtle-button save-voice-trigger" id="new-character-button" onClick={onNewCharacter}>
-          + New character
+        <button type="button" className="button subtle-button save-voice-trigger" id="new-character-button"
+          hidden={!showNewCharacter} onClick={onNewCharacter}>
+            + New character
         </button>
       </div>
       <div className="select-field">
@@ -113,7 +114,7 @@ function CharacterVoiceActions({ hasAnchor, disabled, onUploadSample, onResetVoi
  * @param {{ character: object, hasAnchor: boolean, detailsOpen: boolean, onToggleDetails: () => void, onCloseDetails: () => void }} props - Header props.
  * @returns {React.ReactElement} Card header.
  */
-function CharacterCardHeader({ character, hasAnchor, detailsOpen, onToggleDetails, onCloseDetails }) {
+function CharacterCardHeader({ character, hasAnchor, detailsOpen, onToggleDetails, onCloseDetails, showDetails = true }) {
   return (
     <div className="character-card-head">
       <div className="character-card-title">
@@ -125,7 +126,7 @@ function CharacterCardHeader({ character, hasAnchor, detailsOpen, onToggleDetail
           {hasAnchor ? 'Voice locked' : 'Locks on 1st take'}
         </span>
         <button type="button" className="character-details-toggle" id="character-details-toggle"
-          aria-expanded={detailsOpen} aria-controls="character-details-panel" aria-label="Character details"
+          hidden={!showDetails} aria-expanded={detailsOpen} aria-controls="character-details-panel" aria-label="Character details"
           onClick={onToggleDetails} onKeyDown={event => { if (event.key === 'Escape') onCloseDetails(); }}>
           <Icon name="chevron_down" />
         </button>
@@ -159,17 +160,25 @@ function CharacterDetailsPanel({ character, anchor, busy, detailsOpen, transcrip
  * @param {object} props - Card props.
  * @returns {React.ReactElement} Character card.
  */
-function CharacterIdentityCard({ character, anchor, busy, transcriptRef, onUploadSample, onResetVoice, onUpdateAnchor }) {
+function CharacterIdentityCard({ character, anchor, busy, transcriptRef, onUploadSample, onResetVoice, onUpdateAnchor, mode = 'advanced' }) {
   const [detailsOpen, setDetailsOpen] = useState(false);
   const hasAnchor = Boolean(anchor?.blob);
   return (
     <div className="character-card" id="active-character-card">
       <CharacterCardHeader character={character} hasAnchor={hasAnchor} detailsOpen={detailsOpen}
-        onToggleDetails={() => setDetailsOpen(prev => !prev)} onCloseDetails={() => setDetailsOpen(false)} />
-      <CharacterVoiceActions hasAnchor={hasAnchor} disabled={busy}
-        onUploadSample={onUploadSample} onResetVoice={onResetVoice} />
-      <CharacterDetailsPanel character={character} anchor={anchor} busy={busy} detailsOpen={detailsOpen}
-        transcriptRef={transcriptRef} onUpdateAnchor={onUpdateAnchor} />
+        onToggleDetails={() => setDetailsOpen(prev => !prev)} onCloseDetails={() => setDetailsOpen(false)}
+        showDetails={mode === 'advanced'} />
+      {mode === 'simple' && (
+        <p className="simple-voice-guidance">
+          {hasAnchor ? 'This voice is locked to its saved sample.' : 'This voice becomes consistent after its first generation.'}
+        </p>
+      )}
+      <div className="character-advanced-actions" hidden={mode !== 'advanced'}>
+          <CharacterVoiceActions hasAnchor={hasAnchor} disabled={busy}
+            onUploadSample={onUploadSample} onResetVoice={onResetVoice} />
+          <CharacterDetailsPanel character={character} anchor={anchor} busy={busy} detailsOpen={detailsOpen}
+            transcriptRef={transcriptRef} onUpdateAnchor={onUpdateAnchor} />
+      </div>
     </div>
   );
 }
@@ -341,6 +350,7 @@ function AdvancedSection({ options, lastSeed, lockedSeed = null, isExactClone = 
  * @returns {React.ReactElement} Voice controls panel.
  */
 export function VoiceControls({
+  mode = 'advanced',
   characters,
   anchors,
   activeCharacter,
@@ -363,21 +373,25 @@ export function VoiceControls({
     <div className="voice-body">
       {anchorWarning && <p className="voice-warning" role="alert">{anchorWarning}</p>}
       <CharacterSelector characters={characters} anchors={anchors} selectedId={activeCharacter.id}
-        onSelectId={actions.onSelectCharacter} onNewCharacter={actions.onOpenNewCharacter} />
+        onSelectId={actions.onSelectCharacter} onNewCharacter={actions.onOpenNewCharacter}
+        showNewCharacter={mode === 'advanced'} />
       <CharacterIdentityCard character={activeCharacter} anchor={activeAnchor} busy={busy} transcriptRef={transcriptRef}
-        onUploadSample={actions.onUploadSample} onResetVoice={actions.onResetVoice} onUpdateAnchor={actions.onUpdateAnchor} />
-      {onOpenTerminology && (
-        <div className="advanced terminology-trigger-wrap">
-          <button type="button" className="advanced-button" id="open-tts-terminology" aria-haspopup="dialog"
-            disabled={busy} onClick={onOpenTerminology}>
-            <span>Project terminology{termCountLabel}</span>
-            <Icon name="list_bullet" />
-          </button>
-        </div>
-      )}
-      <PronunciationRulesControl glossaryRepository={glossaryRepository} disabled={busy} onSaved={onGlossarySaved} />
-      <AdvancedSection options={options} lastSeed={lastSeed} lockedSeed={lockedSeed}
-        isExactClone={isExactClone} onChange={actions.onChangeOption} />
+        onUploadSample={actions.onUploadSample} onResetVoice={actions.onResetVoice}
+        onUpdateAnchor={actions.onUpdateAnchor} mode={mode} />
+      <div className="voice-advanced-controls" hidden={mode !== 'advanced'}>
+          {onOpenTerminology && (
+            <div className="advanced terminology-trigger-wrap">
+              <button type="button" className="advanced-button" id="open-tts-terminology" aria-haspopup="dialog"
+                disabled={busy} onClick={onOpenTerminology}>
+                <span>Project terminology{termCountLabel}</span>
+                <Icon name="list_bullet" />
+              </button>
+            </div>
+          )}
+          <PronunciationRulesControl glossaryRepository={glossaryRepository} disabled={busy} onSaved={onGlossarySaved} />
+          <AdvancedSection options={options} lastSeed={lastSeed} lockedSeed={lockedSeed}
+            isExactClone={isExactClone} onChange={actions.onChangeOption} />
+      </div>
     </div>
   );
 }
