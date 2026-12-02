@@ -54,3 +54,31 @@ Use test-first vertical slices. Do not alter defaults or engine request construc
 - `git diff --check`: passed.
 - Browser review on a fresh origin at **819×914 CSS px** confirmed the default Simple flow, simple/advanced switch, hidden advanced-only actions in Simple, and correct grid sizing in Advanced. `Shift+Tab` then `Enter` successfully switched modes. The voice-storage API and VoxCPM2 engine were unreachable, so live generation, playback/download, and voice preview could not be exercised; VoiceOver/screen-reader testing was not performed.
 - A first `localhost:5173` preview reused an origin with existing browser-local recents visible on Home. The app's project/asset API requests failed (502); no project was opened or changed. I closed that tab and used an isolated fresh origin for the remaining review.
+
+## Current review and acceptance record — 2026-12-02
+
+**Reviewed commit:** `728cca3eb04cb4154fd3ebce1093442350f5a770` on `stage-phirun`. At review start, the only worktree item was the untracked `docs/Voice-Studio-UX-V3-Phase-4-TTS-Review.md`; it was left unchanged. No application source, tests, engine files, service configuration, or project data were changed. This record is the only tracked change.
+
+### Findings
+
+- **No confirmed P0/P1 defect requiring a product-code correction.** The Simple/Advanced switch and four-step guide are present. The mounted-workspace regression test verifies that switching modes preserves the script, selected character, advanced segment-view selection, and mounted audio element (`web/tests/presentation/videoSubtitleMounted.test.js:2691-2779`).
+- **Khmer and English sample insertion is covered without adding a duplicate editor control.** The TTS editor has its Khmer example (`web/src/presentation/components/ScriptEditor.jsx:81-85`); Home provides explicit Khmer and English actions (`web/src/presentation/components/HomeWorkspace.jsx:180-195`) and routes them into TTS (`web/src/presentation/components/Studio.jsx:777-781`). `canInsertSampleIntoDraft` and `insertSampleIfEmpty` reject saved, non-empty, segmented, busy, recoverable, or already-generated work (`web/src/presentation/components/TextToSpeechWorkspace.jsx:88-100, 1100-1113`). The script also states supported languages, the 10,000-character limit, and actionable empty/over-limit guidance (`ScriptEditor.jsx:117-129`).
+- A live browser keyboard check focused each mode button and pressed Enter in both directions. `aria-pressed` updated, focus remained on the activated control, and the script stayed empty.
+- Desktop viewport checks used the local Chrome studio at **1024, 1280, 1440, and 1920 CSS px × 900 px**, with both Simple and Advanced modes and both light and dark color schemes (16 combinations). In every combination, document/body scroll width matched the viewport; no horizontal page overflow was measured. Screenshots at 1024 light and 1920 dark showed the TTS controls within the layout without visible collisions. At 1024 px the sidebar is a closeable overlay; it was closed for the compact-layout screenshot.
+- No project was opened or edited. The browser displayed the existing Home recents while navigating to TTS, but no recent item was selected and no project was created.
+
+### Verification results
+
+- `cd web && npm test -- --test-reporter=tap`: **693 passed, 0 failed**.
+- `cd web && npm run lint`: passed, **208 files checked**.
+- `cd web && npm run build`: passed. Vite reports a **998.22 kB** main JavaScript chunk, above its existing 500 kB advisory threshold.
+- `cd media && .venv/bin/pytest -q tests`: **87 passed**. Existing Starlette/httpx `TestClient` deprecation warning remains.
+- `./setup.sh --check`: passed. `./studio.sh status`: engine, media, storage, and studio were up/healthy; studio-to-engine and studio-to-media proxy checks returned HTTP 200. Read-only `GET /gradio_api/info` and `GET /health` also returned HTTP 200; media health reported the required models ready.
+- Real, short requests were sent directly to the local Gradio engine, outside the project/storage API, using a temporary test directory that was removed afterward:
+  - Khmer: **3.84 s**, **368,684-byte** WAV.
+  - English: **3.68 s**, **353,324-byte** WAV.
+  - Both files were retrieved from the Gradio file endpoint, parsed as mono **48 kHz** WAV, copied to temporary export files, and accepted by macOS `afplay` (exit code 0). The requests used seed `104729`, guidance `2.0`, and 10 steps.
+- The integrated TTS UI Generate/Download buttons were not used for the live smoke test: entering text in the mounted workspace can autosave a project to the shared local store. The live test therefore validates the real engine, file endpoint, WAV structure, and OS playback path, while the existing frontend tests cover the UI controls. No human/perceptual voice-quality review or VoiceOver/screen-reader test was performed.
+- `git diff --check`: passed after this record was added. No engine update or service restart was performed.
+
+**Acceptance status: conditional, pending owner review.** No confirmed P0/P1 issue was found; automated regression checks, responsive checks, and direct Khmer/English engine smoke tests passed. This is not a claim of complete assistive-technology or integrated UI-export verification, nor approval to proceed to Phase 5 or public release. Keep the Phase 6 subtitle source-media hydration follow-up unchanged.
