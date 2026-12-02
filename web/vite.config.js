@@ -7,6 +7,7 @@ import { defineConfig } from 'vite';
 const GRADIO_TARGET = process.env.GRADIO_URL || 'http://host.docker.internal:8808';
 const STORAGE_TARGET = process.env.STORAGE_URL || 'http://127.0.0.1:8090';
 const MEDIA_TARGET = process.env.MEDIA_URL || 'http://127.0.0.1:8810';
+const DEV_HOST = process.env.VITE_HOST || '127.0.0.1';
 const DEV_PORT = 5173;
 const PROXY_TIMEOUT_MS = 600000;
 const POLL_INTERVAL_MS = 250;
@@ -60,7 +61,7 @@ export default defineConfig({
   },
   plugins: [versionManifestPlugin(BUILD_ID)],
   server: {
-    host: '0.0.0.0',
+    host: DEV_HOST,
     port: DEV_PORT,
     strictPort: true,
     watch: {
