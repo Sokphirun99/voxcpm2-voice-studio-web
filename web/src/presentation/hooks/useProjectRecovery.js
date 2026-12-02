@@ -12,7 +12,6 @@ import {
 import {
   clearProjectDraft,
   getProjectDraft,
-  saveLastActiveProject,
 } from '../../data/projectRecoveryStorage.js';
 
 async function checkAssetExists(assetRepository, assetId, logger) {
@@ -160,7 +159,6 @@ export function useProjectRecovery(options = {}) {
 
   useEffect(() => {
     draft.checkForDraft(currentProject);
-    if (projectId) saveLastActiveProject({ projectId, workspace, storage: storageOpt, logger });
   }, [projectId, workspace]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const assetKey = useMemo(() => computeAssetKeys(currentProject), [currentProject]);

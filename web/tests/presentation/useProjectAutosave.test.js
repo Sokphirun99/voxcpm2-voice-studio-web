@@ -666,6 +666,116 @@ test('useProjectAutosave prevents race condition when edits occur during in-flig
   }
 });
 
+test('useProjectAutosave flush waits for an in-flight write and persists the newest edits before switching', async () => {
+  const dom = createDomShim();
+  const vite = await createServer({
+    root: WEB_ROOT,
+    server: { middlewareMode: true, hmr: false, ws: false, watch: null },
+    appType: 'custom',
+    optimizeDeps: { noDiscovery: true },
+  });
+  let root = null;
+  try {
+    const { useProjectAutosave, AUTOSAVE_STATUS } = await vite.ssrLoadModule('/src/presentation/hooks/useProjectAutosave.js');
+    let releaseFirstSave;
+    const firstSave = new Promise(resolve => { releaseFirstSave = resolve; });
+    const savedScripts = [];
+    const repo = {
+      async saveProject(id, snapshot) {
+        savedScripts.push(snapshot.script);
+        if (savedScripts.length === 1) await firstSave;
+        return { project: { id, revision: savedScripts.length + 1 } };
+      },
+    };
+    let hookResult;
+    let setScript;
+    function TestHost() {
+      const [script, updateScript] = useState('Initial');
+      setScript = updateScript;
+      hookResult = useProjectAutosave({
+        projectId: 'flush-race-project',
+        initialRevision: 1,
+        buildSnapshot: () => ({ id: 'flush-race-project', script }),
+        deps: [script],
+        debounceMs: 25,
+        projectRepository: repo,
+      });
+      return React.createElement('div', null, hookResult.status);
+    }
+    root = createRoot(dom.container);
+    await act(async () => { root.render(React.createElement(TestHost)); });
+    await act(async () => { setScript('Saved first'); });
+    await act(async () => { await wait(35); });
+    assert.equal(hookResult.status, AUTOSAVE_STATUS.SAVING);
+    assert.deepEqual(savedScripts, ['Saved first']);
+
+    let flushResult;
+    let flushPromise;
+    await act(async () => {
+      flushPromise = hookResult.flush();
+      setScript('Newest edit');
+    });
+    await act(async () => {
+      releaseFirstSave();
+      flushResult = await flushPromise;
+    });
+
+    assert.equal(flushResult, true);
+    assert.deepEqual(savedScripts, ['Saved first', 'Newest edit']);
+    assert.equal(hookResult.status, AUTOSAVE_STATUS.SAVED);
+    assert.equal(hookResult.hasUnsavedChanges(), false);
+  } finally {
+    await act(async () => root?.unmount());
+    await vite.close();
+    dom.restore();
+  }
+});
+
+test('useProjectAutosave flush reports failure and conflict without discarding pending edits', async () => {
+  const dom = createDomShim();
+  const vite = await createServer({
+    root: WEB_ROOT,
+    server: { middlewareMode: true, hmr: false, ws: false, watch: null },
+    appType: 'custom',
+    optimizeDeps: { noDiscovery: true },
+  });
+  let root = null;
+  try {
+    const { useProjectAutosave, AUTOSAVE_STATUS } = await vite.ssrLoadModule('/src/presentation/hooks/useProjectAutosave.js');
+    const conflict = new ConflictError('Revision conflict.', {
+      code: 'REVISION_CONFLICT',
+      expectedRevision: 1,
+      currentRevision: 2,
+    });
+    let hookResult;
+    function TestHost() {
+      hookResult = useProjectAutosave({
+        projectId: 'flush-conflict-project',
+        initialRevision: 1,
+        buildSnapshot: () => ({ id: 'flush-conflict-project', script: 'Keep this text' }),
+        projectRepository: { saveProject: async () => { throw conflict; } },
+      });
+      return React.createElement('div', null, hookResult.status);
+    }
+    root = createRoot(dom.container);
+    await act(async () => { root.render(React.createElement(TestHost)); });
+    await act(async () => { hookResult.markDirty(); });
+
+    let result;
+    await act(async () => { result = await hookResult.flush(); });
+
+    assert.equal(result, false);
+    assert.equal(hookResult.status, AUTOSAVE_STATUS.ERROR);
+    assert.equal(hookResult.isConflict, true);
+    assert.equal(hookResult.hasUnsavedChanges(), true);
+    assert.match(hookResult.error.message, /Revision conflict/);
+  } finally {
+    await act(async () => root?.unmount());
+    await vite.close();
+    dom.restore();
+  }
+});
+
 test('useProjectAutosave flushes pending edits on unmount without losing data', async () => {
   const dom = createDomShim();
   const vite = await createServer({

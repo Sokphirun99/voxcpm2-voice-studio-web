@@ -2,7 +2,7 @@
  * @fileoverview Top-level Voice Studio shell coordinating top-level function workspaces and shared Character Domain state.
  */
 
-import React, { useCallback, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { DEFAULT_CHARACTER_ID, findCharacterById } from '../../domain/voiceLibrary.js';
 import { clearLastActiveProject, getLastActiveProject, saveLastActiveProject } from '../../data/projectRecoveryStorage.js';
 import { useStudioServices } from '../StudioContext.jsx';
@@ -11,6 +11,7 @@ import { useCharacterActions } from '../hooks/useCharacterActions.js';
 import { useEngineStatus } from '../hooks/useEngineStatus.js';
 import { useNotifications } from '../hooks/useNotifications.js';
 import { useOfflineReadiness } from '../hooks/useOfflineReadiness.js';
+import { useRecentProjects } from '../hooks/useProjects.js';
 import { useProductionJobs } from '../hooks/useProductionJobs.js';
 import { useGlobalTerminology } from '../hooks/useTerminology.js';
 import { useVoiceAnchors } from '../hooks/useVoiceAnchors.js';
@@ -118,38 +119,125 @@ async function resolveProjectSnapshot(project, repo, logger) {
   if (!repo || project.payload || project.segments) return project;
   try {
     const fetched = await repo.getProject(project.id);
-    return fetched || project;
+    if (!fetched) throw new Error('Project details are unavailable.');
+    return fetched;
   } catch (error) {
     logger?.error?.('Studio.resolveProjectSnapshot', error, { projectId: project.id });
-    return project;
+    throw error;
   }
 }
 
-async function flushWorkspaceBeforeProjectSwitch(ttsRef, subtitlesRef) {
-  const saves = [];
-  if (ttsRef.current?.autosave?.isDirty) saves.push(ttsRef.current.autosave.saveNow());
-  if (subtitlesRef.current?.autosave?.isDirty) saves.push(subtitlesRef.current.autosave.saveNow());
-  if (saves.length > 0) await Promise.all(saves);
+function getAutosaveFailureReason(autosave) {
+  if (autosave?.isConflict) return 'conflict';
+  if (autosave?.isError) return 'save-failed';
+  return null;
 }
 
-async function openWorkspaceProject({ project, repo, logger, ttsRef, subtitlesRef, setActiveWorkspace, setLastActiveProjectId }) {
+async function flushAutosaveBeforeProjectSwitch(autosave) {
+  if (!autosave) return { ok: true };
+  const previousFailure = getAutosaveFailureReason(autosave);
+  if (previousFailure) return { ok: false, reason: previousFailure };
+
+  const hasPendingWork = Boolean(
+    autosave.isDirty || autosave.isSaving || autosave.hasUnsavedChanges?.()
+  );
+  if (!hasPendingWork) return { ok: true };
+
+  if (typeof autosave.flush === 'function') {
+    const ok = await autosave.flush();
+    if (ok) return { ok: true };
+    return { ok: false, reason: getAutosaveFailureReason(autosave) || 'save-failed' };
+  }
+
+  if (typeof autosave.saveNow === 'function') await autosave.saveNow();
+  const failure = getAutosaveFailureReason(autosave);
+  const stillPending = Boolean(
+    autosave.isSaving || autosave.isDirty || autosave.hasUnsavedChanges?.()
+  );
+  return failure || stillPending
+    ? { ok: false, reason: failure || 'save-failed' }
+    : { ok: true };
+}
+
+export async function flushWorkspaceBeforeProjectSwitch(ttsRef, subtitlesRef) {
+  const outcomes = await Promise.all([
+    flushAutosaveBeforeProjectSwitch(ttsRef.current?.autosave),
+    flushAutosaveBeforeProjectSwitch(subtitlesRef.current?.autosave),
+  ]);
+  return outcomes.find(outcome => !outcome.ok) || { ok: true };
+}
+
+function notifyProjectSwitchBlocked(onNotify, reason) {
+  const conflict = reason === 'conflict';
+  onNotify?.({
+    kind: 'error',
+    title: conflict ? 'Project conflict' : 'Work could not be saved',
+    message: conflict
+      ? 'Resolve the revision conflict in the current editor before opening another project. Your unsaved edits remain in place.'
+      : 'The current editor could not be saved. Retry saving before opening another project; your work remains in place.',
+  });
+}
+
+export async function openWorkspaceProject({
+  project,
+  repo,
+  logger,
+  ttsRef,
+  subtitlesRef,
+  setActiveWorkspace,
+  activateProject,
+  onNotify,
+  isWorkspaceBusy,
+}) {
   if (!project) return;
-  await flushWorkspaceBeforeProjectSwitch(ttsRef, subtitlesRef);
-  const snapshot = await resolveProjectSnapshot(project, repo, logger);
-  const type = snapshot?.type || (snapshot?.kind === 'subtitle' ? 'subtitles' : 'tts');
+  const requestedWorkspace = workspaceForProject(project);
+  if (isWorkspaceBusy?.(requestedWorkspace)) {
+    onNotify?.({
+      kind: 'warning',
+      title: 'Project is busy',
+      message: 'Wait for the current task in this editor to finish before opening another project.',
+    });
+    return false;
+  }
+
+  const persisted = await flushWorkspaceBeforeProjectSwitch(ttsRef, subtitlesRef);
+  if (!persisted.ok) {
+    notifyProjectSwitchBlocked(onNotify, persisted.reason);
+    return false;
+  }
+
+  let snapshot;
+  try {
+    snapshot = await resolveProjectSnapshot(project, repo, logger);
+  } catch (error) {
+    onNotify?.({
+      kind: 'error',
+      title: 'Could not open project',
+      message: error?.message || 'Project details could not be loaded.',
+    });
+    return false;
+  }
+  if (!snapshot) return false;
+
   const workspace = workspaceForProject(snapshot);
-  if (snapshot?.id) {
-    saveLastActiveProject({ projectId: snapshot.id, workspace: type, logger });
-    setLastActiveProjectId?.(snapshot.id);
+  if (isWorkspaceBusy?.(workspace)) {
+    onNotify?.({
+      kind: 'warning',
+      title: 'Project is busy',
+      message: 'Wait for the current task in this editor to finish before opening another project.',
+    });
+    return false;
   }
   if (workspace === 'tts') {
     ttsRef.current?.loadProject?.(snapshot);
     setActiveWorkspace('tts');
     ttsRef.current?.focusScript?.();
-    return;
+  } else {
+    subtitlesRef.current?.loadProject?.(snapshot);
+    setActiveWorkspace(workspace);
   }
-  subtitlesRef.current?.loadProject?.(snapshot);
-  setActiveWorkspace(workspace);
+  if (snapshot.id) activateProject?.(snapshot.id, workspace);
+  return true;
 }
 
 /**
@@ -163,21 +251,32 @@ async function openWorkspaceProject({ project, repo, logger, ttsRef, subtitlesRe
 export function Studio() {
   const ttsRef = useRef(null);
   const subtitlesRef = useRef(null);
-  const projectsRef = useRef(null);
   const [speechWorkflowRun, setSpeechWorkflowRun] = useState(null);
   const [activeWorkspace, setActiveWorkspace] = useState(DEFAULT_WORKSPACE_ID);
   const [sidebarOpen, setSidebarOpen] = useState(() => !globalThis.matchMedia?.('(max-width: 1024px)').matches);
   const [externalScript, setExternalScript] = useState('');
   const [ttsState, setTtsState] = useState({ busy: false, hasScript: false, libraryOpen: false, projectId: '' });
   const [subtitleState, setSubtitleState] = useState({ busy: false, hasVideo: false, projectId: '' });
-  const [recentProjectsState, setRecentProjectsState] = useState({
-    projects: [], loading: true, loaded: false, error: null,
-  });
   const notifications = useNotifications();
   const services = useStudioServices();
+  const recentProjects = useRecentProjects({
+    projectRepository: services?.projectRepository,
+    logger: services?.logger,
+  });
   const [lastActiveProjectId, setLastActiveProjectId] = useState(
     () => getLastActiveProject({ logger: services?.logger })?.projectId || ''
   );
+  const activateProject = useCallback((projectId, workspace) => {
+    if (!projectId) return false;
+    const saved = saveLastActiveProject({
+      projectId,
+      workspace: workspace === 'subtitles' ? 'subtitles' : 'tts',
+      logger: services?.logger,
+    });
+    if (!saved) return false;
+    setLastActiveProjectId(projectId);
+    return true;
+  }, [services?.logger]);
   const globalTerminology = useGlobalTerminology({
     terminologyRepository: services?.terminologyRepository,
     glossaryRepository: services?.glossaryRepository,
@@ -190,7 +289,6 @@ export function Studio() {
         ? prev
         : next
     ));
-    if (next.projectId) setLastActiveProjectId(next.projectId);
   }, []);
   const handleSubtitleStateChange = useCallback(next => {
     setSubtitleState(prev => (
@@ -198,26 +296,29 @@ export function Studio() {
         ? prev
         : next
     ));
-    if (next.projectId) setLastActiveProjectId(next.projectId);
   }, []);
-  const handleProjectsStateChange = useCallback(next => {
-    setRecentProjectsState(prev => (
-      prev.projects === next.projects && prev.loading === next.loading
-      && prev.loaded === next.loaded && prev.error === next.error
-        ? prev
-        : next
-    ));
-  }, []);
+  useEffect(() => {
+    if (activeWorkspace === 'tts' && ttsState.projectId) {
+      activateProject(ttsState.projectId, 'tts');
+    }
+  }, [activeWorkspace, ttsState.projectId, activateProject]);
+  useEffect(() => {
+    if (isMediaWorkspace(activeWorkspace) && subtitleState.projectId) {
+      activateProject(subtitleState.projectId, 'subtitles');
+    }
+  }, [activeWorkspace, subtitleState.projectId, activateProject]);
   const handleSendToTts = useCallback(script => {
     setExternalScript(script);
     selectWorkspace('tts', setActiveWorkspace, ttsRef);
   }, []);
   const handleOpenProject = useCallback(project => {
-    void openWorkspaceProject({
+    return openWorkspaceProject({
       project, repo: services?.projectRepository, logger: services?.logger,
-      ttsRef, subtitlesRef, setActiveWorkspace, setLastActiveProjectId,
+      ttsRef, subtitlesRef, setActiveWorkspace, activateProject,
+      onNotify: notifications.notify,
+      isWorkspaceBusy: workspace => workspace === 'tts' ? ttsState.busy : subtitleState.busy,
     });
-  }, [services, setActiveWorkspace]);
+  }, [services, setActiveWorkspace, activateProject, notifications.notify, ttsState.busy, subtitleState.busy]);
   const handleDeleteProject = useCallback(deletedId => {
     if (!deletedId) return;
     if (getLastActiveProject({ logger: services?.logger })?.projectId === deletedId) {
@@ -237,13 +338,15 @@ export function Studio() {
       }
       await openWorkspaceProject({
         project, repo: services.projectRepository, logger: services.logger,
-        ttsRef, subtitlesRef, setActiveWorkspace, setLastActiveProjectId,
+        ttsRef, subtitlesRef, setActiveWorkspace, activateProject,
+        onNotify: notifications.notify,
+        isWorkspaceBusy: workspace => workspace === 'tts' ? ttsState.busy : subtitleState.busy,
       });
     } catch (err) {
       services?.logger?.error?.('Studio.handleOpenProjectById', err, { projectId });
       notifications.notify({ kind: 'error', title: 'Could not open project', message: err?.message || 'Project failed to load.' });
     }
-  }, [services, setActiveWorkspace, notifications]);
+  }, [services, setActiveWorkspace, notifications, activateProject, ttsState.busy, subtitleState.busy]);
   const handleResumeLastProject = useCallback(async () => {
     if (!lastActiveProjectId || !services?.projectRepository) return;
     try {
@@ -254,13 +357,15 @@ export function Studio() {
       }
       await openWorkspaceProject({
         project, repo: services.projectRepository, logger: services.logger,
-        ttsRef, subtitlesRef, setActiveWorkspace, setLastActiveProjectId,
+        ttsRef, subtitlesRef, setActiveWorkspace, activateProject,
+        onNotify: notifications.notify,
+        isWorkspaceBusy: workspace => workspace === 'tts' ? ttsState.busy : subtitleState.busy,
       });
     } catch (err) {
       services?.logger?.error?.('Studio.handleResumeLastProject', err, { projectId: lastActiveProjectId });
       notifications.notify({ kind: 'error', title: 'Could not open project', message: err?.message || 'Project failed to load.' });
     }
-  }, [lastActiveProjectId, services, setActiveWorkspace, notifications]);
+  }, [lastActiveProjectId, services, setActiveWorkspace, notifications, activateProject, ttsState.busy, subtitleState.busy]);
   const syncProjectFromJob = useCallback(async job => {
     if (!job) return;
     if (job.type === 'subtitle_voiceover') {
@@ -292,14 +397,18 @@ export function Studio() {
     selectWorkspace(id, setActiveWorkspace, ttsRef);
     if (id === 'home' && activeWorkspace !== 'home') {
       void flushWorkspaceBeforeProjectSwitch(ttsRef, subtitlesRef)
-        .then(() => projectsRef.current?.refresh?.())
+        .then(outcome => {
+          if (outcome.ok) return recentProjects.refresh();
+          notifyProjectSwitchBlocked(notifications.notify, outcome.reason);
+          return undefined;
+        })
         .catch(error => services?.logger?.error?.('Studio.refreshHomeProjects', error));
     }
     if (globalThis.matchMedia?.('(max-width: 1024px)').matches) {
       setSidebarOpen(false);
       if (id !== 'tts') globalThis.document?.getElementById?.('sidebar-toggle')?.focus();
     }
-  }, [activeWorkspace, services]);
+  }, [activeWorkspace, services, recentProjects.refresh, notifications.notify]);
   const catalog = useSharedCharacterCatalog({
     ttsRef,
     onNotify: notifications.notify,
@@ -383,10 +492,10 @@ export function Studio() {
       <main className="studio-workspace">
         <HomeWorkspace
           hidden={activeWorkspace !== 'home'}
-          projects={recentProjectsState.projects}
-          projectsLoaded={recentProjectsState.loaded}
-          projectsLoading={recentProjectsState.loading}
-          projectsError={recentProjectsState.error}
+          projects={recentProjects.projects}
+          projectsLoaded={recentProjects.loaded}
+          projectsLoading={recentProjects.loading}
+          projectsError={recentProjects.error}
           lastActiveProjectId={lastActiveProjectId}
           readiness={offlineReadiness}
           onCreateAudio={() => handleWorkspaceSelection('tts')}
@@ -408,15 +517,14 @@ export function Studio() {
           onNotify={notifications.notify}
           projectRepository={services?.projectRepository}
           globalTerminology={globalTerminology}
-          actionsRef={projectsRef}
-          onProjectsStateChange={handleProjectsStateChange}
         />
         <TextToSpeechWorkspace shared={sharedTts} notices={ttsNotices} hidden={activeWorkspace !== 'tts'} actionsRef={ttsRef}
-          externalScript={externalScript} onConsumeExternalScript={handleConsumeExternalScript} />
+          externalScript={externalScript} onConsumeExternalScript={handleConsumeExternalScript} autoRestoreLatest={false} />
         <VideoSubtitleWorkspace
           notices={updateBanner}
           hidden={!isMediaWorkspace(activeWorkspace)}
           voiceCatalog={subtitleVoiceCatalog}
+          autoRestoreLatest={false}
           globalTerminology={globalTerminology}
           productionJobs={productionJobs}
           actionsRef={subtitlesRef}

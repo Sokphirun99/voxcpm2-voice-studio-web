@@ -248,6 +248,39 @@ test('Restoring last active project on reload preserves active workspace and pro
   assert.equal(getLastActiveProject({ storage }), null);
 });
 
+test('background project recovery never changes the centrally managed last-active project pointer', async () => {
+  const dom = createDomShim();
+  const vite = await createViteInstance();
+  let root = null;
+  try {
+    const { useProjectRecovery } = await vite.ssrLoadModule('/src/presentation/hooks/useProjectRecovery.js');
+    const storageMap = new Map();
+    const storage = {
+      getItem: key => storageMap.get(key) || null,
+      setItem: (key, value) => storageMap.set(key, String(value)),
+      removeItem: key => storageMap.delete(key),
+    };
+    saveLastActiveProject({ projectId: 'explicitly-active-project', workspace: 'tts', storage });
+    function TestHost() {
+      useProjectRecovery({
+        projectId: 'background-restored-project',
+        workspace: 'subtitles',
+        currentProject: { id: 'background-restored-project', payload: { segments: [] } },
+        storage,
+      });
+      return React.createElement('div');
+    }
+    root = createRoot(dom.container);
+    await act(async () => { root.render(React.createElement(TestHost)); });
+
+    assert.equal(getLastActiveProject({ storage })?.projectId, 'explicitly-active-project');
+  } finally {
+    await act(async () => root?.unmount());
+    await vite.close();
+    dom.restore();
+  }
+});
+
 test('useProjectRecovery detects uncommitted draft and handles restore and discard flows', async () => {
   const dom = createDomShim();
   const vite = await createViteInstance();

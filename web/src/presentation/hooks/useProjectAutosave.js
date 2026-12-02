@@ -232,6 +232,7 @@ export function useProjectAutosave({
   const inFlightRef = useRef(false);
   const pendingSaveRef = useRef(false);
   const isMountedRef = useRef(true);
+  const inFlightPromiseRef = useRef(null);
   const suppressDepsRef = useRef(false);
   const isConflictRef = useRef(false);
   const revisionRef = useRef(initialRevision || DEFAULT_INITIAL_REVISION);
@@ -242,7 +243,7 @@ export function useProjectAutosave({
 
   const refs = {
     hasPersistedRef, statusRef, dirtyRef, inFlightRef,
-    pendingSaveRef, isMountedRef, suppressDepsRef, isConflictRef,
+    pendingSaveRef, isMountedRef, inFlightPromiseRef, suppressDepsRef, isConflictRef,
     revisionRef, projectIdRef, timerRef, buildSnapshotRef,
   };
 
@@ -315,14 +316,46 @@ export function useProjectAutosave({
       pendingSaveRef.current = true;
       return null;
     }
-    return runSavePipeline({
+    const execution = runSavePipeline({
       refs, repo: services.activeRepo, updateStatus, applySaveSuccess, applySaveFailure,
     }, saveOpts);
+    refs.inFlightPromiseRef.current = execution;
+    try {
+      return await execution;
+    } finally {
+      if (refs.inFlightPromiseRef.current === execution) {
+        refs.inFlightPromiseRef.current = null;
+      }
+    }
   }, [services.activeRepo, updateStatus, applySaveSuccess, applySaveFailure]); // eslint-disable-line react-hooks/exhaustive-deps
   executeSaveRef.current = executeSave;
 
   const saveNow = useCallback(() => executeSave(), [executeSave]);
   const retry = useCallback(() => executeSave(), [executeSave]);
+  const flush = useCallback(async () => {
+    while (true) {
+      if (isConflictRef.current || statusRef.current === AUTOSAVE_STATUS.ERROR) return false;
+
+      if (timerRef.current) {
+        globalThis.clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
+
+      if (inFlightRef.current) {
+        const inFlight = inFlightPromiseRef.current;
+        if (!inFlight) return false;
+        await inFlight;
+        if (isConflictRef.current || statusRef.current === AUTOSAVE_STATUS.ERROR) return false;
+        continue;
+      }
+
+      if (!dirtyRef.current && !pendingSaveRef.current) return true;
+
+      const result = await executeSave();
+      if (isConflictRef.current || statusRef.current === AUTOSAVE_STATUS.ERROR) return false;
+      if (result === null && (dirtyRef.current || pendingSaveRef.current)) return false;
+    }
+  }, [executeSave]);
   const markDirty = useCallback(() => scheduleDebouncedSave(debounceMs), [scheduleDebouncedSave, debounceMs]);
 
   const resetStatus = useCallback(() => {
@@ -422,6 +455,7 @@ export function useProjectAutosave({
     getProjectId: () => projectIdRef.current || null,
     hasUnsavedChanges: () => dirtyRef.current,
     saveNow,
+    flush,
     retry,
     markDirty,
     resetStatus,

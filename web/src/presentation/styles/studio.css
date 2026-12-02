@@ -305,6 +305,15 @@ a {
   font-size: 15px;
 }
 
+.home-start-section {
+  display: grid;
+  gap: 12px;
+}
+.home-start-section > h2 {
+  margin: 0;
+  font-size: 18px;
+}
+
 .home-create-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));

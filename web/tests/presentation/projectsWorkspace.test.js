@@ -777,6 +777,91 @@ test('mounted Home opens only the audio and subtitle workflows and never creates
   });
 });
 
+test('Home labels new-work entry separately from continuing and shows the four newest projects after Projects filters', async () => {
+  const dom = createMountedTestDom();
+  const { act } = await import('react');
+  const { createRoot } = await import('react-dom/client');
+
+  await withViteSsr(async vite => {
+    const { StudioProvider } = await vite.ssrLoadModule('/src/presentation/StudioContext.jsx');
+    const { HomeWorkspace } = await vite.ssrLoadModule('/src/presentation/components/HomeWorkspace.jsx');
+    const { ProjectsWorkspace } = await vite.ssrLoadModule('/src/presentation/components/ProjectsWorkspace.jsx');
+    const { useRecentProjects } = await vite.ssrLoadModule('/src/presentation/hooks/useProjects.js');
+    assert.equal(typeof useRecentProjects, 'function');
+
+    const allProjects = [
+      { id: 'recent-2', title: 'Second most recent', type: 'subtitles', updatedAt: '2026-12-02T10:00:00.000Z' },
+      { id: 'recent-5', title: 'Fifth most recent', type: 'tts', updatedAt: '2026-12-02T07:00:00.000Z' },
+      { id: 'recent-1', title: 'Most recent', type: 'dubbing', updatedAt: '2026-12-02T11:00:00.000Z' },
+      { id: 'recent-4', title: 'Fourth most recent', type: 'tts', updatedAt: '2026-12-02T08:00:00.000Z' },
+      { id: 'recent-3', title: 'Third most recent', type: 'tts', updatedAt: '2026-12-02T09:00:00.000Z' },
+    ];
+    const repo = createMockProjectRepository(allProjects);
+    const container = dom.doc.createElement('div');
+    dom.doc.body.appendChild(container);
+    const root = createRoot(container);
+    function TestNavigation() {
+      const [active, setActive] = React.useState('home');
+      const recents = useRecentProjects({ projectRepository: repo });
+      return React.createElement(
+        StudioProvider,
+        { services: { projectRepository: repo, logger: { debug() {}, warn() {}, error() {} } } },
+        React.createElement(React.Fragment, null,
+          React.createElement('button', { id: 'test-nav-projects', onClick: () => setActive('projects') }, 'Projects'),
+          React.createElement('button', { id: 'test-nav-home', onClick: () => setActive('home') }, 'Home'),
+          React.createElement(HomeWorkspace, {
+            hidden: active !== 'home',
+            projects: recents.projects,
+            projectsLoaded: recents.loaded,
+            projectsLoading: recents.loading,
+          }),
+          React.createElement(ProjectsWorkspace, {
+            hidden: active !== 'projects',
+            projectRepository: repo,
+          })
+        )
+      );
+    }
+
+    try {
+      await act(async () => { root.render(React.createElement(TestNavigation)); });
+      assert.match(container.textContent, /Start a new project/i);
+      assert.match(container.textContent, /Continue existing work/i);
+      assert.deepEqual(
+        container.querySelectorAll('.home-recent-project').map(node => node.id),
+        ['home-open-project-recent-1', 'home-open-project-recent-2', 'home-open-project-recent-3', 'home-open-project-recent-4']
+      );
+
+      await act(async () => {
+        container.querySelector('#test-nav-projects').dispatchEvent({ type: 'click', bubbles: true });
+      });
+      await act(async () => {
+        container.querySelector('#filter-type-tts').dispatchEvent({ type: 'click', bubbles: true });
+      });
+      const search = container.querySelector('#projects-search-input');
+      search.value = 'not a recent project';
+      await act(async () => {
+        search.dispatchEvent({ type: 'input', bubbles: true, target: search });
+        await Promise.resolve();
+      });
+      await act(async () => {
+        container.querySelector('#test-nav-home').dispatchEvent({ type: 'click', bubbles: true });
+      });
+
+      const displayedRecents = container.querySelectorAll('.home-recent-project').map(node => node.id);
+      assert.deepEqual(displayedRecents, [
+        'home-open-project-recent-1',
+        'home-open-project-recent-2',
+        'home-open-project-recent-3',
+        'home-open-project-recent-4',
+      ]);
+    } finally {
+      await act(async () => { root.unmount(); });
+      dom.restore();
+    }
+  });
+});
+
 test('ProjectsWorkspace exposes recent-project state and a refresh action to Home', async () => {
   const dom = createMountedTestDom();
   const { act } = await import('react');

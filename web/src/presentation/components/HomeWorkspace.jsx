@@ -4,7 +4,13 @@
 
 import React, { useState } from 'react';
 import { SCRIPT_SAMPLES } from '../../domain/scriptSamples.js';
-import { PROJECT_TYPE_LABELS, formatProjectTimestamp, resolveProjectTitle, resolveProjectType } from '../hooks/useProjects.js';
+import {
+  PROJECT_TYPE_LABELS,
+  formatProjectTimestamp,
+  resolveProjectTitle,
+  resolveProjectType,
+  selectRecentProjects,
+} from '../hooks/useProjects.js';
 import { Icon } from './Icon.jsx';
 
 function CreationCard({ id, icon, title, description, onClick }) {
@@ -83,7 +89,7 @@ export function HomeWorkspace({
   onSelectModels,
 } = {}) {
   const [sampleFeedback, setSampleFeedback] = useState('');
-  const recentProjects = projects.slice(0, 4);
+  const recentProjects = selectRecentProjects(projects);
   const lastActiveIsInRecents = recentProjects.some(project => project.id === lastActiveProjectId);
 
   const insertSample = (language, text) => {
@@ -99,31 +105,34 @@ export function HomeWorkspace({
         <header className="home-intro">
           <p className="home-kicker">VOICE STUDIO</p>
           <h1 id="home-title">What would you like to create?</h1>
-          <p>Choose one of the two workflows to get started. Your work stays saved when you switch between them.</p>
+          <p>Start a new audio or subtitle draft, or continue saved work from Recent projects. Switching workflows never clears an existing editor.</p>
         </header>
 
-        <div className="home-create-grid" role="group" aria-label="Create">
-          <CreationCard
-            id="home-create-audio"
-            icon="square_pencil"
-            title="Create audio"
-            description="Turn written words into spoken audio."
-            onClick={onCreateAudio}
-          />
-          <CreationCard
-            id="home-create-subtitles"
-            icon="subtitles"
-            title="Create subtitles"
-            description="Add a video or audio file, review subtitles, and export."
-            onClick={onCreateSubtitles}
-          />
-        </div>
+        <section className="home-start-section" aria-labelledby="home-start-title">
+          <h2 id="home-start-title">Start a new project</h2>
+          <div className="home-create-grid" role="group" aria-label="Start a new project">
+            <CreationCard
+              id="home-create-audio"
+              icon="square_pencil"
+              title="Create audio"
+              description="Open the audio editor for a new draft."
+              onClick={onCreateAudio}
+            />
+            <CreationCard
+              id="home-create-subtitles"
+              icon="subtitles"
+              title="Create subtitles"
+              description="Open a new subtitle draft and import media."
+              onClick={onCreateSubtitles}
+            />
+          </div>
+        </section>
 
         <div className="home-lower-grid">
           <section className="home-support-card home-recent-card" aria-labelledby="home-recent-title">
             <header className="home-section-heading">
               <div>
-                <p className="home-kicker">YOUR WORK</p>
+                <p className="home-kicker">CONTINUE EXISTING WORK</p>
                 <h2 id="home-recent-title">Recent projects</h2>
               </div>
               <button type="button" className="button subtle-button" id="home-open-projects" onClick={onOpenProjects}>

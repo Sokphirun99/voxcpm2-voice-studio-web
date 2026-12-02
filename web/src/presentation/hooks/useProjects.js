@@ -13,6 +13,7 @@ export const DEFAULT_PROJECT_STATUS = 'draft';
 export const DEFAULT_PROJECT_TITLE = 'Untitled project';
 export const PROJECT_COPY_SUFFIX = ' (Copy)';
 export const PROJECT_EMPTY_TIMESTAMP = '—';
+export const HOME_RECENT_PROJECT_LIMIT = 4;
 
 export const PROJECT_TYPE_OPTIONS = Object.freeze([
   { id: 'all', label: 'All types' },
@@ -112,6 +113,89 @@ export async function fetchProjectList({ repo, filterType, searchQuery, currentI
     setError(error?.message || 'Failed to load projects.');
     logger?.error?.('useProjects.loadProjects', error);
   }
+}
+
+/**
+ * Sorts project records by their last update and selects the Home preview window.
+ * Inputs: projects (list result).
+ * Outputs: up to four non-deleted projects, newest update first.
+ * Side effects: none.
+ * Failure modes: returns an empty list for invalid input.
+ * @param {Array<object>} projects - Project records from the repository.
+ * @returns {Array<object>} Most recently updated projects.
+ */
+export function selectRecentProjects(projects) {
+  if (!Array.isArray(projects)) return [];
+  return projects
+    .filter(project => project && !project.deletedAt)
+    .map((project, index) => {
+      const timestamp = Date.parse(project.updatedAt || '');
+      return { project, index, updatedAt: Number.isFinite(timestamp) ? timestamp : 0 };
+    })
+    .sort((left, right) => right.updatedAt - left.updatedAt || left.index - right.index)
+    .slice(0, HOME_RECENT_PROJECT_LIMIT)
+    .map(entry => entry.project);
+}
+
+/**
+ * Loads an independent, unfiltered Home recent-project snapshot.
+ * Inputs: `{ repo, currentId, requestIdRef, setProjects, setError, logger }`.
+ * Outputs: none.
+ * Side effects: queries repository and updates the supplied state setters.
+ * Failure modes: stores a readable load error while keeping the previous list.
+ * @param {object} options - Request and state dependencies.
+ */
+export async function fetchRecentProjectList({ repo, currentId, requestIdRef, setProjects, setError, logger }) {
+  try {
+    const result = await repo.listProjects({ limit: HOME_RECENT_PROJECT_LIMIT, offset: 0 });
+    if (currentId !== requestIdRef.current) return;
+    setProjects(selectRecentProjects(result?.items || []));
+  } catch (error) {
+    if (currentId !== requestIdRef.current) return;
+    setError(error?.message || 'Failed to load recent projects.');
+    logger?.error?.('useRecentProjects.loadProjects', error);
+  }
+}
+
+/**
+ * Loads Home recents independently from Projects search/filter state.
+ * Inputs: `{ projectRepository, initialProjects, logger }`.
+ * Outputs: `{ projects, loading, loaded, error, refresh }`.
+ * Side effects: requests the first four unfiltered project records on mount and refresh.
+ * Failure modes: retains previous recents and reports the repository error.
+ * @param {object} options - Repository and initial state options.
+ * @returns {object} Home recent-project controller.
+ */
+export function useRecentProjects({ projectRepository: customRepo, initialProjects = [], logger: customLogger } = {}) {
+  const { repo, logger } = resolveContextServices(customRepo, customLogger);
+  const [projects, setProjects] = useState(selectRecentProjects(initialProjects));
+  const [loading, setLoading] = useState(false);
+  const [loaded, setLoaded] = useState(false);
+  const [error, setError] = useState(null);
+  const requestIdRef = useRef(0);
+
+  const refresh = useCallback(async () => {
+    if (!repo) {
+      setProjects([]);
+      setLoading(false);
+      setLoaded(true);
+      setError(null);
+      return;
+    }
+    const currentId = ++requestIdRef.current;
+    setLoading(true);
+    setError(null);
+    await fetchRecentProjectList({
+      repo, currentId, requestIdRef, setProjects, setError, logger,
+    });
+    if (currentId === requestIdRef.current) {
+      setLoaded(true);
+      setLoading(false);
+    }
+  }, [repo, logger]);
+
+  useEffect(() => { void refresh(); }, [refresh]);
+  return { projects, loading, loaded, error, refresh };
 }
 
 function useProjectListState({ repo, filterType, searchQuery, logger, initialProjects = [] }) {
@@ -267,7 +351,7 @@ function useOpenProjectHandler({ repo, onOpenProject, logger, setError }) {
         const fetched = await repo.getProject(project.id);
         if (fetched) fullProject = fetched;
       }
-      onOpenProject?.(fullProject);
+      return await onOpenProject?.(fullProject);
     } catch (error) {
       setError(error?.message || 'Failed to open project.');
       logger?.error?.('useProjects.openProject', error);

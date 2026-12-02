@@ -474,7 +474,12 @@ test('R3-09 mounted workflow: audio/subtitle modes, mixing/ducking sliders, orig
       root.render(React.createElement(StudioProvider, { services: buildServices() }, React.createElement(Studio)));
       await new Promise(r => setTimeout(r, 30));
     });
-    await act(async () => { dom.container.querySelector('#nav-subtitles').click(); });
+    const savedProject = Array.from(storedProjects.values())[0];
+    assert.ok(savedProject?.id);
+    await act(async () => {
+      dom.container.querySelector(`#home-open-project-${savedProject.id}`).click();
+      await new Promise(r => setTimeout(r, 30));
+    });
     const reopenedPanel = dom.container.querySelector('.subtitle-workspace');
     await act(async () => { reopenedPanel.querySelector('#subtitle-export-project-btn').click(); });
     const reopenedDialog = reopenedPanel.querySelector('#export-project-dialog');
