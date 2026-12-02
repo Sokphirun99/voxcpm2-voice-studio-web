@@ -8,7 +8,7 @@ import { preservePauseMarkers, stripPauseMarkers } from './pauseMarkers.js';
 import { applyPronunciationRules } from './pronunciationRules.js';
 import { applyTtsPronunciationTerms } from './terminology.js';
 
-export const MAX_SCRIPT_LENGTH = 2000;
+export const MAX_SCRIPT_LENGTH = 10000;
 export const MAX_DESCRIPTION_LENGTH = 300;
 export const MIN_GUIDANCE = 1;
 export const MAX_GUIDANCE = 3;

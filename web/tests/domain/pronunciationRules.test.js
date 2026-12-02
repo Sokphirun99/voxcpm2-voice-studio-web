@@ -147,8 +147,8 @@ test('validateGenerationInput re-tidies spacing when a rule deletes text and rej
 
 test('validateGenerationInput enforces the script length limit on the rewritten text', () => {
   const base = { character: { id: 'narrator', description: 'Calm voice' }, guidance: 2, steps: 10, seed: 7 };
-  const script = Array.from({ length: 1000 }, () => 'x').join(' ');
-  assert.equal(validateGenerationInput({ ...base, script }).text.length, 1999);
+  const script = Array.from({ length: 4000 }, () => 'x').join(' ');
+  assert.equal(validateGenerationInput({ ...base, script }).text.length, 7999);
   const error = codeOf(() => validateGenerationInput({ ...base, script, pronunciationRules: [rule('x', 'xx')] }));
   assert.equal(error.code, 'SCRIPT_TOO_LONG');
 });

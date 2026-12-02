@@ -23,6 +23,29 @@ test('segmentSingleSpeakerScript rejects empty and oversized scripts', () => {
   );
 });
 
+test('long scripts remain bounded per speech chunk', () => {
+  const script = 'This is a longer paragraph for narration. '.repeat(150);
+  assert.ok(script.length > 2000 && script.length < MAX_SCRIPT_LENGTH);
+  const chunks = segmentSingleSpeakerScript(script);
+  assert.ok(chunks.length > 1);
+  assert.ok(chunks.every(chunk => chunk.length <= 220));
+  assert.equal(chunks.join('').replace(/\s/g, ''), script.replace(/\s/g, ''));
+});
+
+test('a 5,482-character script can be generated as bounded chunks', () => {
+  const script = 'a'.repeat(5482);
+  assert.equal(validateGenerationInput({
+    script,
+    character: { id: 'narrator', description: 'Calm voice' },
+    guidance: 2,
+    steps: 10,
+    seed: 7,
+  }).text, script);
+  const chunks = segmentSingleSpeakerScript(script);
+  assert.ok(chunks.length > 1);
+  assert.equal(chunks.join(''), script);
+});
+
 test('segmentSingleSpeakerScript merges tiny fragments and splits long Khmer/Latin sentences cleanly', () => {
   const shortScript = 'សួស្តី! តើអ្នកសុខសប្បាយជាទេ?';
   assert.deepEqual(segmentSingleSpeakerScript(shortScript, 220), ['សួស្តី! តើអ្នកសុខសប្បាយជាទេ?']);
@@ -99,7 +122,7 @@ test('segmentScriptWithPauses rejects pause-only or oversized scripts and shield
     err => err instanceof ValidationError && err.code === 'EMPTY_SCRIPT'
   );
   assert.throws(
-    () => segmentScriptWithPauses(`${'ក'.repeat(1100)} [pause 0.5s] ${'ក'.repeat(1000)}`),
+    () => segmentScriptWithPauses(`${'ក'.repeat(MAX_SCRIPT_LENGTH - 900)} [pause 0.5s] ${'ក'.repeat(1000)}`),
     err => err instanceof ValidationError && err.code === 'SCRIPT_TOO_LONG'
   );
   assert.equal(stripPauseMarkers('Hello [pause 0.5s] world [keep me]'), 'Hello world [keep me]');

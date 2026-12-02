@@ -555,6 +555,10 @@ test('Mounted Studio queues TTS batch from unsaved script, executes segments, sy
       const jobRepo = createInMemoryJobRepo();
       const savedProjects = new Map();
       let synthSeq = 0;
+      let signalSynthesisStarted;
+      let releaseSynthesis;
+      const synthesisStarted = new Promise(resolve => { signalSynthesisStarted = resolve; });
+      const synthesisGate = new Promise(resolve => { releaseSynthesis = resolve; });
 
       const services = {
         jobRepository: jobRepo,
@@ -581,6 +585,8 @@ test('Mounted Studio queues TTS batch from unsaved script, executes segments, sy
         logger: { debug() {}, info() {}, warn() {}, error() {} },
         synthesizeSpeech: {
           async synthesizeSegment() {
+            signalSynthesisStarted();
+            await synthesisGate;
             return { recording: { id: `take-ui-${synthSeq + 1}`, blob: wav, seed: 123, audioDurationSeconds: 1.0 } };
           },
           async execute() {
@@ -611,6 +617,15 @@ test('Mounted Studio queues TTS batch from unsaved script, executes segments, sy
         const queueBtn = dom.container.querySelector('#queue-tts-batch-btn');
         assert.ok(queueBtn, 'Expected Queue batch button in Segments mode');
         await act(async () => { queueBtn.click(); });
+        await act(async () => { await synthesisStarted; });
+
+        await act(async () => { dom.container.querySelector('#nav-jobs').click(); });
+        assert.equal(dom.container.querySelector('#nav-jobs').getAttribute('aria-current'), 'page');
+        assert.ok(dom.container.querySelector('#script'), 'Speech editor must remain mounted during processing');
+        await act(async () => { dom.container.querySelector('#nav-projects').click(); });
+        await act(async () => { dom.container.querySelector('#nav-tts').click(); });
+        assert.equal(scriptEl.value, 'Sentence one. Sentence two.', 'Navigation must preserve the script');
+        releaseSynthesis();
 
         for (let i = 0; i < 200; i += 1) {
           await act(async () => { await new Promise(r => setTimeout(r, 15)); });

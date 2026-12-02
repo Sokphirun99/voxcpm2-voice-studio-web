@@ -24,6 +24,7 @@ import { DEFAULT_WORKSPACES, Sidebar } from './Sidebar.jsx';
 import { TextToSpeechWorkspace, buildVoiceActions, clearCharacterLockedSeed, finalizeCharacterGeneration } from './TextToSpeechWorkspace.jsx';
 import { ToastRegion } from './ToastRegion.jsx';
 import { VideoSubtitleWorkspace } from './VideoSubtitleWorkspace.jsx';
+import { DEFAULT_WORKSPACE_ID, isMediaWorkspace, isWorkspaceId, workspaceForProject } from '../workspaceRegistry.js';
 
 export { buildVoiceActions, finalizeCharacterGeneration };
 
@@ -79,6 +80,7 @@ function WorkspaceNotices({ engineMeta, refreshEngine, versionCheck }) {
 }
 
 function selectWorkspace(id, setActiveWorkspace, ttsRef) {
+  if (!isWorkspaceId(id)) return;
   setActiveWorkspace(id);
   if (id === 'tts') ttsRef.current?.focusScript?.();
 }
@@ -134,15 +136,16 @@ async function openWorkspaceProject({ project, repo, logger, ttsRef, subtitlesRe
   await flushWorkspaceBeforeProjectSwitch(ttsRef, subtitlesRef);
   const snapshot = await resolveProjectSnapshot(project, repo, logger);
   const type = snapshot?.type || (snapshot?.kind === 'subtitle' ? 'subtitles' : 'tts');
+  const workspace = workspaceForProject(snapshot);
   if (snapshot?.id) saveLastActiveProject({ projectId: snapshot.id, workspace: type, logger });
-  if (type === 'tts') {
+  if (workspace === 'tts') {
     ttsRef.current?.loadProject?.(snapshot);
     setActiveWorkspace('tts');
     ttsRef.current?.focusScript?.();
     return;
   }
   subtitlesRef.current?.loadProject?.(snapshot);
-  setActiveWorkspace('subtitles');
+  setActiveWorkspace(workspace);
 }
 
 /**
@@ -157,7 +160,7 @@ export function Studio() {
   const ttsRef = useRef(null);
   const subtitlesRef = useRef(null);
   const [speechWorkflowRun, setSpeechWorkflowRun] = useState(null);
-  const [activeWorkspace, setActiveWorkspace] = useState('projects');
+  const [activeWorkspace, setActiveWorkspace] = useState(DEFAULT_WORKSPACE_ID);
   const [sidebarOpen, setSidebarOpen] = useState(() => !globalThis.matchMedia?.('(max-width: 1024px)').matches);
   const [externalScript, setExternalScript] = useState('');
   const [ttsState, setTtsState] = useState({ busy: false, hasScript: false, libraryOpen: false });
@@ -269,12 +272,18 @@ export function Studio() {
       <Sidebar
         activeWorkspace={activeWorkspace}
         workspaces={DEFAULT_WORKSPACES}
-        onSelectWorkspace={id => {
-          selectWorkspace(id, setActiveWorkspace, ttsRef);
-          if (globalThis.matchMedia?.('(max-width: 1024px)').matches) setSidebarOpen(false);
-        }}
-        jobsBadgeCount={productionJobs.badgeCount}
-        onClose={() => setSidebarOpen(false)}
+         onSelectWorkspace={id => {
+           selectWorkspace(id, setActiveWorkspace, ttsRef);
+           if (globalThis.matchMedia?.('(max-width: 1024px)').matches) {
+             setSidebarOpen(false);
+             if (id !== 'tts') globalThis.document?.getElementById?.('sidebar-toggle')?.focus();
+           }
+         }}
+         jobsBadgeCount={productionJobs.badgeCount}
+         onClose={() => {
+           setSidebarOpen(false);
+           globalThis.document?.getElementById?.('sidebar-toggle')?.focus();
+         }}
       />
       <div className="studio-sidebar-backdrop" aria-hidden="true" onClick={() => setSidebarOpen(false)} />
       <header className="studio-compact-header">
@@ -285,8 +294,11 @@ export function Studio() {
           aria-label={sidebarOpen ? 'Collapse sidebar' : 'Open sidebar'}
           aria-controls="studio-sidebar"
           aria-expanded={sidebarOpen}
-          title={sidebarOpen ? 'Collapse sidebar' : 'Open sidebar'}
-          onClick={() => setSidebarOpen(open => !open)}
+           title={sidebarOpen ? 'Collapse sidebar' : 'Open sidebar'}
+           onClick={() => setSidebarOpen(open => !open)}
+           onKeyDown={event => {
+             if (event.key === 'Escape' && sidebarOpen) setSidebarOpen(false);
+           }}
         >
           <Icon name="menu" />
         </button>
@@ -319,7 +331,7 @@ export function Studio() {
           externalScript={externalScript} onConsumeExternalScript={handleConsumeExternalScript} />
         <VideoSubtitleWorkspace
           notices={updateBanner}
-          hidden={activeWorkspace !== 'subtitles'}
+          hidden={!isMediaWorkspace(activeWorkspace)}
           voiceCatalog={subtitleVoiceCatalog}
           globalTerminology={globalTerminology}
           productionJobs={productionJobs}

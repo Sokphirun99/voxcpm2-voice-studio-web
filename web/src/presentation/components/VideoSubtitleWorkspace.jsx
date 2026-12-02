@@ -34,6 +34,7 @@ import {
   resolvePresetLanguageInfo,
 } from '../../domain/exportPresets.js';
 import { useStudioServices } from '../StudioContext.jsx';
+import { MAX_SCRIPT_LENGTH } from '../../domain/presets.js';
 import { useSubtitleVoiceover } from '../hooks/useSubtitleVoiceover.js';
 import { useTerminology } from '../hooks/useTerminology.js';
 import { useVideoSubtitles } from '../hooks/useVideoSubtitles.js';
@@ -1113,8 +1114,8 @@ export function VideoSubtitleWorkspace({
     }
     if (handoff.truncated) {
       const msg = handoff.includedSegments < handoff.totalSegments
-        ? `Loaded first ${handoff.includedSegments} of ${handoff.totalSegments} segments (2,000-character TTS limit).`
-        : `Trimmed script to the 2,000-character TTS limit (${handoff.totalGraphemes.toLocaleString()} characters total).`;
+        ? `Loaded first ${handoff.includedSegments} of ${handoff.totalSegments} segments (${MAX_SCRIPT_LENGTH.toLocaleString()}-character TTS limit).`
+        : `Trimmed script to the ${MAX_SCRIPT_LENGTH.toLocaleString()}-character TTS limit (${handoff.totalGraphemes.toLocaleString()} characters total).`;
       onNotify?.({ kind: 'success', title: 'Script trimmed for Text to speech', message: msg });
     }
     onSendToTts?.(handoff.text);

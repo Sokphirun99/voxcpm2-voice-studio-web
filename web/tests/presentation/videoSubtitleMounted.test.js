@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { createServer } from 'vite';
 import { createVoiceAnchorUseCases, createVoiceLibraryUseCases } from '../../src/domain/useCases.js';
 import { BUILT_IN_VOICES } from '../../src/domain/voiceLibrary.js';
+import { MAX_SCRIPT_LENGTH } from '../../src/domain/presets.js';
 
 const WEB_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 
@@ -854,14 +855,14 @@ test('mounted Studio handles speaker ON/OFF, audio-only burn guard, playback syn
     assert.equal(timingInputs[0].value, '00:00.0');
     assert.equal(timingInputs[1].value, '00:01.9');
 
-    // 10. Single giant segment (>2,000 chars) shows accurate single-segment trim toast and bounds TTS script
+    // 10. Single giant segment (>10,000 chars) shows accurate single-segment trim toast and bounds TTS script
     services.mediaSubtitleGateway.transcribeVideo = async () => ({
       jobId: 'aaabbbcccdddeeee',
       language: 'km',
       isAudioOnly: false,
       speakers: ['speaker-1'],
       videoSize: { width: 1280, height: 720 },
-      segments: [{ id: 'seg-big', start: 0, end: 5, speakerId: 'speaker-1', text: 'ក'.repeat(2500), translatedText: '' }],
+      segments: [{ id: 'seg-big', start: 0, end: 5, speakerId: 'speaker-1', text: 'ក'.repeat(MAX_SCRIPT_LENGTH + 500), translatedText: '' }],
     });
     await act(async () => {
       fileInput.files = [new File(['mp4'], 'long.mp4', { type: 'video/mp4' })];
@@ -869,8 +870,8 @@ test('mounted Studio handles speaker ON/OFF, audio-only burn guard, playback syn
     });
     await act(async () => { subPanel.querySelector('#subtitle-extract-btn').click(); });
     await act(async () => { subPanel.querySelector('#subtitle-send-tts-btn').click(); });
-    assert.equal(dom.container.querySelector('#script').value.length, 2000);
-    assert.match(dom.container.querySelectorAll('.studio-toast').at(-1).textContent, /2,000-character TTS limit/);
+    assert.equal(dom.container.querySelector('#script').value.length, MAX_SCRIPT_LENGTH);
+    assert.match(dom.container.querySelectorAll('.studio-toast').at(-1).textContent, /10,000-character TTS limit/);
 
     // 11. Detect speakers ON + Show speaker names ON + 1 speaker extracted shows SpeakerRosterCard for renaming
     await act(async () => { dom.container.querySelector('#nav-subtitles').click(); });

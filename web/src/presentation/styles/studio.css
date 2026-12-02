@@ -202,6 +202,13 @@ a {
 }
 
 .studio-nav { display: grid; gap: 2px; }
+.studio-nav-group { display: grid; gap: 2px; }
+.studio-nav-group + .studio-nav-group { margin-top: 12px; }
+.studio-nav-group-label {
+  padding: 5px 10px;
+  color: var(--muted);
+  font: 600 11px/1.25 var(--studio-font-family);
+}
 
 .studio-page .button {
   display: inline-flex;

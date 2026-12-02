@@ -3,15 +3,10 @@
  */
 
 import React from 'react';
+import { WORKSPACE_GROUPS, WORKSPACES } from '../workspaceRegistry.js';
 import { Icon } from './Icon.jsx';
 
-export const DEFAULT_WORKSPACES = Object.freeze([
-  { id: 'projects', label: 'Projects', icon: 'folder' },
-  { id: 'tts', label: 'Text to speech', icon: 'square_pencil' },
-  { id: 'subtitles', label: 'Video to subtitle', icon: 'subtitles' },
-  { id: 'jobs', label: 'Batch Jobs', icon: 'layers' },
-  { id: 'models', label: 'Models & Setup', icon: 'cpu' },
-]);
+export const DEFAULT_WORKSPACES = WORKSPACES;
 
 /**
  * Renders one top-level function switcher button inside the Studio navigation rail.
@@ -76,15 +71,24 @@ export function Sidebar({
         </div>
       </header>
       <nav className="studio-nav" aria-label="Workspace">
-        {workspaces.map(item => (
-          <WorkspaceNavButton
-            key={item.id}
-            item={item}
-            isActive={activeWorkspace === item.id}
-            badgeCount={item.id === 'jobs' ? jobsBadgeCount : 0}
-            onSelect={handleSelect}
-          />
-        ))}
+        {WORKSPACE_GROUPS.map(group => {
+          const items = workspaces.filter(item => item.group === group.id);
+          if (items.length === 0) return null;
+          return (
+            <div className="studio-nav-group" key={group.id} role="group" aria-label={group.label}>
+              <span className="studio-nav-group-label" aria-hidden="true">{group.label}</span>
+              {items.map(item => (
+                <WorkspaceNavButton
+                  key={item.id}
+                  item={item}
+                  isActive={activeWorkspace === item.id}
+                  badgeCount={item.id === 'jobs' ? jobsBadgeCount : 0}
+                  onSelect={handleSelect}
+                />
+              ))}
+            </div>
+          );
+        })}
       </nav>
     </aside>
   );
