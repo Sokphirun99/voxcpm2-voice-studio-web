@@ -105,7 +105,7 @@ export function HomeWorkspace({
         <header className="home-intro">
           <p className="home-kicker">VOICE STUDIO</p>
           <h1 id="home-title">What would you like to create?</h1>
-          <p>Start a new audio or subtitle draft, or continue saved work from Recent projects. Switching workflows never clears an existing editor.</p>
+          <p>Start a new audio or subtitle project, or continue saved work from Recent projects. Existing work is saved before you start another project.</p>
         </header>
 
         <section className="home-start-section" aria-labelledby="home-start-title">

@@ -628,6 +628,10 @@ test('Mounted Studio queues TTS batch from unsaved script, executes segments, sy
         assert.equal(dom.container.querySelectorAll('.home-create-card').length, 2);
         assert.ok(dom.container.querySelector('#script'), 'Speech editor must remain mounted while Home is visible');
         await act(async () => { dom.container.querySelector('#home-create-audio').click(); });
+        const newProjectDialog = dom.container.querySelector('#start-new-project-dialog');
+        assert.equal(newProjectDialog?.hasAttribute('open'), true, 'existing work should require an explicit continuation choice');
+        const continueButton = newProjectDialog.querySelector('.project-modal-actions')?.querySelector('button');
+        await act(async () => { continueButton.click(); });
         assert.equal(dom.container.querySelector('#nav-tts').getAttribute('aria-current'), 'page');
         assert.equal(scriptEl.value, 'Sentence one. Sentence two.', 'Create audio must return to the same mounted editor');
 
@@ -664,6 +668,20 @@ test('Mounted Studio queues TTS batch from unsaved script, executes segments, sy
 
         await act(async () => { dom.container.querySelector('#clear-job-history-btn').click(); });
         assert.equal(dom.container.querySelector('#jobs-status-count').textContent, '0 jobs');
+
+        const savedProject = [...savedProjects.values()][0];
+        assert.ok(savedProject?.id, 'completed generated output should remain linked to its saved project');
+        await act(async () => { dom.container.querySelector('#nav-home').click(); });
+        await act(async () => { dom.container.querySelector('#home-create-audio').click(); });
+        assert.equal(dom.container.querySelector('#start-new-project-dialog')?.hasAttribute('open'), true);
+        await act(async () => { dom.container.querySelector('#start-new-project-confirm').click(); });
+        for (let i = 0; i < 20 && scriptEl.value; i += 1) {
+          await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+        }
+        assert.equal(dom.container.querySelector('#nav-tts').getAttribute('aria-current'), 'page');
+        assert.equal(scriptEl.value, '', 'Start a new project must clear the mounted editor after persistence');
+        assert.equal(savedProjects.get(savedProject.id).payload.script, 'Sentence one. Sentence two.');
+        assert.ok(savedProjects.get(savedProject.id).segments.some(segment => segment.takes?.length), 'generated takes must remain in the existing project');
       } finally {
         await act(async () => { root.unmount(); });
       }

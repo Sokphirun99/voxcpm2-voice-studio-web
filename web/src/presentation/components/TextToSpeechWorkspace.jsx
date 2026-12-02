@@ -529,6 +529,8 @@ function useTextToSpeechWorkspace({ shared, hidden, actionsRef, externalScript: 
   const [projectsReady, setProjectsReady] = useState(false);
   const scriptValueRef = useRef(script);
   scriptValueRef.current = script;
+  const segmentsRef = useRef(segments);
+  segmentsRef.current = segments;
   const [libraryModal, setLibraryModal] = useState({ open: false, openForm: false });
   const receivedExternalScriptRef = useRef(Boolean(externalScript));
   const allVoicesRef = useRef(library.allVoices);
@@ -1062,6 +1064,39 @@ function useTextToSpeechWorkspace({ shared, hidden, actionsRef, externalScript: 
   if (actionsRef) {
     actionsRef.current = {
       focusScript: () => scriptRef.current?.focus(),
+      hasWork: () => Boolean(
+        projectIdRef.current
+        || scriptValueRef.current.trim()
+        || segments.length
+        || synthesis.recording
+        || synthesis.takes.length
+        || recovery.showDraftBanner
+      ),
+      hasPersistableWork: () => Boolean(projectIdRef.current || scriptValueRef.current.trim() || segmentsRef.current.length),
+      preserveRecoverableDraftForNewProject: recovery.preserveDraftForNewProject,
+      resetForNewProject: () => {
+        if (synthesis.busy || synthesis.regeneratingChunk) return false;
+        stopCurrentPreview(audioPreviewRef);
+        onConsumeExternalScript?.();
+        receivedExternalScriptRef.current = false;
+        projectIdRef.current = '';
+        autosave.resetProject('', 1);
+        synthesis.clearTakes?.();
+        setProjectId('');
+        setProjectTitle('');
+        setProjectRevision(1);
+        setScript('');
+        setSegments([]);
+        setActiveSegmentId(null);
+        setViewMode('script');
+        setOptions(INITIAL_OPTIONS);
+        setProjectTerminology(createEmptyProjectTerminology());
+        setProjectSourceLanguage('');
+        setExportHistory([]);
+        setLibraryModal({ open: false, openForm: false });
+        setExportModalOpen(false);
+        return true;
+      },
       insertSampleIfEmpty: text => {
         const currentScript = scriptRef.current?.value ?? script;
         if (!canInsertSampleIntoDraft({

@@ -63,9 +63,35 @@ function clearDraftAndNotify({ projectId, workspace, storageOpt, logger, setBann
   onNotify?.({ type: 'info', message: msg });
 }
 
-function useDraftState({ projectId, workspace, storageOpt, logger, onRestoreDraft, onNotify }) {
+export async function saveRecoverableDraftCopy({ draft, projectRepository } = {}) {
+  if (!draft?.snapshot) return null;
+  const create = projectRepository?.createProject;
+  const save = projectRepository?.saveProject;
+  if (typeof create !== 'function' && typeof save !== 'function') {
+    throw new Error('Project storage is unavailable; the recoverable draft was not changed.');
+  }
+  const baseTitle = String(draft.snapshot.title || draft.snapshot.name || 'Untitled project');
+  const snapshot = {
+    ...draft.snapshot,
+    id: '',
+    title: `Recovered draft - ${baseTitle}`.slice(0, 200),
+    revision: undefined,
+    createdAt: undefined,
+    updatedAt: undefined,
+    deletedAt: null,
+  };
+  const result = typeof create === 'function'
+    ? await create(snapshot)
+    : await save(snapshot);
+  const saved = result?.project || result;
+  if (!saved?.id) throw new Error('Project storage did not confirm the recovered draft. The original draft remains available.');
+  return saved;
+}
+
+function useDraftState({ projectId, workspace, storageOpt, logger, onRestoreDraft, onNotify, projectRepository }) {
   const [recoveredDraft, setRecoveredDraft] = useState(null);
   const [showDraftBanner, setShowDraftBanner] = useState(false);
+  const preservedDraftKeysRef = useRef(new Set());
   const checkForDraft = useCallback(confirmed => {
     const draft = getProjectDraft({ projectId, workspace, storage: storageOpt, logger });
     const shouldOffer = shouldOfferDraftRecovery({ draft, confirmedProject: confirmed });
@@ -80,7 +106,29 @@ function useDraftState({ projectId, workspace, storageOpt, logger, onRestoreDraf
   const discardDraft = useCallback(() => {
     clearDraftAndNotify({ projectId, workspace, storageOpt, logger, setBanner: setShowDraftBanner, onNotify, msg: 'Unsaved draft discarded.' });
   }, [projectId, workspace, storageOpt, logger, onNotify]);
-  return { recoveredDraft, showDraftBanner, checkForDraft, restoreDraft, discardDraft };
+  const preserveDraftForNewProject = useCallback(async () => {
+    if (!recoveredDraft?.snapshot) return true;
+    const key = `${workspace}:${recoveredDraft.projectId || 'new'}:${recoveredDraft.timestamp || ''}`;
+    if (preservedDraftKeysRef.current.has(key)) return true;
+    const saved = await saveRecoverableDraftCopy({ draft: recoveredDraft, projectRepository });
+    if (!saved) return false;
+    preservedDraftKeysRef.current.add(key);
+    clearProjectDraft({
+      projectId: recoveredDraft.projectId || null,
+      workspace: recoveredDraft.workspace || workspace,
+      storage: storageOpt,
+      logger,
+    });
+    setRecoveredDraft(null);
+    setShowDraftBanner(false);
+    onNotify?.({
+      kind: 'success',
+      title: 'Recoverable draft saved',
+      message: 'The recovered draft was saved as a separate project before starting a new one.',
+    });
+    return true;
+  }, [recoveredDraft, workspace, projectRepository, storageOpt, logger, onNotify]);
+  return { recoveredDraft, showDraftBanner, checkForDraft, restoreDraft, discardDraft, preserveDraftForNewProject };
 }
 
 async function executeUploadAndRelink(opts) {

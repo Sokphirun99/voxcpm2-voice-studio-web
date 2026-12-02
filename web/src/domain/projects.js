@@ -620,6 +620,8 @@ export function createSubtitleProjectSnapshot(spec = {}) {
     id: spec.id || '',
     kind: 'subtitle',
     title: assertProjectTitle(spec.title),
+    sourceAssetId: spec.sourceAssetId || null,
+    sourceAsset: spec.sourceAsset || null,
     terminology: payload.terminology,
     exportHistory: payload.exportHistory,
     payload,

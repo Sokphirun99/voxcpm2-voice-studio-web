@@ -1033,6 +1033,26 @@ export function VideoSubtitleWorkspace({
   });
   if (actionsRef) {
     actionsRef.current = {
+      hasWork: () => Boolean(
+        state.projectId
+        || state.videoFile
+        || state.videoFileName
+        || state.sourceAssetId
+        || state.segments.length
+        || state.exportHistory.length
+        || ctrl.recovery?.showDraftBanner
+      ),
+      hasPersistableWork: ctrl.hasPersistableWork,
+      preserveRecoverableDraftForNewProject: ctrl.recovery?.preserveDraftForNewProject,
+      preserveSourceMediaForNewProject: ctrl.preserveSourceMediaForNewProject,
+      resetForNewProject: () => {
+        if (state.busyAction || voice.voiceBusy || voice.dubBusy) return false;
+        activeProjectIdRef.current = '';
+        ctrl.autosave?.resetProject?.('', 1);
+        voice.resetVoiceover();
+        ctrl.clearWorkspace();
+        return true;
+      },
       loadProject: snapshot => {
         activeProjectIdRef.current = snapshot?.id || '';
         ctrl.autosave?.resetProject?.(snapshot?.id || '', snapshot?.revision || 1);

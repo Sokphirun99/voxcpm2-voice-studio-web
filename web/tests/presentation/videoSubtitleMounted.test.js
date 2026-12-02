@@ -2542,6 +2542,152 @@ test('mounted TextToSpeechWorkspace autosaves and restores the current script pr
   }
 });
 
+test('starting a new subtitle project durably saves local media before clearing its editor', async () => {
+  const dom = createDomShim();
+  const React = (await import('react')).default;
+  const { act } = await import('react');
+  const { createRoot } = await import('react-dom/client');
+  const vite = await createServer({
+    root: WEB_ROOT,
+    server: { middlewareMode: true, hmr: false, ws: false, watch: null },
+    appType: 'custom',
+    optimizeDeps: { noDiscovery: true },
+  });
+  let root = null;
+  try {
+    const { StudioProvider } = await vite.ssrLoadModule('/src/presentation/StudioContext.jsx');
+    const { VideoSubtitleWorkspace } = await vite.ssrLoadModule('/src/presentation/components/VideoSubtitleWorkspace.jsx');
+    const savedProjects = new Map();
+    const projectRepository = {
+      listProjects: async () => ({ items: [], total: 0 }),
+      saveProject: async snapshot => {
+        const id = snapshot.id || 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+        const saved = { ...snapshot, id, revision: (savedProjects.get(id)?.revision || 0) + 1 };
+        savedProjects.set(id, saved);
+        return { project: saved };
+      },
+    };
+    const assetRepository = {
+      uploadAsset: async input => ({
+        asset: {
+          id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+          fileName: input.fileName,
+          mimeType: input.mimeType,
+          sizeBytes: input.bytes.length,
+          kind: input.kind,
+        },
+      }),
+    };
+    const actionsRef = { current: null };
+    const services = {
+      projectRepository,
+      assetRepository,
+      logger: { debug() {}, warn() {}, error() {} },
+      mediaSubtitleGateway: { checkHealth: async () => ({ online: false, models: {} }) },
+    };
+    root = createRoot(dom.container);
+    await act(async () => {
+      root.render(React.createElement(StudioProvider, { services },
+        React.createElement(VideoSubtitleWorkspace, { actionsRef, autoRestoreLatest: false })));
+      await new Promise(resolve => setTimeout(resolve, 0));
+    });
+
+    const fileInput = dom.container.querySelector('#subtitle-video-input');
+    await act(async () => {
+      fileInput.files = [new File(['media-bytes'], 'protected-scene.mp4', { type: 'video/mp4' })];
+      fileInput.dispatchEvent({ type: 'change', bubbles: true });
+    });
+    assert.equal(actionsRef.current.hasWork(), true);
+    await act(async () => {
+      assert.equal(await actionsRef.current.preserveSourceMediaForNewProject(), true);
+      assert.equal(await actionsRef.current.autosave.flush(), true);
+    });
+    const savedId = actionsRef.current.autosave.getProjectId();
+    const saved = savedProjects.get(savedId);
+    assert.equal(saved.sourceAssetId, 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb');
+    assert.equal(saved.sourceAsset.fileName, 'protected-scene.mp4');
+    assert.equal(saved.payload.videoFileName, 'protected-scene.mp4');
+
+    await act(async () => { assert.equal(actionsRef.current.resetForNewProject(), true); });
+    assert.equal(actionsRef.current.hasWork(), false);
+    assert.equal(actionsRef.current.autosave.getProjectId(), null);
+    assert.equal(savedProjects.get(savedId).sourceAssetId, 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb');
+  } finally {
+    await act(async () => { root?.unmount(); });
+    await vite.close();
+    dom.restore();
+  }
+});
+
+test('starting a blank TTS draft resets the editor only after the current script is saved', async () => {
+  const dom = createDomShim();
+  const React = (await import('react')).default;
+  const { act } = await import('react');
+  const { createRoot } = await import('react-dom/client');
+  const vite = await createServer({
+    root: WEB_ROOT,
+    server: { middlewareMode: true, hmr: false, ws: false, watch: null },
+    appType: 'custom',
+    optimizeDeps: { noDiscovery: true },
+  });
+  let root = null;
+  try {
+    const { StudioProvider } = await vite.ssrLoadModule('/src/presentation/StudioContext.jsx');
+    const { TextToSpeechWorkspace } = await vite.ssrLoadModule('/src/presentation/components/TextToSpeechWorkspace.jsx');
+    const voice = BUILT_IN_VOICES.find(item => item.id === 'char-nisa');
+    const savedProjects = new Map();
+    const projectRepository = {
+      listProjects: async () => ({ items: [], total: 0 }),
+      saveProject: async snapshot => {
+        const id = snapshot.id || '99999999-9999-4999-8999-999999999999';
+        const saved = { ...snapshot, id, revision: (savedProjects.get(id)?.revision || 0) + 1 };
+        savedProjects.set(id, saved);
+        return { project: saved };
+      },
+    };
+    const shared = {
+      library: { allVoices: BUILT_IN_VOICES, matches: [], warning: null, filters: { search: '', source: '', category: '' }, updateFilter() {} },
+      anchorApi: { isLoaded: true, anchors: {}, anchorWarning: null },
+      activeCharacter: voice,
+      activeAnchor: null,
+      lockedSeeds: {},
+      setLockedSeeds() {},
+      characterActions: { handleSelectCharacter() {}, handleUploadSample() {}, handleResetVoice() {}, handleUpdateAnchor() {} },
+      refreshEngine() {},
+      onTtsStateChange() {},
+      onNotify() {},
+    };
+    const actionsRef = { current: null };
+    root = createRoot(dom.container);
+    await act(async () => {
+      root.render(React.createElement(StudioProvider, {
+        services: { projectRepository, logger: { debug() {}, warn() {}, error() {} }, synthesizeSpeech: { execute: async () => ({}) } },
+      }, React.createElement(TextToSpeechWorkspace, { shared, actionsRef, autoRestoreLatest: false })));
+      await new Promise(resolve => setTimeout(resolve, 0));
+    });
+
+    const script = dom.container.querySelector('#script');
+    await act(async () => {
+      script._value = 'This script must survive a new-project action.';
+      script.dispatchEvent({ type: 'input', bubbles: true, target: script });
+    });
+    assert.equal(actionsRef.current.hasWork(), true);
+    await act(async () => { assert.equal(await actionsRef.current.autosave.flush(), true); });
+    const savedProjectId = actionsRef.current.autosave.getProjectId();
+    assert.ok(savedProjects.get(savedProjectId)?.payload?.script);
+
+    await act(async () => { assert.equal(actionsRef.current.resetForNewProject(), true); });
+    assert.equal(dom.container.querySelector('#script').value, '');
+    assert.equal(actionsRef.current.hasWork(), false);
+    assert.equal(actionsRef.current.autosave.getProjectId(), null);
+    assert.equal(savedProjects.get(savedProjectId).payload.script, 'This script must survive a new-project action.');
+  } finally {
+    await act(async () => { root?.unmount(); });
+    await vite.close();
+    dom.restore();
+  }
+});
+
 test('mounted TTS mode switch preserves script and advanced segment view state', async () => {
   const dom = createDomShim();
   const React = (await import('react')).default;

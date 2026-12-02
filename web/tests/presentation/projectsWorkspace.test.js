@@ -386,6 +386,9 @@ test('Studio SSR renders Projects workspace and wires navigation between views',
     assert.ok(html.includes('class="workspace-panel home-workspace"'));
     assert.ok(html.includes('id="home-create-audio"'));
     assert.ok(html.includes('id="home-create-subtitles"'));
+    assert.ok(html.includes('id="start-new-project-dialog"'));
+    assert.ok(html.includes('Continue current project'));
+    assert.ok(html.includes('Start a new project'));
     assert.match(html, /id="nav-home"[^>]*aria-current="page"/);
     assert.ok(html.includes('No projects found'));
   });

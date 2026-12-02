@@ -1103,6 +1103,86 @@ test('useProjectAutosave resetProject cleanly loads project without triggering d
   }
 });
 
+test('useProjectAutosave exposes a monotonic edit version for guarding asynchronous project loads', async () => {
+  const dom = createDomShim();
+  const vite = await createServer({
+    root: WEB_ROOT,
+    server: { middlewareMode: true, hmr: false, ws: false, watch: null },
+    appType: 'custom',
+    optimizeDeps: { noDiscovery: true },
+  });
+  let root = null;
+  try {
+    const { useProjectAutosave } = await vite.ssrLoadModule('/src/presentation/hooks/useProjectAutosave.js');
+    let hookResult = null;
+    function TestHost() {
+      hookResult = useProjectAutosave({
+        buildSnapshot: () => ({ title: 'Draft' }),
+        enabled: false,
+        enableDraftBackup: false,
+        projectRepository: { saveProject: async () => ({ project: { id: 'saved', revision: 1 } }) },
+      });
+      return React.createElement('div', null);
+    }
+
+    root = createRoot(dom.container);
+    await act(async () => { root.render(React.createElement(TestHost)); });
+    const initialVersion = hookResult.getChangeVersion();
+
+    await act(async () => { hookResult.markDirty(); });
+    const editedVersion = hookResult.getChangeVersion();
+    assert.ok(editedVersion > initialVersion);
+
+    await act(async () => { hookResult.resetProject('loaded-project', 2); });
+    assert.ok(hookResult.getChangeVersion() >= editedVersion, 'loading a project must not rewind the edit version');
+  } finally {
+    await act(async () => root?.unmount());
+    await vite.close();
+    dom.restore();
+  }
+});
+
+test('useProjectAutosave clears the original new-draft recovery backup only after save succeeds', async () => {
+  const dom = createDomShim();
+  const vite = await createServer({
+    root: WEB_ROOT,
+    server: { middlewareMode: true, hmr: false, ws: false, watch: null },
+    appType: 'custom',
+    optimizeDeps: { noDiscovery: true },
+  });
+  let root = null;
+  try {
+    const { useProjectAutosave } = await vite.ssrLoadModule('/src/presentation/hooks/useProjectAutosave.js');
+    const { clearInMemoryRecoveryStorage, getProjectDraft } = await vite.ssrLoadModule('/src/data/projectRecoveryStorage.js');
+    clearInMemoryRecoveryStorage();
+    let hookResult = null;
+    const assignedProjectId = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+    function TestHost() {
+      hookResult = useProjectAutosave({
+        buildSnapshot: () => ({ kind: 'tts', title: 'Untitled TTS project', payload: { script: 'Recovered safely' } }),
+        projectRepository: {
+          saveProject: async () => ({ project: { id: assignedProjectId, revision: 1 } }),
+        },
+        workspace: 'tts',
+      });
+      return React.createElement('div', null);
+    }
+
+    root = createRoot(dom.container);
+    await act(async () => { root.render(React.createElement(TestHost)); });
+    await act(async () => { hookResult.markDirty(); });
+    assert.ok(getProjectDraft({ projectId: null, workspace: 'tts' }));
+
+    await act(async () => { assert.equal(await hookResult.flush(), true); });
+    assert.equal(getProjectDraft({ projectId: null, workspace: 'tts' }), null);
+    assert.equal(getProjectDraft({ projectId: assignedProjectId, workspace: 'tts' }), null);
+  } finally {
+    await act(async () => root?.unmount());
+    await vite.close();
+    dom.restore();
+  }
+});
+
 test('useProjectAutosave conflict retry recovers latest remote revision and persists uncommitted changes', async () => {
   const dom = createDomShim();
   const vite = await createServer({

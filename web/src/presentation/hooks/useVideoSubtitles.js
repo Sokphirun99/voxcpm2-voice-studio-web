@@ -69,7 +69,7 @@ import {
   selectSubtitleSegmentTake,
 } from '../../domain/subtitleTts.js';
 import { assertFeatureOfflineReady } from '../../domain/offlineReadiness.js';
-import { createSubtitleProjectSnapshot } from '../../domain/projects.js';
+import { createAssetReference, createSubtitleProjectSnapshot } from '../../domain/projects.js';
 import {
   TERM_CATEGORIES,
   createEmptyProjectTerminology,
@@ -84,6 +84,36 @@ const MAX_CLIENT_VIDEO_BYTES = 500 * 1024 * 1024;
 const ALLOWED_EXT_PATTERN = /\.(mp4|mov|m4v|webm|mkv|avi|mp3|wav|m4a|aac|ogg|flac)$/i;
 const MEDIA_OFFLINE_POLL_MS = 10000;
 const VTT_PREVIEW_DEBOUNCE_MS = 200;
+
+export async function uploadSubtitleSourceMedia({ file, assetRepository, projectId = null } = {}) {
+  if (!file || typeof file.arrayBuffer !== 'function') {
+    throw new Error('The selected media file is not available to protect.');
+  }
+  if (typeof assetRepository?.uploadAsset !== 'function') {
+    throw new Error('Media storage is unavailable; the selected source file was not protected.');
+  }
+
+  const kind = isAudioOnlyFile(file) ? 'audio' : 'video';
+  const mimeType = file.type || (kind === 'audio' ? 'audio/wav' : 'video/mp4');
+  const uploaded = await assetRepository.uploadAsset({
+    bytes: new Uint8Array(await file.arrayBuffer()),
+    fileName: file.name || 'source-media',
+    mimeType,
+    kind,
+    projectId: projectId || undefined,
+  });
+  const asset = uploaded?.asset;
+  if (!asset?.id) throw new Error('Media storage did not return a source asset. The editor was not reset.');
+  return createAssetReference({
+    id: asset.id,
+    fileName: asset.fileName || file.name || 'source-media',
+    mimeType: asset.mimeType || mimeType,
+    sizeBytes: Number.isFinite(Number(asset.sizeBytes)) ? Number(asset.sizeBytes) : Number(file.size) || 0,
+    kind: asset.kind || kind,
+    createdAt: asset.createdAt,
+  });
+}
+
 const DEFAULT_OPTIONS = Object.freeze({
   sourceLanguage: 'km',
   targetLanguage: DEFAULT_ENGLISH_TARGET,
@@ -1099,6 +1129,8 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
   const [state, setState] = useState({
     videoFile: null,
     videoFileName: null,
+    sourceAssetId: null,
+    sourceAsset: null,
     videoUrl: '',
     isAudioOnly: false,
     hasAudioStream: true,
@@ -1213,6 +1245,8 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
         ...prev,
         videoFile: file,
         videoFileName: file.name || null,
+        sourceAssetId: null,
+        sourceAsset: null,
         videoUrl: nextUrl,
         isAudioOnly: audioOnly,
         hasAudioStream: true,
@@ -1298,6 +1332,8 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
       ...prev,
       videoFile: null,
       videoFileName: null,
+      sourceAssetId: null,
+      sourceAsset: null,
       videoUrl: '',
       isAudioOnly: false,
       hasAudioStream: true,
@@ -1313,6 +1349,7 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
       history: createEmptySubtitleHistory(),
       projectId: '',
       projectTitle: '',
+      revision: 1,
       busyAction: '',
       options: { ...prev.options, spillApprovals: DEFAULT_OPTIONS.spillApprovals },
       status: { message: '', error: false },
@@ -1539,6 +1576,8 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
       projectId: snapshot.id || '',
       projectTitle: title,
       revision: snapshot.revision || 1,
+      sourceAssetId: snapshot.sourceAssetId || null,
+      sourceAsset: snapshot.sourceAsset || null,
       videoFile: null,
       videoFileName: typeof payload.videoFileName === 'string' ? payload.videoFileName : null,
       videoUrl: '',
@@ -1614,39 +1653,31 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
     return () => { active = false; };
   }, [autoRestoreLatest, projectRepository, loadProjectFromSnapshot, services]);
 
-  const buildProjectSnapshot = useCallback(() => createSubtitleProjectSnapshot({
-    id: state.projectId || undefined,
-    title: state.projectTitle || state.videoFileName || state.videoFile?.name || 'Untitled project',
-    videoFileName: state.videoFileName || state.videoFile?.name || null,
-    mediaDuration: Number.isFinite(Number(mediaDuration)) && Number(mediaDuration) > 0 ? Number(mediaDuration) : undefined,
-    segments: state.segments,
-    speakerNames: state.speakerNames,
-    subtitleOptions: state.options,
-    detectedLanguage: state.detectedLanguage,
-    translatedLanguage: state.translatedLanguage,
-    hasTranslation: state.hasTranslation,
-    terminology: state.terminology,
-    exportHistory: state.exportHistory,
-  }), [
-    state.projectId,
-    state.projectTitle,
-    state.videoFileName,
-    state.videoFile?.name,
-    mediaDuration,
-    state.segments,
-    state.speakerNames,
-    state.options,
-    state.detectedLanguage,
-    state.translatedLanguage,
-    state.hasTranslation,
-    state.terminology,
-    state.exportHistory,
-  ]);
+  const buildProjectSnapshot = useCallback(() => {
+    const current = stateRef.current;
+    return createSubtitleProjectSnapshot({
+      id: current.projectId || undefined,
+      title: current.projectTitle || current.videoFileName || current.videoFile?.name || 'Untitled project',
+      videoFileName: current.videoFileName || current.videoFile?.name || null,
+      sourceAssetId: current.sourceAssetId || null,
+      sourceAsset: current.sourceAsset || null,
+      mediaDuration: Number.isFinite(Number(mediaDuration)) && Number(mediaDuration) > 0 ? Number(mediaDuration) : undefined,
+      segments: current.segments,
+      speakerNames: current.speakerNames,
+      subtitleOptions: current.options,
+      detectedLanguage: current.detectedLanguage,
+      translatedLanguage: current.translatedLanguage,
+      hasTranslation: current.hasTranslation,
+      terminology: current.terminology,
+      exportHistory: current.exportHistory,
+    });
+  }, [mediaDuration]);
 
   const buildSnapshot = useCallback(() => {
-    if (!state.projectId && !state.videoFileName && !state.segments.length) return null;
+    const current = stateRef.current;
+    if (!current.projectId && !current.videoFileName && !current.videoFile && !current.segments.length && !current.sourceAssetId) return null;
     return buildProjectSnapshot();
-  }, [state.projectId, state.videoFileName, state.segments.length, buildProjectSnapshot]);
+  }, [buildProjectSnapshot]);
 
   const autosave = useProjectAutosave({
     projectId: state.projectId,
@@ -1658,6 +1689,8 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
     deps: [
       state.segments,
       state.videoFileName,
+      state.sourceAssetId,
+      state.sourceAsset,
       mediaDuration,
       state.speakerNames,
       state.options,
@@ -1725,6 +1758,25 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
     logger: services?.logger,
     onNotify,
   });
+
+  const preserveSourceMediaForNewProject = useCallback(async () => {
+    const current = stateRef.current;
+    if (!current.videoFile || current.sourceAssetId) return true;
+    const sourceAsset = await uploadSubtitleSourceMedia({
+      file: current.videoFile,
+      assetRepository: services?.assetRepository,
+      projectId: current.projectId || null,
+    });
+    const nextState = {
+      ...stateRef.current,
+      sourceAssetId: sourceAsset.id,
+      sourceAsset,
+    };
+    stateRef.current = nextState;
+    setState(prev => ({ ...prev, sourceAssetId: sourceAsset.id, sourceAsset }));
+    autosave.markDirty();
+    return true;
+  }, [services, autosave]);
 
   const persistCurrentProject = useCallback(async () => {
     return autosave.saveNow();
@@ -1848,6 +1900,7 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
     applyTranslationTerminology,
     exportHistory: state.exportHistory,
     recordExportHistory,
+    preserveSourceMediaForNewProject,
     projectRepository,
     speakers,
     effectiveIncludeSpeaker,
@@ -1860,6 +1913,14 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
     bilingual,
     vttUrl,
     setStatus,
+    hasPersistableWork: () => Boolean(
+      stateRef.current.projectId
+      || stateRef.current.videoFile
+      || stateRef.current.videoFileName
+      || stateRef.current.sourceAssetId
+      || stateRef.current.segments.length
+      || stateRef.current.exportHistory.length
+    ),
     clearExpiredJobId,
     selectVideoFile,
     importSubtitleFile,

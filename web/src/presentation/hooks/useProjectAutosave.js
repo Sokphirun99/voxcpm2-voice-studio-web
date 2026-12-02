@@ -157,10 +157,10 @@ function backupLocalDraft(refs, workspace, logger) {
   }
 }
 
-function clearLocalDraft(refs, workspace, nextId, logger) {
+function clearLocalDraft(refs, workspace, nextId, previousId, logger) {
   try {
-    const id = nextId || refs.projectIdRef.current || null;
-    clearProjectDraft({ projectId: id, workspace, logger });
+    const ids = new Set([previousId, nextId || refs.projectIdRef.current || null]);
+    for (const id of ids) clearProjectDraft({ projectId: id, workspace, logger });
   } catch (err) {
     logger?.error?.('useProjectAutosave.clearDraftFailed', err);
   }
@@ -235,6 +235,7 @@ export function useProjectAutosave({
   const inFlightPromiseRef = useRef(null);
   const suppressDepsRef = useRef(false);
   const isConflictRef = useRef(false);
+  const changeVersionRef = useRef(0);
   const revisionRef = useRef(initialRevision || DEFAULT_INITIAL_REVISION);
   const projectIdRef = useRef(initialProjectId);
   const timerRef = useRef(null);
@@ -257,6 +258,7 @@ export function useProjectAutosave({
   }, []);
 
   const scheduleDebouncedSave = useCallback(delayMs => {
+    changeVersionRef.current += 1;
     dirtyRef.current = true;
     updateStatus(AUTOSAVE_STATUS.DIRTY, false);
     if (enableDraftBackup) backupLocalDraft(refs, workspace, callbacks.current.logger);
@@ -272,11 +274,12 @@ export function useProjectAutosave({
 
   const applySaveSuccess = useCallback((outcome, isUnmounting) => {
     const { saved, nextRevision, nextId, result } = outcome;
+    const previousId = projectIdRef.current;
     hasPersistedRef.current = true;
     isConflictRef.current = false;
     revisionRef.current = nextRevision;
     if (nextId) projectIdRef.current = nextId;
-    if (enableDraftBackup) clearLocalDraft(refs, workspace, nextId, callbacks.current.logger);
+    if (enableDraftBackup) clearLocalDraft(refs, workspace, nextId, previousId, callbacks.current.logger);
     if (!isUnmounting && isMountedRef.current) {
       setRevision(nextRevision);
       if (nextId) setProjectId(nextId);
@@ -453,6 +456,7 @@ export function useProjectAutosave({
     projectId,
     lastSavedAt,
     getProjectId: () => projectIdRef.current || null,
+    getChangeVersion: () => changeVersionRef.current,
     hasUnsavedChanges: () => dirtyRef.current,
     saveNow,
     flush,

@@ -308,6 +308,14 @@ test('domain projects: createSubtitleProjectSnapshot stores metadata not blobs',
   const snapshot = createSubtitleProjectSnapshot({
     id: 'dddddddd-dddd-dddd-dddd-dddddddddddd',
     title: 'Subtitle Project',
+    sourceAssetId: 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa',
+    sourceAsset: {
+      id: 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa',
+      fileName: 'video.mp4',
+      mimeType: 'video/mp4',
+      sizeBytes: 20,
+      kind: 'video',
+    },
     videoFileName: 'video.mp4',
     segments: [{ id: 's1', start: 0, end: 1, text: 'Hello' }],
     speakerNames: { spk1: 'Narrator' },
@@ -318,6 +326,8 @@ test('domain projects: createSubtitleProjectSnapshot stores metadata not blobs',
   });
   assert.equal(snapshot.kind, 'subtitle');
   assert.equal(snapshot.title, 'Subtitle Project');
+  assert.equal(snapshot.sourceAssetId, 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa');
+  assert.equal(snapshot.sourceAsset.fileName, 'video.mp4');
   assert.equal(snapshot.payload.videoFileName, 'video.mp4');
   assert.equal(snapshot.payload.segments.length, 1);
   assert.equal(snapshot.payload.speakerNames.spk1, 'Narrator');
@@ -335,6 +345,8 @@ test('domain projects: createSubtitleProjectSnapshot stores metadata not blobs',
   // Defaults
   const minimal = createSubtitleProjectSnapshot({ title: 'Minimal' });
   assert.equal(minimal.kind, 'subtitle');
+  assert.equal(minimal.sourceAssetId, null);
+  assert.equal(minimal.sourceAsset, null);
   assert.equal(minimal.payload.videoFileName, null);
   assert.deepEqual(minimal.payload.segments, []);
   assert.deepEqual(minimal.payload.speakerNames, {});

@@ -24,12 +24,29 @@ function createProjectRefs(autosave) {
   const loaded = [];
   const active = [];
   const activated = [];
+  const reset = [];
   return {
     loaded,
     active,
     activated,
-    ttsRef: { current: { autosave, loadProject: project => loaded.push(project.id), focusScript() {} } },
-    subtitlesRef: { current: { autosave: null, loadProject: project => loaded.push(project.id) } },
+    reset,
+    ttsRef: {
+      current: {
+        autosave,
+        loadProject: project => loaded.push(project.id),
+        resetForNewProject: () => reset.push('tts'),
+        hasWork: () => false,
+        focusScript() {},
+      },
+    },
+    subtitlesRef: {
+      current: {
+        autosave: null,
+        loadProject: project => loaded.push(project.id),
+        resetForNewProject: () => reset.push('subtitles'),
+        hasWork: () => false,
+      },
+    },
     setActiveWorkspace: id => active.push(id),
     activateProject: (...args) => activated.push(args),
   };
@@ -155,5 +172,266 @@ test('revision conflicts block project switching and keep the current editor act
     assert.deepEqual(refs.loaded, []);
     assert.deepEqual(refs.active, []);
     assert.match(notices[0]?.message || '', /conflict/i);
+  });
+});
+
+test('overlapping project opens only activate the most recently requested project', async () => {
+  await withViteSsr(async vite => {
+    const { openWorkspaceProject } = await vite.ssrLoadModule('/src/presentation/components/Studio.jsx');
+    const refs = createProjectRefs({
+      flush: async () => true,
+      getChangeVersion: () => 0,
+    });
+    const gates = new Map();
+    const transitionChanges = [];
+    const repo = {
+      getProject: id => new Promise(resolve => gates.set(id, resolve)),
+    };
+    const transitionRef = { current: 0 };
+    const open = project => openWorkspaceProject({
+      project: { id: project, type: 'tts' },
+      repo,
+      ttsRef: refs.ttsRef,
+      subtitlesRef: refs.subtitlesRef,
+      setActiveWorkspace: refs.setActiveWorkspace,
+      activateProject: refs.activateProject,
+      transitionRef,
+      onTransitionChange: pending => transitionChanges.push(pending),
+    });
+
+    const firstOpen = open('first-project');
+    const secondOpen = open('second-project');
+    for (let attempt = 0; attempt < 10 && !gates.has('second-project'); attempt += 1) {
+      await new Promise(resolve => setImmediate(resolve));
+    }
+    assert.ok(gates.has('second-project'), 'the latest request should reach project loading');
+    gates.get('second-project')({ id: 'second-project', type: 'tts', payload: { script: 'second' } });
+    assert.equal(await secondOpen, true);
+    assert.equal(await firstOpen, false);
+
+    assert.deepEqual(refs.loaded, ['second-project']);
+    assert.deepEqual(refs.active, ['tts']);
+    assert.deepEqual(refs.activated, [['second-project', 'tts']]);
+    assert.deepEqual(transitionChanges, [true, true, false]);
+  });
+});
+
+test('project opening leaves the current editor intact if it changes while project details are loading', async () => {
+  await withViteSsr(async vite => {
+    const { openWorkspaceProject } = await vite.ssrLoadModule('/src/presentation/components/Studio.jsx');
+    let changeVersion = 0;
+    let finishLoad;
+    const refs = createProjectRefs({
+      flush: async () => true,
+      getChangeVersion: () => changeVersion,
+    });
+    const notices = [];
+    const opening = openWorkspaceProject({
+      project: { id: 'target-project', type: 'tts' },
+      repo: { getProject: () => new Promise(resolve => { finishLoad = resolve; }) },
+      ttsRef: refs.ttsRef,
+      subtitlesRef: refs.subtitlesRef,
+      setActiveWorkspace: refs.setActiveWorkspace,
+      activateProject: refs.activateProject,
+      onNotify: notice => notices.push(notice),
+    });
+
+    await new Promise(resolve => setImmediate(resolve));
+    changeVersion += 1;
+    finishLoad({ ...targetProject });
+
+    assert.equal(await opening, false);
+    assert.deepEqual(refs.loaded, []);
+    assert.deepEqual(refs.active, []);
+    assert.deepEqual(refs.activated, []);
+    assert.match(notices[0]?.message || '', /changed|new edits/i);
+  });
+});
+
+test('starting a new workspace saves and preserves media before resetting the editor', async () => {
+  await withViteSsr(async vite => {
+    const { startNewWorkspace } = await vite.ssrLoadModule('/src/presentation/components/Studio.jsx');
+    const calls = [];
+    const refs = createProjectRefs({
+      isDirty: true,
+      flush: async () => { calls.push('flush'); return true; },
+    });
+    refs.subtitlesRef.current.preserveRecoverableDraftForNewProject = async () => {
+      calls.push('preserve-recoverable-draft');
+      return true;
+    };
+    refs.subtitlesRef.current.preserveSourceMediaForNewProject = async () => {
+      calls.push('preserve-source-media');
+      return true;
+    };
+    refs.subtitlesRef.current.resetForNewProject = () => calls.push('reset');
+
+    const started = await startNewWorkspace({
+      workspace: 'subtitles',
+      ttsRef: refs.ttsRef,
+      subtitlesRef: refs.subtitlesRef,
+      setActiveWorkspace: refs.setActiveWorkspace,
+    });
+
+    assert.equal(started, true);
+    assert.deepEqual(calls, ['preserve-recoverable-draft', 'preserve-source-media', 'flush', 'reset']);
+    assert.deepEqual(refs.active, ['subtitles']);
+  });
+});
+
+test('starting a new workspace never resets the editor when autosave or media preservation fails', async () => {
+  await withViteSsr(async vite => {
+    const { startNewWorkspace } = await vite.ssrLoadModule('/src/presentation/components/Studio.jsx');
+    const refs = createProjectRefs({
+      isDirty: true,
+      flush: async () => false,
+      hasUnsavedChanges: () => true,
+    });
+    const notices = [];
+    let resetCount = 0;
+    refs.ttsRef.current.resetForNewProject = () => { resetCount += 1; };
+
+    const failedSave = await startNewWorkspace({
+      workspace: 'tts',
+      ttsRef: refs.ttsRef,
+      subtitlesRef: refs.subtitlesRef,
+      setActiveWorkspace: refs.setActiveWorkspace,
+      onNotify: notice => notices.push(notice),
+    });
+
+    assert.equal(failedSave, false);
+    assert.equal(resetCount, 0);
+    assert.deepEqual(refs.active, []);
+    assert.match(notices[0]?.message || '', /save/i);
+
+    refs.ttsRef.current.autosave.flush = async () => true;
+    refs.subtitlesRef.current.preserveSourceMediaForNewProject = async () => {
+      throw new Error('Source media upload failed.');
+    };
+    const failedMedia = await startNewWorkspace({
+      workspace: 'subtitles',
+      ttsRef: refs.ttsRef,
+      subtitlesRef: refs.subtitlesRef,
+      setActiveWorkspace: refs.setActiveWorkspace,
+      onNotify: notice => notices.push(notice),
+    });
+    assert.equal(failedMedia, false);
+    assert.equal(resetCount, 0);
+    assert.deepEqual(refs.active, []);
+    assert.match(notices.at(-1)?.message || '', /Source media upload failed/);
+  });
+});
+
+test('a blank editor with only non-persistable option changes can start a new project', async () => {
+  await withViteSsr(async vite => {
+    const { startNewWorkspace } = await vite.ssrLoadModule('/src/presentation/components/Studio.jsx');
+    let flushCalls = 0;
+    const refs = createProjectRefs({
+      isDirty: true,
+      hasUnsavedChanges: () => true,
+      flush: async () => { flushCalls += 1; return false; },
+    });
+    refs.ttsRef.current.hasWork = () => false;
+    refs.ttsRef.current.hasPersistableWork = () => false;
+
+    const started = await startNewWorkspace({
+      workspace: 'tts',
+      ttsRef: refs.ttsRef,
+      subtitlesRef: refs.subtitlesRef,
+      setActiveWorkspace: refs.setActiveWorkspace,
+    });
+
+    assert.equal(started, true);
+    assert.equal(flushCalls, 0);
+    assert.deepEqual(refs.reset, ['tts']);
+    assert.deepEqual(refs.active, ['tts']);
+  });
+});
+
+test('new project confirmation is required for saved, unsaved, or recoverable work', async () => {
+  await withViteSsr(async vite => {
+    const { shouldConfirmNewWorkspace } = await vite.ssrLoadModule('/src/presentation/components/Studio.jsx');
+    const ttsRef = { current: { hasWork: () => false } };
+    const subtitlesRef = { current: { hasWork: () => true } };
+    assert.equal(shouldConfirmNewWorkspace('tts', ttsRef, subtitlesRef), false);
+    assert.equal(shouldConfirmNewWorkspace('subtitles', ttsRef, subtitlesRef), true);
+    ttsRef.current.hasWork = () => true;
+    assert.equal(shouldConfirmNewWorkspace('tts', ttsRef, subtitlesRef), true);
+  });
+});
+
+test('subtitle source media is uploaded as a durable asset before starting a new project', async () => {
+  await withViteSsr(async vite => {
+    const { uploadSubtitleSourceMedia } = await vite.ssrLoadModule('/src/presentation/hooks/useVideoSubtitles.js');
+    let uploadRequest;
+    const file = {
+      name: 'scene.mp4',
+      type: 'video/mp4',
+      size: 3,
+      arrayBuffer: async () => new Uint8Array([1, 2, 3]).buffer,
+    };
+    const sourceAsset = await uploadSubtitleSourceMedia({
+      file,
+      projectId: '33333333-3333-4333-8333-333333333333',
+      assetRepository: {
+        uploadAsset: async input => {
+          uploadRequest = input;
+          return {
+            asset: {
+              id: '44444444-4444-4444-8444-444444444444',
+              fileName: input.fileName,
+              mimeType: input.mimeType,
+              sizeBytes: input.bytes.length,
+              kind: input.kind,
+            },
+          };
+        },
+      },
+    });
+
+    assert.deepEqual([...uploadRequest.bytes], [1, 2, 3]);
+    assert.equal(uploadRequest.kind, 'video');
+    assert.equal(uploadRequest.projectId, '33333333-3333-4333-8333-333333333333');
+    assert.equal(sourceAsset.id, '44444444-4444-4444-8444-444444444444');
+    assert.equal(sourceAsset.fileName, 'scene.mp4');
+    assert.equal(sourceAsset.kind, 'video');
+  });
+});
+
+test('recoverable drafts are copied with their linked assets before the original backup is cleared', async () => {
+  await withViteSsr(async vite => {
+    const { saveRecoverableDraftCopy } = await vite.ssrLoadModule('/src/presentation/hooks/useProjectRecovery.js');
+    const sourceAssetId = '55555555-5555-4555-8555-555555555555';
+    const takeAssetId = '66666666-6666-4666-8666-666666666666';
+    const draft = {
+      projectId: '77777777-7777-4777-8777-777777777777',
+      workspace: 'subtitles',
+      snapshot: {
+        id: '77777777-7777-4777-8777-777777777777',
+        kind: 'subtitle',
+        title: 'Existing subtitle project',
+        sourceAssetId,
+        sourceAsset: { id: sourceAssetId, fileName: 'scene.mp4', kind: 'video', mimeType: 'video/mp4', sizeBytes: 3 },
+        segments: [{ id: 'cue-1', start: 0, end: 1, text: 'Voice', takes: [{ id: 'take-1', audioAssetId: takeAssetId, duration: 1 }] }],
+        payload: { videoFileName: 'scene.mp4' },
+      },
+    };
+    let copiedSnapshot = null;
+    const saved = await saveRecoverableDraftCopy({
+      draft,
+      projectRepository: {
+        createProject: async snapshot => {
+          copiedSnapshot = snapshot;
+          return { project: { id: '88888888-8888-4888-8888-888888888888' } };
+        },
+      },
+    });
+
+    assert.equal(saved.id, '88888888-8888-4888-8888-888888888888');
+    assert.equal(copiedSnapshot.id, '');
+    assert.match(copiedSnapshot.title, /^Recovered draft - Existing subtitle project$/);
+    assert.equal(copiedSnapshot.sourceAssetId, sourceAssetId);
+    assert.equal(copiedSnapshot.segments[0].takes[0].audioAssetId, takeAssetId);
+    assert.equal(draft.snapshot.id, '77777777-7777-4777-8777-777777777777', 'preservation must not mutate the recoverable source');
   });
 });
