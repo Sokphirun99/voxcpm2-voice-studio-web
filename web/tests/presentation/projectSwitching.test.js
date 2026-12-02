@@ -398,6 +398,66 @@ test('subtitle source media is uploaded as a durable asset before starting a new
   });
 });
 
+test('ordinary project opening persists subtitle source media before flushing and replacing the editor', async () => {
+  await withViteSsr(async vite => {
+    const { flushWorkspaceBeforeProjectSwitch } = await vite.ssrLoadModule('/src/presentation/components/Studio.jsx');
+    const events = [];
+    const subtitlesRef = {
+      current: {
+        hasPersistableWork: () => true,
+        prepareForProjectTransition: async () => {
+          events.push('persist-source-and-project');
+          return true;
+        },
+        autosave: {
+          isDirty: true,
+          hasUnsavedChanges: () => true,
+          flush: async () => {
+            events.push('flush-autosave');
+            return true;
+          },
+        },
+      },
+    };
+
+    const result = await flushWorkspaceBeforeProjectSwitch(
+      { current: { hasPersistableWork: () => false } },
+      subtitlesRef
+    );
+
+    assert.deepEqual(result, { ok: true });
+    assert.deepEqual(events, ['persist-source-and-project', 'flush-autosave']);
+  });
+});
+
+test('failed source-media preservation blocks project opening before autosave flush', async () => {
+  await withViteSsr(async vite => {
+    const { flushWorkspaceBeforeProjectSwitch } = await vite.ssrLoadModule('/src/presentation/components/Studio.jsx');
+    let flushCalls = 0;
+    const result = await flushWorkspaceBeforeProjectSwitch(
+      { current: { hasPersistableWork: () => false } },
+      {
+        current: {
+          hasPersistableWork: () => true,
+          prepareForProjectTransition: async () => false,
+          autosave: {
+            isDirty: true,
+            hasUnsavedChanges: () => true,
+            flush: async () => {
+              flushCalls += 1;
+              return true;
+            },
+          },
+        },
+      }
+    );
+
+    assert.equal(result.ok, false);
+    assert.equal(result.reason, 'save-failed');
+    assert.equal(flushCalls, 0);
+  });
+});
+
 test('recoverable drafts are copied with their linked assets before the original backup is cleared', async () => {
   await withViteSsr(async vite => {
     const { saveRecoverableDraftCopy } = await vite.ssrLoadModule('/src/presentation/hooks/useProjectRecovery.js');

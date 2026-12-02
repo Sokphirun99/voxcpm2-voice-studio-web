@@ -270,6 +270,103 @@ test('useProjectAutosave initial status is idle and does not call saveProject be
   }
 });
 
+test('useProjectAutosave awaits beforeSave and builds the saved snapshot after preparation', async () => {
+  const dom = createDomShim();
+  const vite = await createServer({
+    root: WEB_ROOT,
+    server: { middlewareMode: true, hmr: false, ws: false, watch: null },
+    appType: 'custom',
+    optimizeDeps: { noDiscovery: true },
+  });
+  let root = null;
+  try {
+    const { useProjectAutosave } = await vite.ssrLoadModule('/src/presentation/hooks/useProjectAutosave.js');
+    const order = [];
+    const savedSnapshots = [];
+    let preparedSourceAssetId = null;
+    let hookResult = null;
+    const projectRepository = {
+      saveProject: async (_id, snapshot) => {
+        order.push('save');
+        savedSnapshots.push(snapshot);
+        return { project: { id: 'subtitle-1', revision: 2 } };
+      },
+    };
+    function TestHost() {
+      hookResult = useProjectAutosave({
+        projectId: 'subtitle-1',
+        initialRevision: 1,
+        buildSnapshot: () => ({ id: 'subtitle-1', sourceAssetId: preparedSourceAssetId }),
+        beforeSave: async () => {
+          order.push('prepare');
+          await Promise.resolve();
+          preparedSourceAssetId = 'durable-source-asset';
+        },
+        debounceMs: 1000,
+        projectRepository,
+      });
+      return React.createElement('div', null, hookResult.status);
+    }
+
+    root = createRoot(dom.container);
+    await act(async () => { root.render(React.createElement(TestHost)); });
+    await act(async () => {
+      hookResult.markDirty();
+      assert.equal(await hookResult.flush(), true);
+    });
+
+    assert.deepEqual(order, ['prepare', 'save']);
+    assert.equal(savedSnapshots[0]?.sourceAssetId, 'durable-source-asset');
+  } finally {
+    await act(async () => root?.unmount());
+    await vite.close();
+    dom.restore();
+  }
+});
+
+test('useProjectAutosave blocks project persistence when beforeSave fails and retains dirty work', async () => {
+  const dom = createDomShim();
+  const vite = await createServer({
+    root: WEB_ROOT,
+    server: { middlewareMode: true, hmr: false, ws: false, watch: null },
+    appType: 'custom',
+    optimizeDeps: { noDiscovery: true },
+  });
+  let root = null;
+  try {
+    const { useProjectAutosave } = await vite.ssrLoadModule('/src/presentation/hooks/useProjectAutosave.js');
+    let hookResult = null;
+    let saveCalls = 0;
+    function TestHost() {
+      hookResult = useProjectAutosave({
+        buildSnapshot: () => ({ title: 'Media project' }),
+        beforeSave: async () => { throw new Error('Source media upload failed.'); },
+        debounceMs: 1000,
+        projectRepository: {
+          saveProject: async () => { saveCalls += 1; return { project: { id: 'project-1', revision: 1 } }; },
+        },
+      });
+      return React.createElement('div', null, hookResult.status);
+    }
+
+    root = createRoot(dom.container);
+    await act(async () => { root.render(React.createElement(TestHost)); });
+    await act(async () => {
+      hookResult.markDirty();
+      assert.equal(await hookResult.flush(), false);
+    });
+
+    assert.equal(saveCalls, 0, 'a project must not claim to be saved before source media is durable');
+    assert.equal(hookResult.isError, true);
+    assert.equal(hookResult.hasUnsavedChanges(), true);
+    assert.match(hookResult.error?.message || '', /Source media upload failed/);
+  } finally {
+    await act(async () => root?.unmount());
+    await vite.close();
+    dom.restore();
+  }
+});
+
 test('useProjectAutosave debounces save and transitions dirty -> saving -> saved', async () => {
   const dom = createDomShim();
   const vite = await createServer({

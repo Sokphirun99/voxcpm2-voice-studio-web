@@ -92,11 +92,17 @@ export async function uploadSubtitleSourceMedia({ file, assetRepository, project
   if (typeof assetRepository?.uploadAsset !== 'function') {
     throw new Error('Media storage is unavailable; the selected source file was not protected.');
   }
+  if (Number(file.size) > MAX_CLIENT_VIDEO_BYTES) {
+    throw new Error('Media exceeds the 500 MB local processing cap; the source file was not protected.');
+  }
 
   const kind = isAudioOnlyFile(file) ? 'audio' : 'video';
   const mimeType = file.type || (kind === 'audio' ? 'audio/wav' : 'video/mp4');
+  const bytes = typeof Blob !== 'undefined' && file instanceof Blob
+    ? file
+    : new Uint8Array(await file.arrayBuffer());
   const uploaded = await assetRepository.uploadAsset({
-    bytes: new Uint8Array(await file.arrayBuffer()),
+    bytes,
     fileName: file.name || 'source-media',
     mimeType,
     kind,
@@ -112,6 +118,39 @@ export async function uploadSubtitleSourceMedia({ file, assetRepository, project
     kind: asset.kind || kind,
     createdAt: asset.createdAt,
   });
+}
+
+function createSourceMediaFile(binary, snapshot) {
+  const payload = snapshot?.payload || {};
+  const bytes = binary?.bytes;
+  const byteLength = Number(bytes?.byteLength ?? bytes?.length);
+  if (!bytes || !Number.isFinite(byteLength) || byteLength <= 0) {
+    throw new Error('Saved source media is empty or unavailable. Re-link the original file to preview or process it.');
+  }
+  if (byteLength > MAX_CLIENT_VIDEO_BYTES) {
+    throw new Error('Saved source media exceeds the 500 MB local processing cap. Re-link a supported file.');
+  }
+
+  const fileName = [
+    binary?.meta?.fileName,
+    snapshot?.sourceAsset?.fileName,
+    payload.videoFileName,
+  ].find(value => typeof value === 'string' && value.trim())?.trim();
+  const mimeType = String(
+    binary?.mimeType
+    || binary?.meta?.mimeType
+    || snapshot?.sourceAsset?.mimeType
+    || 'application/octet-stream'
+  );
+  if (!fileName || (!ALLOWED_EXT_PATTERN.test(fileName) && !/^(video|audio)\//i.test(mimeType))) {
+    throw new Error('Saved source media has unsupported or missing file details. Re-link a supported video or audio file.');
+  }
+
+  const blob = new Blob([bytes], { type: mimeType });
+  if (typeof File === 'function') return new File([blob], fileName, { type: mimeType });
+  Object.defineProperty(blob, 'name', { configurable: true, value: fileName });
+  Object.defineProperty(blob, 'lastModified', { configurable: true, value: Date.now() });
+  return blob;
 }
 
 const DEFAULT_OPTIONS = Object.freeze({
@@ -165,10 +204,10 @@ function commitUndoableState(prev, nextSlice, { coalesceKey = null } = {}) {
 
 function mergeTranslatedCueList(prevSegments, resSegments) {
   if (!Array.isArray(resSegments)) return prevSegments;
-  const byId = new Map((prevSegments || []).map(seg => [seg?.id, seg]));
-  return resSegments.map(item => {
-    const existing = item?.id ? byId.get(item.id) : null;
-    if (!existing) return item;
+  const byId = new Map(resSegments.filter(item => item?.id).map(item => [item.id, item]));
+  return (prevSegments || []).map(existing => {
+    const item = existing?.id ? byId.get(existing.id) : null;
+    if (!item) return existing;
     const nextTranslated = typeof item.translatedText === 'string' ? item.translatedText : existing.translatedText;
     return applySubtitleSegmentPatch(existing, { ...item, translatedText: nextTranslated });
   });
@@ -504,6 +543,8 @@ function applyExtractedSubtitleResult(prev, res, targetLanguage, elapsed) {
     hasAudioStream: res.hasAudioStream !== false,
     videoSize: res.videoSize !== undefined ? res.videoSize : prev.videoSize,
     segments,
+    relinkSourceMedia: false,
+    sourceMediaChanged: false,
     hasTranslation: hasSegmentTranslation,
     translatedLanguage: hasSegmentTranslation ? (resolvedTarget || prev.options.targetLanguage) : '',
     speakerNames: {},
@@ -550,7 +591,10 @@ function useSubtitleAsyncActions({ state, stateRef, setState, setBusyMeta, setAc
   const extractSubtitles = useCallback(async () => {
     const live = stateRef?.current ?? state;
     if (!live.videoFile) return;
-    const relinkingProject = Boolean(!live.jobId && live.segments.length);
+    const relinkingProject = Boolean(
+      live.relinkSourceMedia
+      || (!live.jobId && live.segments.length && !live.sourceMediaChanged)
+    );
     const hadTranslation = Boolean(live.hasTranslation);
     const hadTranslatedLanguage = live.translatedLanguage;
     const targetLanguage = normalizeTargetLanguageCode(live.options.targetLanguage);
@@ -574,14 +618,14 @@ function useSubtitleAsyncActions({ state, stateRef, setState, setBusyMeta, setAc
       run: async (signal, elapsedSecs) => {
         const isOnline = typeof navigator !== 'undefined' && typeof navigator.onLine === 'boolean' ? navigator.onLine : true;
         if (!relinkingProject) {
-          assertExtractionOfflineReady(state.options, health.models, isOnline);
+          assertExtractionOfflineReady(live.options, health.models, isOnline);
         }
         const res = await gateway.transcribeVideo({
-          file: state.videoFile,
-          language: state.options.sourceLanguage,
+          file: live.videoFile,
+          language: live.options.sourceLanguage,
           numSpeakers: relinkingProject ? 1 : numSpeakers,
           diarize: relinkingProject ? false : diarize,
-          doubleCheck: relinkingProject ? false : Boolean(state.options.doubleCheckKhmer),
+          doubleCheck: relinkingProject ? false : Boolean(live.options.doubleCheckKhmer),
           translateTo: relinkingProject ? '' : shouldTranslate ? targetLanguage : '',
           translateToKhmer: !relinkingProject && shouldTranslate && targetLanguage === 'khm_Khmr',
           terminology: relinkingProject ? null : toMediaTerminologyPayload(effectiveTermsRef?.current),
@@ -599,6 +643,8 @@ function useSubtitleAsyncActions({ state, stateRef, setState, setBusyMeta, setAc
           setState(prev => ({
             ...prev,
             jobId: res.jobId || '',
+            relinkSourceMedia: false,
+            sourceMediaChanged: false,
             hasAudioStream: res.hasAudioStream !== false,
             videoSize: res.videoSize || prev.videoSize,
             hasTranslation: prev.hasTranslation,
@@ -617,10 +663,23 @@ function useSubtitleAsyncActions({ state, stateRef, setState, setBusyMeta, setAc
   }, [state.videoFile, state.jobId, state.segments.length, state.options, state.hasTranslation, state.translatedLanguage, stateRef, gateway, abortRef, setState, setBusyMeta, setActiveSegmentId, setMediaDuration, bumpTranscriptEpoch, refreshHealth, markOnline, onNotify, onUnlockSound]);
 
   const translateNow = useCallback(async () => {
-    if (!state.segments.length) return;
-    const sourceLang = state.detectedLanguage && state.detectedLanguage !== 'auto' ? state.detectedLanguage : state.options.sourceLanguage;
-    const targetLanguage = normalizeTargetLanguageCode(state.options.targetLanguage);
+    const requestState = stateRef.current;
+    if (!requestState.segments.length) return;
+    const sourceLang = requestState.detectedLanguage && requestState.detectedLanguage !== 'auto'
+      ? requestState.detectedLanguage
+      : requestState.options.sourceLanguage;
+    const targetLanguage = normalizeTargetLanguageCode(requestState.options.targetLanguage);
     const targetMeta = resolveTargetLanguageMeta(targetLanguage);
+    const requestedProjectId = requestState.projectId;
+    const requestedSourceById = new Map(
+      requestState.segments.map(segment => [segment.id, segment.text || ''])
+    );
+    const requestedTextCueCount = requestState.segments.filter(segment => Boolean(segment.text?.trim())).length;
+    const replacingDifferentLanguage = Boolean(
+      requestState.hasTranslation
+      && requestState.translatedLanguage
+      && !isSameSubtitleLanguage(requestState.translatedLanguage, targetLanguage)
+    );
     await runSubtitleTask({
       abortRef, setState, setBusyMeta, busyAction: 'translate',
       baseMessage: `Translating subtitles into ${targetMeta.shortLabel} offline…`,
@@ -642,12 +701,71 @@ function useSubtitleAsyncActions({ state, stateRef, setState, setBusyMeta, setAc
         assertNotAborted(signal);
         markOnline();
         const summary = `Translated dialogue lines to ${targetMeta.shortLabel} in ${elapsedSecs()}s.`;
+        const latest = stateRef.current;
+        const eligibleResults = (Array.isArray(res?.segments) ? res.segments : []).filter(item => {
+          const originalText = requestedSourceById.get(item?.id);
+          const currentSegment = latest.segments.find(segment => segment.id === item?.id);
+          return typeof originalText === 'string'
+            && currentSegment
+            && currentSegment.text === originalText
+            && typeof item.translatedText === 'string';
+        });
+        if (
+          (requestedProjectId && latest.projectId !== requestedProjectId)
+          || (replacingDifferentLanguage && eligibleResults.length < requestedTextCueCount)
+        ) {
+          const message = replacingDifferentLanguage
+            ? 'The replacement translation was incomplete. The previously reviewed translation was kept; retry after reviewing the source cues.'
+            : 'The project changed while translation was running. No stale translation was applied.';
+          setState(prev => ({ ...prev, busyAction: '', status: { message, error: true } }));
+          return;
+        }
+        const currentSourceLanguage = latest.detectedLanguage && latest.detectedLanguage !== 'auto'
+          ? latest.detectedLanguage
+          : latest.options.sourceLanguage;
+        if (
+          !isSameSubtitleLanguage(latest.options.targetLanguage, targetLanguage)
+          || !isSameSubtitleLanguage(currentSourceLanguage, sourceLang)
+        ) {
+          setState(prev => ({
+            ...prev,
+            busyAction: '',
+            status: {
+              message: 'The selected source or target language changed while translation was running. No stale result was applied; translate again for the current language selection.',
+              error: true,
+            },
+          }));
+          return;
+        }
+        if (eligibleResults.length === 0) {
+          const message = 'Source text changed while translation was running. No stale translation was applied; retry the updated cues.';
+          setState(prev => ({ ...prev, busyAction: '', status: { message, error: true } }));
+          return;
+        }
         setState(prev => {
-          const nextSegments = mergeTranslatedCueList(prev.segments, res.segments);
+          const currentResults = eligibleResults.filter(item => (
+            prev.segments.some(segment => (
+              segment.id === item.id
+              && segment.text === requestedSourceById.get(item.id)
+            ))
+          ));
+          if (!currentResults.length || (replacingDifferentLanguage && currentResults.length < requestedTextCueCount)) {
+            return {
+              ...prev,
+              busyAction: '',
+              status: {
+                message: replacingDifferentLanguage
+                  ? 'The replacement translation was incomplete. The previously reviewed translation was kept; retry after reviewing the source cues.'
+                  : 'Source text changed while translation was running. No stale translation was applied; retry the updated cues.',
+                error: true,
+              },
+            };
+          }
+          const nextSegments = mergeTranslatedCueList(prev.segments, currentResults);
           return commitUndoableState(prev, {
             segments: nextSegments,
-            hasTranslation: nextSegments.length > 0,
-            translatedLanguage: nextSegments.length > 0 ? targetLanguage : '',
+            hasTranslation: hasAnyTranslatedText(nextSegments),
+            translatedLanguage: hasAnyTranslatedText(nextSegments) ? targetLanguage : '',
             options: {
               ...prev.options,
               previewMode: prev.options.previewMode === 'bilingual' ? 'bilingual' : 'translated',
@@ -670,7 +788,9 @@ function useSubtitleAsyncActions({ state, stateRef, setState, setBusyMeta, setAc
     const sourceLang = live.detectedLanguage && live.detectedLanguage !== 'auto'
       ? live.detectedLanguage
       : live.options.sourceLanguage;
-    const targetLanguage = normalizeTargetLanguageCode(live.translatedLanguage || live.options.targetLanguage);
+    const targetLanguage = normalizeTargetLanguageCode(live.options.targetLanguage);
+    const requestedProjectId = live.projectId;
+    const requestedSourceText = targetSeg.text || '';
     if (!sourceLang || sourceLang === 'auto') {
       const message = 'Choose the source language before re-translating this cue.';
       setState(prev => ({ ...prev, status: { message, error: true } }));
@@ -711,7 +831,40 @@ function useSubtitleAsyncActions({ state, stateRef, setState, setBusyMeta, setAc
           throw new Error('Translator returned an empty translation for this cue.');
         }
         const msg = `Re-translated cue into ${targetMeta.shortLabel} in ${elapsedSecs()}s.`;
+        const latestSegment = stateRef.current.segments.find(seg => seg.id === segId);
+        if (
+          (requestedProjectId && stateRef.current.projectId !== requestedProjectId)
+          || !latestSegment
+          || latestSegment.text !== requestedSourceText
+          || normalizeTargetLanguageCode(stateRef.current.options.targetLanguage) !== targetLanguage
+        ) {
+          setState(prev => ({
+            ...prev,
+            busyAction: '',
+            status: {
+              message: 'This cue or target language changed while translation was running. No stale translation was applied; retry the current cue.',
+              error: true,
+            },
+          }));
+          return;
+        }
         setState(prev => {
+          const currentSegment = prev.segments.find(seg => seg.id === segId);
+          if (
+            (requestedProjectId && prev.projectId !== requestedProjectId)
+            || !currentSegment
+            || currentSegment.text !== requestedSourceText
+            || normalizeTargetLanguageCode(prev.options.targetLanguage) !== targetLanguage
+          ) {
+            return {
+              ...prev,
+              busyAction: '',
+              status: {
+                message: 'This cue changed while translation was running. No stale translation was applied; retry the updated cue.',
+                error: true,
+              },
+            };
+          }
           const nextSegments = prev.segments.map(seg => (
             seg.id === segId ? applySubtitleSegmentPatch(seg, { translatedText: nextTranslated }) : seg
           ));
@@ -1131,6 +1284,9 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
     videoFileName: null,
     sourceAssetId: null,
     sourceAsset: null,
+    sourceMediaStatus: { state: 'empty', message: '' },
+    relinkSourceMedia: false,
+    sourceMediaChanged: false,
     videoUrl: '',
     isAudioOnly: false,
     hasAudioStream: true,
@@ -1154,8 +1310,15 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
   });
   const stateRef = useRef(state);
   stateRef.current = state;
+  const sourceMediaEpochRef = useRef(0);
+  const sourceUploadRef = useRef(null);
+  const prepareMediaReplacementRef = useRef(async () => true);
+  const autosaveRef = useRef(null);
 
-  useEffect(() => () => abortRef.current?.abort(), []);
+  useEffect(() => () => {
+    abortRef.current?.abort();
+    sourceMediaEpochRef.current += 1;
+  }, []);
   useEffect(() => () => revokeUrl(state.videoUrl), [state.videoUrl]);
 
   useEffect(() => {
@@ -1209,7 +1372,7 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
     language: previewLanguageMeta.bcp47,
   });
 
-  const selectVideoFile = useCallback(file => {
+  const selectVideoFile = useCallback(async file => {
     if (!file) return { accepted: false, relinked: false };
     if (!ALLOWED_EXT_PATTERN.test(file.name || '') && !String(file.type || '').startsWith('video/') && !String(file.type || '').startsWith('audio/')) {
       const msg = 'Choose a valid video or audio file (.mp4, .mov, .mkv, .webm, .wav, .mp3).';
@@ -1223,6 +1386,85 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
       onNotify?.({ kind: 'error', title: 'File too large', message: msg });
       return { accepted: false, relinked: false };
     }
+
+    const current = stateRef.current;
+    if (current.videoFile === file) return { accepted: true, relinked: false };
+    const hadExistingWork = Boolean(
+      current.projectId
+      || current.videoFile
+      || current.videoFileName
+      || current.sourceAssetId
+      || current.segments.length
+      || current.exportHistory.length
+    );
+    const startingEpoch = sourceMediaEpochRef.current;
+    const isRelinkingMissingSource = Boolean(
+      !current.videoFile
+      && (current.projectId || current.videoFileName || current.segments.length)
+    );
+    if (hadExistingWork) {
+      stateRef.current = { ...current, busyAction: 'preserving-media' };
+      setState(prev => ({ ...prev, busyAction: 'preserving-media' }));
+      try {
+        const preserved = await prepareMediaReplacementRef.current({
+          allowMissingSource: isRelinkingMissingSource,
+        });
+        if (preserved === false) {
+          throw new Error('The current subtitle project could not be saved with its source media. The selected file was not opened.');
+        }
+        if (
+          sourceMediaEpochRef.current !== startingEpoch
+          || stateRef.current.videoFile !== current.videoFile
+        ) {
+          return { accepted: false, relinked: false };
+        }
+      } catch (error) {
+        const message = error?.message || 'The current subtitle project could not be saved. The selected file was not opened.';
+        setState(prev => ({
+          ...prev,
+          busyAction: '',
+          sourceMediaStatus: { state: 'error', message },
+          status: { message, error: true },
+        }));
+        onNotify?.({ kind: 'error', title: 'Media was not replaced', message });
+        return { accepted: false, relinked: false };
+      } finally {
+        if (sourceMediaEpochRef.current === startingEpoch && stateRef.current.busyAction === 'preserving-media') {
+          stateRef.current = { ...stateRef.current, busyAction: '' };
+          setState(prev => prev.busyAction === 'preserving-media' ? { ...prev, busyAction: '' } : prev);
+        }
+      }
+    }
+
+    const cur = stateRef.current;
+    const knownSourceName = cur.videoFileName || cur.sourceAsset?.fileName || '';
+    const isReattachingMedia = Boolean(
+      !cur.sourceMediaChanged
+      &&
+      !cur.videoFile
+      && (cur.projectId || cur.videoFileName || cur.sourceAssetId || cur.segments.length)
+      && knownSourceName
+      && knownSourceName === file.name
+    );
+    const isExpiredSessionRelink = Boolean(
+      !cur.sourceMediaChanged
+      &&
+      cur.relinkSourceMedia
+      && cur.videoFile
+      && knownSourceName
+      && knownSourceName === file.name
+    );
+    const relinkSourceMedia = isReattachingMedia || isExpiredSessionRelink;
+    const keepExistingWork = Boolean(
+      cur.projectId
+      || cur.videoFile
+      || cur.videoFileName
+      || cur.sourceAssetId
+      || cur.segments.length
+      || cur.exportHistory.length
+    );
+    sourceMediaEpochRef.current += 1;
+    sourceUploadRef.current = null;
     const controller = abortRef.current;
     abortRef.current = null;
     controller?.abort();
@@ -1233,44 +1475,40 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
     setTtsSpeakerId('');
     setCurrentTime(0);
     setMediaDuration(0);
-    const cur = stateRef.current;
-    const isReattachingMedia = Boolean(!cur.videoFile && (cur.projectId || cur.videoFileName || cur.segments.length));
-    if (!isReattachingMedia) bumpTranscriptEpoch();
     setState(prev => {
-      const keepExistingWork = Boolean(!prev.videoFile && (prev.projectId || prev.videoFileName || prev.segments.length));
-      const defaultPreview = prev.options.translateToKhmer && !isSameSubtitleLanguage(prev.options.sourceLanguage, prev.options.targetLanguage)
-        ? 'translated'
-        : 'original';
       return {
         ...prev,
         videoFile: file,
         videoFileName: file.name || null,
         sourceAssetId: null,
         sourceAsset: null,
+        sourceMediaStatus: { state: 'saving', message: 'Media is ready locally. Saving a durable copy for this project…' },
+        relinkSourceMedia,
+        sourceMediaChanged: keepExistingWork && !relinkSourceMedia,
         videoUrl: nextUrl,
         isAudioOnly: audioOnly,
         hasAudioStream: true,
         jobId: '',
-        detectedLanguage: keepExistingWork ? prev.detectedLanguage : '',
+        detectedLanguage: prev.detectedLanguage,
         videoSize: null,
-        segments: keepExistingWork ? prev.segments : [],
-        hasTranslation: keepExistingWork ? prev.hasTranslation : false,
-        translatedLanguage: keepExistingWork ? prev.translatedLanguage : '',
-        speakerNames: keepExistingWork ? prev.speakerNames : {},
-        exportHistory: keepExistingWork ? prev.exportHistory : [],
-        history: keepExistingWork ? prev.history : createEmptySubtitleHistory(),
+        segments: prev.segments,
+        hasTranslation: prev.hasTranslation,
+        translatedLanguage: prev.translatedLanguage,
+        speakerNames: prev.speakerNames,
+        exportHistory: prev.exportHistory,
+        history: prev.history,
         busyAction: '',
-        options: {
-          ...prev.options,
-          includeSpeaker: (keepExistingWork || prev.options.detectSpeakers) ? prev.options.includeSpeaker : false,
-          previewMode: keepExistingWork ? prev.options.previewMode : defaultPreview,
-          spillApprovals: keepExistingWork ? prev.options.spillApprovals : DEFAULT_OPTIONS.spillApprovals,
+        options: prev.options,
+        status: {
+          message: keepExistingWork
+            ? `Loaded ${file.name}. Existing subtitle text, translations, timing, speakers, takes and export history were kept; review them against this source.`
+            : `Loaded ${file.name}. Ready to generate or import subtitles.`,
+          error: false,
         },
-        status: { message: `Loaded ${file.name}. Ready to extract subtitles.`, error: false },
       };
     });
-    return { accepted: true, relinked: isReattachingMedia };
-  }, [onNotify, bumpTranscriptEpoch]);
+    return { accepted: true, relinked: isReattachingMedia, preservedWork: keepExistingWork };
+  }, [onNotify]);
 
   const importSubtitleFile = useCallback(async file => {
     try {
@@ -1319,6 +1557,8 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
   }, [onNotify, services, bumpTranscriptEpoch]);
 
   const clearWorkspace = useCallback(() => {
+    sourceMediaEpochRef.current += 1;
+    sourceUploadRef.current = null;
     const controller = abortRef.current;
     abortRef.current = null;
     controller?.abort();
@@ -1334,6 +1574,9 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
       videoFileName: null,
       sourceAssetId: null,
       sourceAsset: null,
+      sourceMediaStatus: { state: 'empty', message: '' },
+      relinkSourceMedia: false,
+      sourceMediaChanged: false,
       videoUrl: '',
       isAudioOnly: false,
       hasAudioStream: true,
@@ -1557,8 +1800,110 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
   }, []);
 
   const clearExpiredJobId = useCallback(() => {
-    setState(prev => (prev.jobId ? { ...prev, jobId: '' } : prev));
+    setState(prev => (
+      prev.jobId
+        ? {
+          ...prev,
+          jobId: '',
+          relinkSourceMedia: Boolean(prev.segments.length && prev.videoFile && !prev.sourceMediaChanged),
+        }
+        : prev
+    ));
   }, []);
+
+  const hydrateSourceMediaAsset = useCallback(async ({ projectId, assetId, epoch, snapshot }) => {
+    const isCurrent = () => (
+      sourceMediaEpochRef.current === epoch
+      && stateRef.current.projectId === projectId
+      && stateRef.current.sourceAssetId === assetId
+    );
+    const setRestoreState = next => {
+      if (!isCurrent()) return;
+      const updated = { ...stateRef.current, ...next };
+      stateRef.current = updated;
+      setState(prev => (
+        prev.projectId === projectId && prev.sourceAssetId === assetId
+          ? { ...prev, ...next }
+          : prev
+      ));
+    };
+
+    try {
+      const assetRepository = services?.assetRepository;
+      if (typeof assetRepository?.getAssetBinary !== 'function') {
+        throw new Error('Media storage is unavailable. Re-link the source file or try again when storage is ready.');
+      }
+      const binary = await assetRepository.getAssetBinary(assetId);
+      if (!isCurrent()) return false;
+      if (!binary) {
+        const message = 'Saved source media is missing. Re-link the original file to preview or process it; subtitle text exports remain available.';
+        setRestoreState({
+          sourceMediaStatus: { state: 'missing', message },
+          status: { message, error: true },
+        });
+        return false;
+      }
+
+      const file = createSourceMediaFile(binary, snapshot);
+      const videoUrl = typeof URL?.createObjectURL === 'function' ? URL.createObjectURL(file) : '';
+      if (!isCurrent()) {
+        revokeUrl(videoUrl);
+        return false;
+      }
+      setRestoreState({
+        videoFile: file,
+        videoFileName: file.name || snapshot?.payload?.videoFileName || null,
+        videoUrl,
+        isAudioOnly: isAudioOnlyFile(file),
+        hasAudioStream: true,
+        sourceMediaStatus: {
+          state: 'ready',
+          message: `Restored ${file.name || 'saved media'} from project storage.`,
+        },
+        status: { message: `Source media restored: ${file.name || 'saved media'}.`, error: false },
+      });
+      return true;
+    } catch (error) {
+      if (!isCurrent()) return false;
+      const message = error?.message || 'Saved source media could not be restored. Retry or re-link the original file.';
+      services?.logger?.warn?.('useVideoSubtitles.restoreSourceMedia', message, { projectId, assetId });
+      setRestoreState({
+        sourceMediaStatus: { state: 'error', message },
+        status: { message, error: true },
+      });
+      return false;
+    }
+  }, [services]);
+
+  const retrySourceMediaRestore = useCallback(async () => {
+    const current = stateRef.current;
+    if (!current.sourceAssetId) {
+      const message = 'This project has no saved source-media asset. Choose the original video or audio file to re-link it.';
+      setState(prev => ({
+        ...prev,
+        sourceMediaStatus: { state: 'missing', message },
+        status: { message, error: true },
+      }));
+      return false;
+    }
+    const epoch = ++sourceMediaEpochRef.current;
+    const snapshot = {
+      id: current.projectId,
+      sourceAssetId: current.sourceAssetId,
+      sourceAsset: current.sourceAsset,
+      payload: { videoFileName: current.videoFileName },
+    };
+    setState(prev => ({
+      ...prev,
+      sourceMediaStatus: { state: 'restoring', message: 'Restoring saved source media…' },
+    }));
+    return hydrateSourceMediaAsset({
+      projectId: current.projectId,
+      assetId: current.sourceAssetId,
+      epoch,
+      snapshot,
+    });
+  }, [hydrateSourceMediaAsset]);
 
   const loadProjectFromSnapshot = useCallback(snapshot => {
     if (!snapshot) return;
@@ -1567,23 +1912,39 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
     const payload = snapshot.payload || {};
     const title = snapshot.title || snapshot.name || 'Untitled project';
     const snapshotDuration = Number(payload.mediaDuration);
+    const projectId = snapshot.id || '';
+    const sourceAssetId = snapshot.sourceAssetId || snapshot.sourceAsset?.id || null;
+    const videoFileName = typeof payload.videoFileName === 'string' ? payload.videoFileName : null;
+    const epoch = ++sourceMediaEpochRef.current;
+    sourceUploadRef.current = null;
+    const activeTask = abortRef.current;
+    abortRef.current = null;
+    activeTask?.abort();
+    setBusyMeta(null);
     setActiveSegmentId('');
     setCurrentTime(0);
     setMediaDuration(Number.isFinite(snapshotDuration) && snapshotDuration > 0 ? snapshotDuration : 0);
     bumpTranscriptEpoch();
-    setState(prev => ({
-      ...prev,
-      projectId: snapshot.id || '',
+    const nextState = {
+      ...stateRef.current,
+      projectId,
       projectTitle: title,
       revision: snapshot.revision || 1,
-      sourceAssetId: snapshot.sourceAssetId || null,
+      sourceAssetId,
       sourceAsset: snapshot.sourceAsset || null,
       videoFile: null,
-      videoFileName: typeof payload.videoFileName === 'string' ? payload.videoFileName : null,
+      videoFileName,
       videoUrl: '',
-      isAudioOnly: false,
+      isAudioOnly: snapshot.sourceAsset?.kind === 'audio',
       hasAudioStream: true,
       jobId: '',
+      relinkSourceMedia: Boolean(
+        sourceAssetId
+        && (payload.segments?.length || snapshot.segments?.length)
+        && !payload.sourceReviewRequired
+      ),
+      sourceMediaChanged: Boolean(payload.sourceReviewRequired),
+      busyAction: '',
       detectedLanguage: payload.detectedLanguage || '',
       segments: Array.isArray(payload.segments) ? payload.segments : (Array.isArray(snapshot.segments) ? snapshot.segments : []),
       hasTranslation: Boolean(payload.hasTranslation),
@@ -1592,10 +1953,25 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
       terminology: normalizeProjectTerminology(snapshot.terminology ?? payload.terminology ?? payload.subtitleOptions?.terminology),
       exportHistory: normalizeExportHistory(snapshot.exportHistory ?? payload.exportHistory ?? payload.subtitleOptions?.exportHistory),
       history: createEmptySubtitleHistory(),
-      options: normalizeRestoredSubtitleOptions(payload.subtitleOptions, prev.options),
-      status: { message: `Project loaded: ${title}`, error: false },
-    }));
-  }, [bumpTranscriptEpoch]);
+      options: normalizeRestoredSubtitleOptions(payload.subtitleOptions, stateRef.current.options),
+      sourceMediaStatus: sourceAssetId
+        ? { state: 'restoring', message: 'Restoring saved source media…' }
+        : videoFileName
+          ? { state: 'missing', message: 'This project has no durable source-media asset. Re-link the original file to preview or process it.' }
+          : { state: 'empty', message: '' },
+      status: {
+        message: sourceAssetId
+          ? `Project loaded: ${title}. Restoring its saved media…`
+          : `Project loaded: ${title}`,
+        error: false,
+      },
+    };
+    stateRef.current = nextState;
+    setState(nextState);
+    if (sourceAssetId) {
+      void hydrateSourceMediaAsset({ projectId, assetId: sourceAssetId, epoch, snapshot });
+    }
+  }, [bumpTranscriptEpoch, hydrateSourceMediaAsset]);
 
   const applyExternalProjectUpdate = useCallback(snapshot => {
     if (!snapshot) return;
@@ -1614,6 +1990,9 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
         segments: nextSegments ?? prev.segments,
         hasTranslation: payload.hasTranslation !== undefined ? Boolean(payload.hasTranslation) : prev.hasTranslation,
         translatedLanguage: payload.translatedLanguage || prev.translatedLanguage,
+        sourceMediaChanged: payload.sourceReviewRequired !== undefined
+          ? Boolean(payload.sourceReviewRequired)
+          : prev.sourceMediaChanged,
         speakerNames: typeof payload.speakerNames === 'object' && payload.speakerNames ? payload.speakerNames : prev.speakerNames,
         history: nextSegments !== null ? createEmptySubtitleHistory() : prev.history,
         options: rawOpts ? normalizeRestoredSubtitleOptions(rawOpts, prev.options) : prev.options,
@@ -1668,10 +2047,117 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
       detectedLanguage: current.detectedLanguage,
       translatedLanguage: current.translatedLanguage,
       hasTranslation: current.hasTranslation,
+      sourceReviewRequired: current.sourceMediaChanged,
       terminology: current.terminology,
       exportHistory: current.exportHistory,
     });
   }, [mediaDuration]);
+
+  const ensureSourceMediaPersisted = useCallback(async ({
+    markDirty = true,
+    requireAvailable = false,
+  } = {}) => {
+    const current = stateRef.current;
+    if (current.sourceAssetId || !current.videoFile) {
+      if (requireAvailable && current.videoFileName && !current.sourceAssetId && !current.videoFile) {
+        const message = 'The saved source file is unavailable and has no durable asset. Re-link it before replacing or resetting this project.';
+        setState(prev => ({
+          ...prev,
+          sourceMediaStatus: { state: 'missing', message },
+          status: { message, error: true },
+        }));
+        throw new Error(message);
+      }
+      return true;
+    }
+
+    const file = current.videoFile;
+    const projectId = current.projectId || null;
+    const epoch = sourceMediaEpochRef.current;
+    const inFlight = sourceUploadRef.current;
+    let uploadPromise;
+    if (inFlight?.file === file && inFlight.projectId === projectId && inFlight.epoch === epoch) {
+      uploadPromise = inFlight.promise;
+    } else {
+      const upload = uploadSubtitleSourceMedia({
+        file,
+        assetRepository: services?.assetRepository,
+        projectId,
+      }).then(sourceAsset => {
+        const latest = stateRef.current;
+        if (
+          sourceMediaEpochRef.current !== epoch
+          || latest.projectId !== (projectId || '')
+          || latest.videoFile !== file
+        ) {
+          return false;
+        }
+        const updated = {
+          ...latest,
+          sourceAssetId: sourceAsset.id,
+          sourceAsset,
+          sourceMediaStatus: {
+            state: 'ready',
+            message: `Source media saved to project storage: ${sourceAsset.fileName}.`,
+          },
+          status: { message: `Source media saved: ${sourceAsset.fileName}.`, error: false },
+        };
+        stateRef.current = updated;
+        setState(prev => (
+          prev.projectId === (projectId || '') && prev.videoFile === file
+            ? {
+              ...prev,
+              sourceAssetId: sourceAsset.id,
+              sourceAsset,
+              sourceMediaStatus: updated.sourceMediaStatus,
+              status: updated.status,
+            }
+            : prev
+        ));
+        return true;
+      }).catch(error => {
+        const latest = stateRef.current;
+        if (
+          sourceMediaEpochRef.current === epoch
+          && latest.projectId === (projectId || '')
+          && latest.videoFile === file
+        ) {
+          const message = error?.message || 'Source media could not be saved. Retry before leaving or replacing this project.';
+          const updated = {
+            ...latest,
+            sourceMediaStatus: { state: 'error', message },
+            status: { message, error: true },
+          };
+          stateRef.current = updated;
+          setState(prev => (
+            prev.projectId === (projectId || '') && prev.videoFile === file
+              ? { ...prev, sourceMediaStatus: updated.sourceMediaStatus, status: updated.status }
+              : prev
+          ));
+        }
+        throw error;
+      }).finally(() => {
+        if (sourceUploadRef.current?.promise === uploadPromise) sourceUploadRef.current = null;
+      });
+      uploadPromise = upload;
+      sourceUploadRef.current = { file, projectId, epoch, promise: uploadPromise };
+      const latest = {
+        ...stateRef.current,
+        sourceMediaStatus: { state: 'saving', message: 'Saving a durable copy of the source media…' },
+      };
+      stateRef.current = latest;
+      setState(prev => (
+        prev.projectId === (projectId || '') && prev.videoFile === file
+          ? { ...prev, sourceMediaStatus: latest.sourceMediaStatus }
+          : prev
+      ));
+    }
+
+    const persisted = await uploadPromise;
+    if (!persisted) return false;
+    if (markDirty) autosaveRef.current?.markDirty?.();
+    return true;
+  }, [services]);
 
   const buildSnapshot = useCallback(() => {
     const current = stateRef.current;
@@ -1691,6 +2177,7 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
       state.videoFileName,
       state.sourceAssetId,
       state.sourceAsset,
+      state.sourceMediaChanged,
       mediaDuration,
       state.speakerNames,
       state.options,
@@ -1703,6 +2190,7 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
     hidden,
     projectRepository,
     logger: services?.logger,
+    beforeSave: () => ensureSourceMediaPersisted({ markDirty: false }),
     onSaveSuccess: saved => {
       const nextId = saved?.id;
       const nextTitle = saved?.title || state.projectTitle || buildSnapshot()?.title;
@@ -1721,6 +2209,16 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
       });
     },
   });
+  autosaveRef.current = autosave;
+  prepareMediaReplacementRef.current = async ({ allowMissingSource = false } = {}) => {
+    const persisted = await ensureSourceMediaPersisted({
+      markDirty: false,
+      requireAvailable: !allowMissingSource,
+    });
+    if (!persisted) return false;
+    autosaveRef.current?.markDirty?.();
+    return autosaveRef.current?.flush?.() ?? true;
+  };
 
   const handleRestoreDraft = useCallback(snapshot => {
     autosave.resetProject(snapshot?.id || '', snapshot?.revision || 1);
@@ -1737,15 +2235,16 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
     segments: state.segments,
     terminology: state.terminology,
     exportHistory: state.exportHistory,
-    payload: {
-      segments: state.segments,
-      videoFileName: state.videoFileName,
-      speakerNames: state.speakerNames,
+      payload: {
+        segments: state.segments,
+        videoFileName: state.videoFileName,
+        sourceReviewRequired: Boolean(state.sourceMediaChanged),
+        speakerNames: state.speakerNames,
       subtitleOptions: state.options,
       terminology: state.terminology,
       exportHistory: state.exportHistory,
     },
-  }), [state.projectId, state.projectTitle, state.revision, state.sourceAssetId, state.sourceAsset, state.segments, state.videoFileName, state.speakerNames, state.options, state.terminology, state.exportHistory]);
+  }), [state.projectId, state.projectTitle, state.revision, state.sourceAssetId, state.sourceAsset, state.segments, state.videoFileName, state.speakerNames, state.options, state.terminology, state.exportHistory, state.sourceMediaChanged]);
 
   const recovery = useProjectRecovery({
     projectId: state.projectId,
@@ -1760,27 +2259,57 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
   });
 
   const preserveSourceMediaForNewProject = useCallback(async () => {
-    const current = stateRef.current;
-    if (!current.videoFile || current.sourceAssetId) return true;
-    const sourceAsset = await uploadSubtitleSourceMedia({
-      file: current.videoFile,
-      assetRepository: services?.assetRepository,
-      projectId: current.projectId || null,
-    });
-    const nextState = {
-      ...stateRef.current,
-      sourceAssetId: sourceAsset.id,
-      sourceAsset,
-    };
-    stateRef.current = nextState;
-    setState(prev => ({ ...prev, sourceAssetId: sourceAsset.id, sourceAsset }));
-    autosave.markDirty();
+    const persisted = await ensureSourceMediaPersisted({ markDirty: false, requireAvailable: true });
+    if (!persisted) return false;
     return true;
-  }, [services, autosave]);
+  }, [ensureSourceMediaPersisted]);
+
+  const confirmSourceMediaReview = useCallback(() => {
+    const current = stateRef.current;
+    if (!current.sourceMediaChanged) return true;
+    const next = {
+      ...current,
+      sourceMediaChanged: false,
+      relinkSourceMedia: Boolean(current.videoFile && current.segments.length && !current.jobId),
+      status: { message: 'Existing subtitles were reviewed for the current media source.', error: false },
+    };
+    stateRef.current = next;
+    setState(prev => (
+      prev.projectId === current.projectId && prev.videoFile === current.videoFile
+        ? {
+          ...prev,
+          sourceMediaChanged: false,
+          relinkSourceMedia: next.relinkSourceMedia,
+          status: next.status,
+        }
+        : prev
+    ));
+    autosaveRef.current?.markDirty?.();
+    return true;
+  }, []);
+
+  const prepareForProjectTransition = useCallback(async () => {
+    const current = stateRef.current;
+    const hasWork = Boolean(
+      current.projectId
+      || current.videoFile
+      || current.videoFileName
+      || current.sourceAssetId
+      || current.segments.length
+      || current.exportHistory.length
+    );
+    if (!hasWork) return true;
+    const persisted = await ensureSourceMediaPersisted({ markDirty: false, requireAvailable: true });
+    if (!persisted) return false;
+    autosave.markDirty();
+    return autosave.flush();
+  }, [autosave, ensureSourceMediaPersisted]);
 
   const persistCurrentProject = useCallback(async () => {
+    const persisted = await ensureSourceMediaPersisted({ markDirty: false });
+    if (!persisted) return false;
     return autosave.saveNow();
-  }, [autosave]);
+  }, [autosave, ensureSourceMediaPersisted]);
 
   const getTtsHandoff = useCallback((speakerId = ttsSpeakerId, selectedIds = null) => {
     const idSet = selectedIds?.length ? new Set(selectedIds) : null;
@@ -1881,6 +2410,7 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
     health,
     refreshHealth,
     state,
+    retrySourceMediaRestore,
     busyMeta,
     activeSegmentId,
     currentTime,
@@ -1893,6 +2423,7 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
     autosave,
     recovery,
     flushProjectSave: persistCurrentProject,
+    prepareForProjectTransition,
     loadProjectFromSnapshot,
     applyExternalProjectUpdate,
     setProjectTerminology,
@@ -1901,6 +2432,7 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
     exportHistory: state.exportHistory,
     recordExportHistory,
     preserveSourceMediaForNewProject,
+    confirmSourceMediaReview,
     projectRepository,
     speakers,
     effectiveIncludeSpeaker,

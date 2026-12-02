@@ -178,6 +178,51 @@ test('createHttpAssetRepository uploads, fetches meta, streams binary, and delet
   assert.equal(missingMeta, null);
 });
 
+test('createHttpProjectRepository preserves subtitle source asset references during save and reopen', async () => {
+  const assetId = '77777777-7777-4777-8777-777777777777';
+  const sourceAsset = {
+    id: assetId,
+    fileName: 'scene.mp4',
+    mimeType: 'video/mp4',
+    sizeBytes: 1234,
+    kind: 'video',
+  };
+  let persistedProject = null;
+  const repo = createHttpProjectRepository({
+    fetchImpl: async (url, init = {}) => {
+      if (url.includes('/projects/') && init.method === 'PUT') {
+        persistedProject = { ...JSON.parse(init.body), revision: 1 };
+        return new Response(JSON.stringify({
+          data: { project: persistedProject },
+          error: null,
+          meta: {},
+        }), { status: 201, headers: { 'Content-Type': 'application/json' } });
+      }
+      if (url.includes('/projects/') && (!init.method || init.method === 'GET')) {
+        return new Response(JSON.stringify({
+          data: { project: persistedProject },
+          error: null,
+          meta: {},
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      throw new Error(`Unexpected call: ${url}`);
+    },
+    storage: createMemoryStorage(),
+  });
+
+  const saved = await repo.saveProject(createSubtitleProjectSnapshot({
+    title: 'Synthetic subtitles',
+    videoFileName: sourceAsset.fileName,
+    sourceAssetId: assetId,
+    sourceAsset,
+  }));
+  const reopened = await repo.getProject(saved.project.id);
+
+  assert.equal(persistedProject.sourceAssetId, assetId);
+  assert.equal(saved.project.sourceAssetId, assetId);
+  assert.equal(reopened.sourceAssetId, assetId);
+});
+
 test('createHttpProjectRepository createProject uses POST /projects and enforces conflict handling', async () => {
   let postCalled = false;
   let postedBody = null;

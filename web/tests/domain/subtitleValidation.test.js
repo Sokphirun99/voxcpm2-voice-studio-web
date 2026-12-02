@@ -56,7 +56,7 @@ test('validateSegmentText flags untranslated cues when translation mode is enabl
   assert.equal(withMode.length, 1);
   assert.equal(withMode[0].type, SUBTITLE_ISSUE_TYPES.UNTRANSLATED);
   assert.equal(withMode[0].severity, SUBTITLE_ISSUE_SEVERITIES.WARNING);
-  assert.equal(withMode[0].remedyAction, REMEDY_ACTIONS.FOCUS_TRANSLATION);
+  assert.equal(withMode[0].remedyAction, REMEDY_ACTIONS.RETRANSLATE_SEGMENT);
 
   const translatedResult = validateSegmentText(segWithTrans, { useTranslation: true });
   assert.equal(translatedResult.length, 0);

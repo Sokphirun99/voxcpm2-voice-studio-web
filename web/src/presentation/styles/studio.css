@@ -2432,12 +2432,81 @@ a {
   background: var(--editor);
 }
 
+.subtitle-primary-workflow .subtitle-workflow-steps {
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+}
+
+.subtitle-workspace .workspace-notices {
+  display: grid;
+  gap: 8px;
+}
+
+.subtitle-source-media-notice,
+.subtitle-destructive-confirm {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  min-width: 0;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--line);
+  color: var(--text);
+  background: var(--accent-wash);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.subtitle-source-media-notice.is-error {
+  border-color: color-mix(in srgb, var(--error) 42%, var(--line));
+  color: var(--error);
+  background: color-mix(in srgb, var(--error) 10%, var(--window));
+}
+
+.subtitle-source-media-actions,
+.subtitle-destructive-confirm .subtitle-workflow-actions {
+  display: flex;
+  flex: 0 0 auto;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.subtitle-destructive-confirm {
+  border-block: 1px solid var(--line);
+  background: var(--window);
+}
+
+.subtitle-destructive-confirm strong {
+  display: block;
+  margin-bottom: 2px;
+}
+
+.subtitle-destructive-confirm p {
+  margin: 0;
+  color: var(--muted);
+}
+
+.subtitle-dubbing-handoff {
+  min-width: 0;
+}
+
+.subtitle-dubbing-back {
+  margin: 8px 20px 0;
+}
+
 .subtitle-workflow-heading,
 .subtitle-workflow-current {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 16px;
+  min-width: 0;
+}
+
+.subtitle-workflow-header-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
   min-width: 0;
 }
 
@@ -2457,7 +2526,7 @@ a {
 
 .subtitle-workflow-progress,
 .subtitle-workflow-current-label {
-  color: var(--quiet);
+  color: var(--muted);
   font-size: 11px;
   font-weight: 600;
   white-space: nowrap;
@@ -2529,7 +2598,7 @@ a {
 
 .subtitle-workflow-step-status {
   margin-left: auto;
-  color: var(--quiet);
+  color: var(--muted);
   font-size: 10px;
   white-space: nowrap;
 }
@@ -2556,7 +2625,7 @@ a {
 
 .subtitle-workflow-optional-note {
   margin-top: 3px;
-  color: var(--quiet);
+  color: var(--muted);
   font-size: 11px;
 }
 
@@ -4156,8 +4225,34 @@ a {
     gap: 8px;
   }
 
+  .subtitle-workflow-header-actions {
+    width: 100%;
+    justify-content: space-between;
+  }
+
   .subtitle-workflow-steps {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .subtitle-source-media-notice,
+  .subtitle-destructive-confirm {
+    align-items: flex-start;
+    flex-direction: column;
+    padding: 10px 14px;
+  }
+
+  .subtitle-source-media-actions,
+  .subtitle-destructive-confirm .subtitle-workflow-actions {
+    width: 100%;
+  }
+
+  .subtitle-source-media-actions .button,
+  .subtitle-destructive-confirm .subtitle-workflow-actions .button {
+    flex: 1 1 auto;
+  }
+
+  .subtitle-dubbing-back {
+    margin-inline: 14px;
   }
 
   .subtitle-workflow-steps button {

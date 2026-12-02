@@ -10,8 +10,18 @@ import { createServer } from 'vite';
 import { createVoiceAnchorUseCases, createVoiceLibraryUseCases } from '../../src/domain/useCases.js';
 import { BUILT_IN_VOICES } from '../../src/domain/voiceLibrary.js';
 import { MAX_SCRIPT_LENGTH } from '../../src/domain/presets.js';
+import { saveProjectDraft } from '../../src/data/projectRecoveryStorage.js';
 
 const WEB_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
+
+async function waitForMediaSelection(container) {
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    const button = container.querySelector('#subtitle-extract-btn');
+    if (button && !button.disabled) return;
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  assert.fail('media selection did not finish its guarded persistence step');
+}
 
 function createDomShim() {
   class MiniNode {
@@ -347,6 +357,23 @@ test('mounted Studio switches to Video to subtitle, extracts speakers, burns MP4
         },
       },
       audioDecoder: { decodePeaks: async () => [] },
+      projectRepository: {
+        listProjects: async () => ({ items: [] }),
+        saveProject: async (snapshot, options = {}) => ({
+          project: { ...snapshot, id: snapshot.id || '10000000-0000-4000-8000-000000000001', revision: (snapshot.revision || 0) + 1, ...options },
+        }),
+      },
+      assetRepository: {
+        uploadAsset: async ({ fileName, mimeType, kind, bytes }) => ({
+          asset: {
+            id: `asset-${fileName}`,
+            fileName,
+            mimeType,
+            kind,
+            sizeBytes: bytes.size ?? bytes.length,
+          },
+        }),
+      },
       logger: { debug() {}, warn() {}, error() {} },
       synthesizeSpeech: { execute: async () => ({}) },
       lockReferenceAudio: { execute: async file => ({ blob: file }) },
@@ -527,6 +554,25 @@ test('mounted Studio handles speaker ON/OFF, audio-only burn guard, playback syn
         burnSubtitles: async () => new Blob(['ftypmp4'], { type: 'video/mp4' }),
       },
       audioDecoder: { decodePeaks: async () => [] },
+      projectRepository: {
+        listProjects: async () => ({ items: [] }),
+        saveProject: async snapshot => ({
+          project: { ...snapshot, id: snapshot.id || '10000000-0000-4000-8000-000000000002', revision: (snapshot.revision || 0) + 1 },
+        }),
+      },
+      assetRepository: {
+        uploadAsset: async ({ fileName, mimeType, kind, bytes }) => ({
+          asset: {
+            id: fileName === 'podcast.mp3'
+              ? '20000000-0000-4000-8000-000000000001'
+              : '20000000-0000-4000-8000-000000000002',
+            fileName,
+            mimeType,
+            kind,
+            sizeBytes: bytes.size ?? bytes.length,
+          },
+        }),
+      },
       logger: { debug() {}, warn() {}, error() {} },
       synthesizeSpeech: {
         execute: async ({ script }) => {
@@ -671,8 +717,12 @@ test('mounted Studio handles speaker ON/OFF, audio-only burn guard, playback syn
     const firstDelete = subPanel.querySelector('.subtitle-cue-delete');
     await act(async () => { firstDelete.click(); });
     assert.equal(subPanel.querySelectorAll('.subtitle-segment-row').length, 1);
+    const lastAudioCueDelete = subPanel.querySelector('.subtitle-cue-delete');
+    await act(async () => { lastAudioCueDelete.click(); });
+    assert.equal(subPanel.querySelectorAll('.subtitle-segment-row').length, 0);
 
-    // 4. Turn speaker detection ON, switch to portrait/landscape video -> expands option grid to 2 columns, resets videoSize cleanly, sends diarize=true, filters TTS speaker
+    // 4. Turn speaker detection ON and change the now-empty audio source to video.
+    // Emptying cues means Generate transcribes the new source rather than only relinking it.
     await act(async () => {
       detectToggle.checked = true;
       detectToggle.dispatchEvent({ type: 'click', bubbles: true, target: detectToggle });
@@ -698,6 +748,7 @@ test('mounted Studio handles speaker ON/OFF, audio-only burn guard, playback syn
     await act(async () => {
       fileInput.files = [new File(['mp4'], 'interview.mp4', { type: 'video/mp4' })];
       fileInput.dispatchEvent({ type: 'change', bubbles: true });
+      await new Promise(r => setTimeout(r, 100));
     });
     assert.ok(subPanel.querySelector('#subtitle-style-position'));
     const styleAccordion = subPanel.querySelectorAll('.advanced-button').find(button => button.textContent.includes('Burn-in subtitle style'));
@@ -743,13 +794,25 @@ test('mounted Studio handles speaker ON/OFF, audio-only burn guard, playback syn
       detectToggle.dispatchEvent({ type: 'click', bubbles: true, target: detectToggle });
       fileInput.files = [new File(['mp4'], 'portrait.mp4', { type: 'video/mp4' })];
       fileInput.dispatchEvent({ type: 'change', bubbles: true });
+      await waitForMediaSelection(subPanel);
     });
     await act(async () => { subPanel.querySelector('#subtitle-extract-btn').click(); });
+    const replaceTranscriptPanel = [...subPanel.querySelectorAll('.subtitle-destructive-confirm')]
+      .find(section => section.querySelector('#subtitle-media-replacement-title'));
+    assert.match(replaceTranscriptPanel.querySelector('#subtitle-media-replacement-title').textContent, /Replace subtitles with a transcript/);
+    await act(async () => {
+      replaceTranscriptPanel.querySelectorAll('button')[1].click();
+    });
     assert.equal(subPanel.querySelector('.subtitle-video-frame').getAttribute('data-orientation'), 'portrait');
 
+    while (subPanel.querySelector('.subtitle-cue-delete')) {
+      await act(async () => { subPanel.querySelector('.subtitle-cue-delete').click(); });
+    }
+    assert.equal(subPanel.querySelectorAll('.subtitle-segment-row').length, 0);
     await act(async () => {
       fileInput.files = [new File(['mp4'], 'next.mp4', { type: 'video/mp4' })];
       fileInput.dispatchEvent({ type: 'change', bubbles: true });
+      await waitForMediaSelection(subPanel);
     });
     assert.equal(subPanel.querySelector('.subtitle-video-frame').getAttribute('data-orientation'), 'landscape');
 
@@ -857,6 +920,9 @@ test('mounted Studio handles speaker ON/OFF, audio-only burn guard, playback syn
     assert.equal(timingInputs[1].value, '00:01.9');
 
     // 10. Single giant segment (>10,000 chars) shows accurate single-segment trim toast and bounds TTS script
+    while (subPanel.querySelector('.subtitle-cue-delete')) {
+      await act(async () => { subPanel.querySelector('.subtitle-cue-delete').click(); });
+    }
     services.mediaSubtitleGateway.transcribeVideo = async () => ({
       jobId: 'aaabbbcccdddeeee',
       language: 'km',
@@ -868,6 +934,7 @@ test('mounted Studio handles speaker ON/OFF, audio-only burn guard, playback syn
     await act(async () => {
       fileInput.files = [new File(['mp4'], 'long.mp4', { type: 'video/mp4' })];
       fileInput.dispatchEvent({ type: 'change', bubbles: true });
+      await waitForMediaSelection(subPanel);
     });
     await act(async () => { subPanel.querySelector('#subtitle-extract-btn').click(); });
     await act(async () => { subPanel.querySelector('#subtitle-send-tts-btn').click(); });
@@ -897,9 +964,13 @@ test('mounted Studio handles speaker ON/OFF, audio-only burn guard, playback syn
       showSpeakerToggle.checked = true;
       showSpeakerToggle.dispatchEvent({ type: 'click', bubbles: true, target: showSpeakerToggle });
     });
+    while (subPanel.querySelector('.subtitle-cue-delete')) {
+      await act(async () => { subPanel.querySelector('.subtitle-cue-delete').click(); });
+    }
     await act(async () => {
       fileInput.files = [new File(['mp4'], 'monologue.mp4', { type: 'video/mp4' })];
       fileInput.dispatchEvent({ type: 'change', bubbles: true });
+      await waitForMediaSelection(subPanel);
     });
     await act(async () => { subPanel.querySelector('#subtitle-extract-btn').click(); });
     const soloRosterInput = subPanel.querySelector('.subtitle-roster-input');
@@ -1024,9 +1095,13 @@ test('mounted Studio handles speaker ON/OFF, audio-only burn guard, playback syn
       langSel.value = 'en';
       langSel.dispatchEvent({ type: 'change', bubbles: true, target: langSel });
     });
+    while (subPanel.querySelector('.subtitle-cue-delete')) {
+      await act(async () => { subPanel.querySelector('.subtitle-cue-delete').click(); });
+    }
     await act(async () => {
       fileInput.files = [new File(['mp4'], 'precision.mp4', { type: 'video/mp4' })];
       fileInput.dispatchEvent({ type: 'change', bubbles: true });
+      await waitForMediaSelection(subPanel);
     });
     await act(async () => { subPanel.querySelector('#subtitle-extract-btn').click(); });
 
@@ -1161,7 +1236,7 @@ test('VideoSubtitleWorkspace polls while offline, clears offline state on action
     assert.equal(dom.container.querySelector('#subtitle-extract-btn')?.textContent, 'Generate subtitles from media');
     assert.equal(dom.container.querySelector('.subtitle-file-import-button')?.textContent, 'Import existing captions (.srt/.vtt)');
     await act(async () => {
-      dom.container.querySelector('.subtitle-workflow-steps').querySelectorAll('button')[1].click();
+      dom.container.querySelector('.subtitle-workflow-steps').querySelectorAll('button')[0].click();
     });
     assert.equal(globalThis.document.activeElement?.id, 'subtitle-video-input');
 
@@ -1208,12 +1283,19 @@ test('VideoSubtitleWorkspace polls while offline, clears offline state on action
     });
     assert.equal(dom.container.querySelector('.engine-alert-popup'), null);
     assert.equal(intervalCallbacks.size, 0);
+    assert.match(dom.container.querySelector('.subtitle-primary-workflow')?.textContent || '', /Review and correct your subtitles/);
+    assert.match(dom.container.querySelector('.subtitle-workflow-steps')?.textContent || '', /GenerateDone/);
+    const dubbingHandoff = dom.container.querySelectorAll('.subtitle-workflow-header-actions')[0]
+      ?.querySelectorAll('button')[0];
+    assert.ok(dubbingHandoff, 'the existing dubbing flow is reachable from reviewed cues');
+    await act(async () => {
+      dubbingHandoff.click();
+    });
+    assert.ok(dom.container.querySelector('.subtitle-dubbing-handoff'), 'dubbing remains available through the same-project handoff');
     assert.equal(dom.container.querySelector('#subtitle-workflow-action')?.textContent, 'Select all cues');
     assert.match(dom.container.querySelector('.subtitle-workflow-steps')?.textContent || '', /Transcribe & reviewDone/);
     assert.match(dom.container.querySelector('.subtitle-workflow-steps')?.textContent || '', /Generate narrationCurrent/);
-    await act(async () => {
-      dom.container.querySelector('#subtitle-workflow-action').click();
-    });
+    await act(async () => { dom.container.querySelector('#subtitle-workflow-action').click(); });
     assert.equal(dom.container.querySelector('#subtitle-workflow-action')?.textContent, 'Generate narration');
 
     // 2. Programmatic track.mode === 'showing', debounced VTT updates without replacing <track>, and immediate clear on empty
@@ -1386,6 +1468,27 @@ test('clearing the only Khmer translation textarea keeps translation mode sticky
     let returnTranslation = true;
     let capturedBurn = null;
     const services = {
+      projectRepository: {
+        listProjects: async () => ({ items: [] }),
+        saveProject: async snapshot => ({
+          project: {
+            ...snapshot,
+            id: snapshot.id || '10000000-0000-4000-8000-000000000001',
+            revision: (snapshot.revision || 0) + 1,
+          },
+        }),
+      },
+      assetRepository: {
+        uploadAsset: async ({ fileName, mimeType, kind, bytes }) => ({
+          asset: {
+            id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+            fileName,
+            mimeType,
+            kind,
+            sizeBytes: bytes.size ?? bytes.length,
+          },
+        }),
+      },
       speechGateway: {
         checkAvailability: async () => true,
         checkHealth: async () => ({ online: true, detail: null }),
@@ -1551,6 +1654,15 @@ test('clearing the only Khmer translation textarea keeps translation mode sticky
 
     // Clear workspace and new file load reset sticky translation cleanly
     await act(async () => { subPanel.querySelector('#subtitle-clear-btn').click(); });
+    const clearConfirmation = [...subPanel.querySelectorAll('.subtitle-destructive-confirm')]
+      .find(section => section.querySelector('#subtitle-clear-confirm-title'));
+    assert.ok(clearConfirmation, 'clearing the active project requires an explicit confirmation');
+    await act(async () => {
+      clearConfirmation.querySelectorAll('button')
+        .find(button => button.textContent === 'Save and clear')
+        .click();
+      await new Promise(resolve => setTimeout(resolve, 25));
+    });
     assert.equal(findPreviewSelect(), null);
     assert.equal(subPanel.querySelectorAll('.subtitle-segment-row').length, 0);
   } finally {
@@ -1802,9 +1914,19 @@ test('mounted VideoSubtitleWorkspace supports Khmer-to-any and any-to-any multil
     });
     assert.equal(dom.container.querySelector('#subtitle-translate-btn').textContent, 'Translate to Arabic');
     assert.equal(findPreviewSelect().options[0].textContent, 'Japanese subtitles');
+    assert.match(
+      dom.container.querySelector('.subtitle-primary-workflow').textContent,
+      /reviewed Japanese translation is still preserved/
+    );
 
-    // 4. Translating into Arabic updates preview, track, and RTL-ready textarea attributes
+    // 4. Changing target requires confirmation before replacing reviewed Japanese text.
     await act(async () => { dom.container.querySelector('#subtitle-translate-btn').click(); });
+    assert.equal(capturedTranslate, null, 'the existing translation must not be overwritten before confirmation');
+    const replaceTranslationButton = dom.container.querySelectorAll('.subtitle-destructive-confirm')[0]
+      .querySelectorAll('button').find(button => button.textContent === 'Replace translation');
+    assert.ok(replaceTranslationButton);
+    await act(async () => { replaceTranslationButton.click(); });
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
     assert.equal(capturedTranslate.sourceLanguage, 'km');
     assert.equal(capturedTranslate.targetLanguage, 'arb_Arab');
     assert.equal(dom.container.querySelector('#subtitle-translate-btn').textContent, 'Re-translate Arabic');
@@ -1816,13 +1938,147 @@ test('mounted VideoSubtitleWorkspace supports Khmer-to-any and any-to-any multil
     assert.equal(arArea.getAttribute('lang'), 'ar');
     assert.equal(arArea.value, 'مرحبا كمبوديا');
 
-    // 5. Selecting the same target language as the detected source disables the translate button
+    // 5. A delayed French result cannot replace Arabic if the target changes mid-request.
+    let resolveFrenchTranslation = null;
+    services.mediaSubtitleGateway.translateSegments = async params => new Promise(resolve => {
+      resolveFrenchTranslation = () => resolve({
+        segments: params.segments.map(segment => ({ ...segment, translatedText: 'Bonjour Cambodge' })),
+      });
+    });
+    await act(async () => {
+      targetSel.value = 'fra_Latn';
+      targetSel.dispatchEvent({ type: 'change', bubbles: true, target: targetSel });
+    });
+    await act(async () => { dom.container.querySelector('#subtitle-translate-btn').click(); });
+    const replaceFrenchButton = dom.container.querySelectorAll('.subtitle-destructive-confirm')[0]
+      .querySelectorAll('button').find(button => button.textContent === 'Replace translation');
+    await act(async () => {
+      replaceFrenchButton.click();
+      await Promise.resolve();
+    });
+    assert.equal(typeof resolveFrenchTranslation, 'function');
+    await act(async () => {
+      targetSel.value = 'cmn_Hans';
+      targetSel.dispatchEvent({ type: 'change', bubbles: true, target: targetSel });
+      resolveFrenchTranslation();
+      await new Promise(resolve => setTimeout(resolve, 0));
+    });
+    assert.equal(dom.container.querySelector('.subtitle-line-input').value, 'مرحبا كمبوديا');
+    assert.match(dom.container.querySelector('.status').textContent, /language changed while translation was running/);
+
+    // 6. Selecting the same target language as the detected source disables translation.
     await act(async () => {
       targetSel.value = 'khm_Khmr';
       targetSel.dispatchEvent({ type: 'change', bubbles: true, target: targetSel });
     });
     const translateBtn = dom.container.querySelector('#subtitle-translate-btn');
     assert.equal(translateBtn.disabled || translateBtn.hasAttribute('disabled'), true);
+  } finally {
+    await act(async () => { root?.unmount(); });
+    await vite.close();
+    dom.restore();
+  }
+});
+
+test('partial translation exposes a targeted retry that preserves reviewed translations and source cues', async () => {
+  const dom = createDomShim();
+  const React = (await import('react')).default;
+  const { act } = await import('react');
+  const { createRoot } = await import('react-dom/client');
+  const vite = await createServer({
+    root: WEB_ROOT,
+    server: { middlewareMode: true, hmr: false, ws: false, watch: null },
+    appType: 'custom',
+    optimizeDeps: { noDiscovery: true },
+  });
+  let root = null;
+  try {
+    const { StudioProvider } = await vite.ssrLoadModule('/src/presentation/StudioContext.jsx');
+    const { VideoSubtitleWorkspace } = await vite.ssrLoadModule('/src/presentation/components/VideoSubtitleWorkspace.jsx');
+    const translationCalls = [];
+    const services = {
+      speechGateway: {
+        checkAvailability: async () => true,
+        checkHealth: async () => ({ online: true }),
+        uploadReferenceAudio: async () => ({}),
+        synthesize: async () => ({}),
+      },
+      mediaSubtitleGateway: {
+        checkHealth: async () => ({ online: true, burnInSupported: true, diarizationReady: true }),
+        translateSegments: async ({ segments }) => {
+          translationCalls.push(segments.map(segment => segment.id));
+          if (translationCalls.length === 1) {
+            return { segments: [{ id: 'seg-1', translatedText: 'Initial translation one.' }] };
+          }
+          return { segments: [{ id: 'seg-2', translatedText: 'Retried translation two.' }] };
+        },
+      },
+      logger: { debug() {}, warn() {}, error() {} },
+    };
+    const actionsRef = { current: null };
+    const project = {
+      id: '77777777-7777-4777-8777-777777777777',
+      kind: 'subtitle',
+      type: 'subtitles',
+      title: 'Partial translation fixture',
+      revision: 1,
+      payload: {
+        detectedLanguage: 'en',
+        hasTranslation: false,
+        translatedLanguage: '',
+        subtitleOptions: {
+          sourceLanguage: 'en',
+          targetLanguage: 'khm_Khmr',
+          previewMode: 'bilingual',
+        },
+        segments: [
+          { id: 'seg-1', start: 0, end: 2, speakerId: 'speaker-1', text: 'Source cue one.', translatedText: '' },
+          { id: 'seg-2', start: 2.2, end: 4.2, speakerId: 'speaker-2', text: 'Source cue two.', translatedText: '' },
+        ],
+      },
+    };
+
+    root = createRoot(dom.container);
+    await act(async () => {
+      root.render(React.createElement(StudioProvider, { services },
+        React.createElement(VideoSubtitleWorkspace, { actionsRef, notices: null })));
+      await new Promise(resolve => setTimeout(resolve, 0));
+    });
+    await act(async () => { actionsRef.current.loadProject(project); });
+
+    await act(async () => {
+      dom.container.querySelector('#subtitle-translate-btn').click();
+      await new Promise(resolve => setTimeout(resolve, 0));
+    });
+    assert.deepEqual(translationCalls, [['seg-1', 'seg-2']]);
+    const rows = () => dom.container.querySelectorAll('.subtitle-segment-row');
+    assert.equal(rows()[0].querySelector('.subtitle-line-input').value, 'Initial translation one.');
+    assert.equal(rows()[1].querySelector('.subtitle-line-input').value, '');
+    const missingTranslation = rows()[1].querySelector('.subtitle-validation-fix-btn');
+    assert.ok(missingTranslation, 'a partial result must expose a cue-level retry');
+    assert.equal(missingTranslation.textContent, 'Translate cue');
+
+    await act(async () => {
+      const reviewedTranslation = rows()[0].querySelector('.subtitle-line-input');
+      reviewedTranslation._value = 'Reviewed translation one.';
+      reviewedTranslation.dispatchEvent({ type: 'input', bubbles: true, target: reviewedTranslation });
+      reviewedTranslation.blur();
+    });
+    await act(async () => {
+      rows()[1].querySelector('.subtitle-validation-fix-btn').click();
+      await new Promise(resolve => setTimeout(resolve, 0));
+    });
+
+    assert.deepEqual(translationCalls, [['seg-1', 'seg-2'], ['seg-2']]);
+    assert.equal(rows()[0].querySelector('.subtitle-line-input').value, 'Reviewed translation one.');
+    assert.equal(rows()[1].querySelector('.subtitle-line-input').value, 'Retried translation two.');
+    const snapshot = actionsRef.current.getCurrentProjectSnapshot();
+    assert.deepEqual(snapshot.payload.segments.map(({ id, start, end, speakerId, text }) => (
+      [id, start, end, speakerId, text]
+    )), [
+      ['seg-1', 0, 2, 'speaker-1', 'Source cue one.'],
+      ['seg-2', 2.2, 4.2, 'speaker-2', 'Source cue two.'],
+    ]);
   } finally {
     await act(async () => { root?.unmount(); });
     await vite.close();
@@ -1901,6 +2157,27 @@ test('mounted Studio supports per-frame and multi-selected subtitle Text-to-Spee
       return el;
     };
     const services = {
+      projectRepository: {
+        listProjects: async () => ({ items: [] }),
+        saveProject: async snapshot => ({
+          project: {
+            ...snapshot,
+            id: snapshot.id || '10000000-0000-4000-8000-000000000001',
+            revision: (snapshot.revision || 0) + 1,
+          },
+        }),
+      },
+      assetRepository: {
+        uploadAsset: async ({ fileName, mimeType, kind, bytes }) => ({
+          asset: {
+            id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+            fileName,
+            mimeType,
+            kind,
+            sizeBytes: bytes.size ?? bytes.length,
+          },
+        }),
+      },
       speechGateway: {
         checkAvailability: async () => true,
         checkHealth: async () => ({ online: true, detail: null }),
@@ -2115,6 +2392,15 @@ test('mounted Studio supports per-frame and multi-selected subtitle Text-to-Spee
     // 6. Returning and clicking Clear removes generated clips and hides #subtitle-voice-output cleanly
     await act(async () => { dom.container.querySelector('#nav-subtitles').click(); });
     await act(async () => { subPanel.querySelector('#subtitle-clear-btn').click(); });
+    const clearConfirmation = [...subPanel.querySelectorAll('.subtitle-destructive-confirm')]
+      .find(section => section.querySelector('#subtitle-clear-confirm-title'));
+    assert.ok(clearConfirmation);
+    await act(async () => {
+      clearConfirmation.querySelectorAll('button')
+        .find(button => button.textContent === 'Save and clear')
+        .click();
+      await new Promise(resolve => setTimeout(resolve, 25));
+    });
     assert.equal(subPanel.querySelector('#subtitle-voice-output'), null);
   } finally {
     await act(async () => { root?.unmount(); });
@@ -2346,20 +2632,39 @@ test('mounted VideoSubtitleWorkspace autosaves subtitle changes and restores on 
       },
       deleteProject: async id => { savedProjects.delete(id); return { deleted: true, id }; },
     };
+    const savedAssets = new Map();
+    let sourceUploadCount = 0;
+    const assetRepository = {
+      uploadAsset: async ({ bytes, fileName, mimeType, kind }) => {
+        sourceUploadCount += 1;
+        const id = '44444444-4444-4444-8444-444444444444';
+        const rawBytes = new Uint8Array(await bytes.arrayBuffer());
+        const asset = { id, fileName, mimeType, kind, sizeBytes: rawBytes.byteLength };
+        savedAssets.set(id, { bytes: rawBytes, mimeType, meta: asset });
+        return { asset };
+      },
+      getAssetMeta: async id => savedAssets.get(id)?.meta || null,
+      getAssetBinary: async id => savedAssets.get(id) || null,
+    };
+    const transcribedFiles = [];
     const services = {
       logger: { debug() {}, warn() {}, error() {} },
       projectRepository,
+      assetRepository,
       mediaSubtitleGateway: {
         checkHealth: async () => ({ online: true, burnInSupported: true, diarizationReady: true, models: {} }),
-        transcribeVideo: async () => ({
-          jobId: 'job-1',
-          language: 'en',
-          videoSize: { width: 16, height: 9 },
-          segments: [
-            { id: 'seg-1', start: 0.0, end: 2.0, text: 'Original text', translatedText: 'អត្ថបទដើម', speakerId: 'speaker-1' },
-            { id: 'seg-2', start: 2.1, end: 4.0, text: 'Second line', translatedText: 'បន្ទាត់ទីពីរ', speakerId: 'speaker-2' },
-          ],
-        }),
+        transcribeVideo: async ({ file }) => {
+          transcribedFiles.push(file.name);
+          return {
+            jobId: 'job-1',
+            language: 'en',
+            videoSize: { width: 16, height: 9 },
+            segments: [
+              { id: 'seg-1', start: 0.0, end: 2.0, text: 'Original text', translatedText: 'អត្ថបទដើម', speakerId: 'speaker-1' },
+              { id: 'seg-2', start: 2.1, end: 4.0, text: 'Second line', translatedText: 'បន្ទាត់ទីពីរ', speakerId: 'speaker-2' },
+            ],
+          };
+        },
         translateSegments: async () => ({ segments: [] }),
         burnSubtitles: async () => new Blob(),
       },
@@ -2406,6 +2711,9 @@ test('mounted VideoSubtitleWorkspace autosaves subtitle changes and restores on 
     assert.equal(saved.payload.segments[0].translatedText, 'អត្ថបទដើម');
     assert.equal(saved.payload.speakerNames['speaker-1'], 'Saved host');
     assert.equal(saved.payload.videoFileName, 'saved-video.mp4');
+    assert.equal(saved.sourceAssetId, '44444444-4444-4444-8444-444444444444');
+    assert.equal(saved.sourceAsset.fileName, 'saved-video.mp4');
+    assert.equal(sourceUploadCount, 1);
 
     // Capture project id for reload
     const projectId = saved.id;
@@ -2415,6 +2723,7 @@ test('mounted VideoSubtitleWorkspace autosaves subtitle changes and restores on 
     root = createRoot(dom.container);
     await act(async () => {
       root.render(React.createElement(StudioProvider, { services }, React.createElement(VideoSubtitleWorkspace, { hidden: false })));
+      await new Promise(r => setTimeout(r, 0));
     });
 
     // Verify project state is restored after the workspace remounts.
@@ -2425,16 +2734,17 @@ test('mounted VideoSubtitleWorkspace autosaves subtitle changes and restores on 
     assert.ok(restoredRow, 'saved cue should be restored into the editor');
     assert.equal(restoredRow.querySelector('textarea').value, 'Updated subtitle text');
     assert.equal(dom.container.querySelector('.subtitle-roster-input').value, 'Saved host');
-    assert.match(dom.container.querySelector('.subtitle-upload-copy').textContent, /Re-link saved-video\.mp4/);
+    assert.match(dom.container.querySelector('.subtitle-upload-copy').textContent, /saved-video\.mp4/);
+    assert.equal(dom.container.querySelector('.subtitle-video-frame').getAttribute('data-media-kind'), 'video');
+    assert.match(dom.container.querySelector('video').getAttribute('src'), /^blob:/);
 
-    const restoredFileInput = dom.container.querySelector('#subtitle-video-input');
     await act(async () => {
-      restoredFileInput.files = [new File(['video'], 'saved-video.mp4', { type: 'video/mp4' })];
-      restoredFileInput.dispatchEvent({ type: 'change', bubbles: true });
+      dom.container.querySelector('#subtitle-extract-btn').click();
+      await new Promise(r => setTimeout(r, 0));
     });
-    assert.match(dom.container.querySelector('#subtitle-extract-btn').textContent, /Link video for burn-in/);
-    await act(async () => { dom.container.querySelector('#subtitle-extract-btn').click(); });
+    assert.equal(transcribedFiles.at(-1), 'saved-video.mp4', 'the restored source must be usable by the existing media gateway');
     assert.equal(dom.container.querySelector('.subtitle-line-input').value, 'Updated subtitle text');
+    assert.equal(sourceUploadCount, 1, 'saving, reopening, and reusing the same durable source must not upload duplicates');
     await act(async () => { dom.container.querySelector('#subtitle-export-project-btn').click(); });
     const relinkBurnDlg = dom.container.querySelector('#export-project-dialog');
     const burnButton = relinkBurnDlg.querySelector('#export-preset-btn-video_burned_mp4');
@@ -2445,6 +2755,492 @@ test('mounted VideoSubtitleWorkspace autosaves subtitle changes and restores on 
     await act(async () => { root?.unmount(); });
     await vite.close();
     dom.restore();
+  }
+});
+
+test('subtitle media hydration restores audio and rejects stale responses while keeping cues and exports available', async () => {
+  const dom = createDomShim();
+  const createdMediaUrls = [];
+  const revokedMediaUrls = [];
+  const createObjectURL = URL.createObjectURL;
+  URL.createObjectURL = blob => {
+    const url = createObjectURL(blob);
+    createdMediaUrls.push({ url, type: blob?.type || '' });
+    return url;
+  };
+  URL.revokeObjectURL = url => revokedMediaUrls.push(url);
+  const React = (await import('react')).default;
+  const { act } = await import('react');
+  const { createRoot } = await import('react-dom/client');
+  const vite = await createServer({
+    root: WEB_ROOT,
+    server: { middlewareMode: true, hmr: false, ws: false, watch: null },
+    appType: 'custom',
+    optimizeDeps: { noDiscovery: true },
+  });
+  let root = null;
+  try {
+    const { StudioProvider } = await vite.ssrLoadModule('/src/presentation/StudioContext.jsx');
+    const { VideoSubtitleWorkspace } = await vite.ssrLoadModule('/src/presentation/components/VideoSubtitleWorkspace.jsx');
+    const firstProjectId = '11111111-1111-4111-8111-111111111111';
+    const secondProjectId = '22222222-2222-4222-8222-222222222222';
+    const missingProjectId = '33333333-3333-4333-8333-333333333333';
+    const firstAssetId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const secondAssetId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+    const missingAssetId = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+    const corruptAssetId = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
+    const unavailableAssetId = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee';
+    const relinkedAssetId = 'ffffffff-ffff-4fff-8fff-ffffffffffff';
+    let resolveFirstBinary = null;
+    const binaryRequests = [];
+    const assetRecords = new Map([
+      [firstAssetId, { id: firstAssetId, fileName: 'older-cut.mp4', mimeType: 'video/mp4', kind: 'video', sizeBytes: 4 }],
+      [secondAssetId, { id: secondAssetId, fileName: 'current-audio.mp3', mimeType: 'audio/mpeg', kind: 'audio', sizeBytes: 4 }],
+      [missingAssetId, { id: missingAssetId, fileName: 'missing-audio.mp3', mimeType: 'audio/mpeg', kind: 'audio', sizeBytes: 4 }],
+      [corruptAssetId, { id: corruptAssetId, fileName: 'corrupt-video.mp4', mimeType: 'video/mp4', kind: 'video', sizeBytes: 0 }],
+      [unavailableAssetId, { id: unavailableAssetId, fileName: 'offline-audio.mp3', mimeType: 'audio/mpeg', kind: 'audio', sizeBytes: 4 }],
+    ]);
+    const projectRepository = {
+      listProjects: async () => ({ items: [] }),
+      saveProject: async snapshot => ({ project: { ...snapshot, id: snapshot.id || firstProjectId, revision: (snapshot.revision || 0) + 1 } }),
+    };
+    const assetRepository = {
+      uploadAsset: async ({ bytes, fileName, mimeType, kind }) => {
+        const rawBytes = new Uint8Array(await bytes.arrayBuffer());
+        const asset = { id: relinkedAssetId, fileName, mimeType, kind, sizeBytes: rawBytes.byteLength };
+        assetRecords.set(relinkedAssetId, asset);
+        storedRelinkedBytes.set(relinkedAssetId, rawBytes);
+        return { asset };
+      },
+      getAssetMeta: async id => assetRecords.get(id) || null,
+      getAssetBinary: async id => {
+        binaryRequests.push(id);
+        if (id === firstAssetId) {
+          return new Promise(resolve => { resolveFirstBinary = resolve; });
+        }
+        if (id === secondAssetId) {
+          return {
+            bytes: new Uint8Array([0x49, 0x44, 0x33, 0x04]),
+            mimeType: 'audio/mpeg',
+            meta: { fileName: 'current-audio.mp3', mimeType: 'audio/mpeg' },
+          };
+        }
+        if (id === corruptAssetId) {
+          return { bytes: new Uint8Array(0), mimeType: 'video/mp4', meta: { fileName: 'corrupt-video.mp4', mimeType: 'video/mp4' } };
+        }
+        if (id === unavailableAssetId) throw new Error('Asset storage is temporarily unavailable.');
+        return null;
+      },
+    };
+    const storedRelinkedBytes = new Map();
+    const makeSnapshot = ({ id, assetId, fileName, kind, cueId, text, translatedText, sourceReviewRequired = false }) => {
+      const sourceAsset = assetRecords.get(assetId);
+      return {
+        id,
+        kind: 'subtitle',
+        type: 'subtitles',
+        title: `Project ${fileName}`,
+        revision: 2,
+        sourceAssetId: assetId,
+        sourceAsset,
+        exportHistory: [{ presetId: 'subtitle_srt', filename: 'prior-export.srt', exportedAt: '2026-12-02T00:00:00.000Z' }],
+        payload: {
+          videoFileName: fileName,
+          sourceReviewRequired,
+          mediaDuration: 12,
+          detectedLanguage: 'en',
+          hasTranslation: true,
+          translatedLanguage: 'khm_Khmr',
+          speakerNames: { 'speaker-1': 'Saved speaker' },
+          subtitleOptions: { sourceLanguage: 'en', targetLanguage: 'khm_Khmr', previewMode: 'bilingual' },
+          exportHistory: [{ presetId: 'subtitle_srt', filename: 'prior-export.srt', exportedAt: '2026-12-02T00:00:00.000Z' }],
+          segments: [{
+            id: cueId,
+            start: 1,
+            end: 3,
+            speakerId: 'speaker-1',
+            text,
+            translatedText,
+            takes: [{ id: `take-${cueId}`, duration: 1.25, characterId: 'char-nisa', audioAssetId: null }],
+          }],
+        },
+      };
+    };
+    const firstProject = makeSnapshot({
+      id: firstProjectId,
+      assetId: firstAssetId,
+      fileName: 'older-cut.mp4',
+      kind: 'video',
+      cueId: 'older-cue',
+      text: 'Older project cue',
+      translatedText: 'បន្ទាត់ចាស់',
+    });
+    const secondProject = makeSnapshot({
+      id: secondProjectId,
+      assetId: secondAssetId,
+      fileName: 'current-audio.mp3',
+      kind: 'audio',
+      cueId: 'current-cue',
+      text: 'Current audio cue',
+      translatedText: 'បន្ទាត់បច្ចុប្បន្ន',
+    });
+    const missingProject = makeSnapshot({
+      id: missingProjectId,
+      assetId: missingAssetId,
+      fileName: 'missing-audio.mp3',
+      kind: 'audio',
+      cueId: 'missing-cue',
+      text: 'Text remains exportable',
+      translatedText: '',
+    });
+    const corruptProject = makeSnapshot({
+      id: '44444444-4444-4444-8444-444444444444',
+      assetId: corruptAssetId,
+      fileName: 'corrupt-video.mp4',
+      kind: 'video',
+      cueId: 'corrupt-cue',
+      text: 'Corrupt media leaves subtitle text intact',
+      translatedText: '',
+    });
+    const unavailableProject = makeSnapshot({
+      id: '55555555-5555-4555-8555-555555555555',
+      assetId: unavailableAssetId,
+      fileName: 'offline-audio.mp3',
+      kind: 'audio',
+      cueId: 'offline-cue',
+      text: 'Offline media leaves subtitle text intact',
+      translatedText: '',
+    });
+    const reviewRequiredProject = makeSnapshot({
+      id: '66666666-6666-4666-8666-666666666666',
+      assetId: secondAssetId,
+      fileName: 'current-audio.mp3',
+      kind: 'audio',
+      cueId: 'review-required-cue',
+      text: 'Cues need review against the replacement source',
+      translatedText: '',
+      sourceReviewRequired: true,
+    });
+    const actionsRef = { current: null };
+    const services = {
+      projectRepository,
+      assetRepository,
+      logger: { debug() {}, warn() {}, error() {} },
+      mediaSubtitleGateway: { checkHealth: async () => ({ online: true, burnInSupported: true, models: {} }) },
+    };
+    root = createRoot(dom.container);
+    await act(async () => {
+      root.render(React.createElement(StudioProvider, { services },
+        React.createElement(VideoSubtitleWorkspace, { actionsRef, autoRestoreLatest: false })));
+      await new Promise(resolve => setTimeout(resolve, 0));
+    });
+
+    await act(async () => {
+      actionsRef.current.loadProject(firstProject);
+      await Promise.resolve();
+    });
+    assert.ok(binaryRequests.includes(firstAssetId), 'video asset retrieval should start for the first project');
+    await act(async () => {
+      actionsRef.current.loadProject(secondProject);
+      await new Promise(resolve => setTimeout(resolve, 0));
+    });
+    assert.equal(dom.container.querySelector('.subtitle-video-frame').getAttribute('data-media-kind'), 'audio');
+    assert.match(dom.container.querySelector('.subtitle-upload-copy').textContent, /current-audio\.mp3/);
+    assert.match(dom.container.querySelector('.subtitle-source-ref').textContent, /Current audio cue/);
+    const restoredAudioUrl = createdMediaUrls.find(item => item.type === 'audio/mpeg')?.url;
+    assert.ok(restoredAudioUrl, 'restored audio receives a temporary preview URL');
+    assert.equal(dom.container.querySelector('.subtitle-line-input').value, 'បន្ទាត់បច្ចុប្បន្ន');
+    let hydrated = actionsRef.current.getCurrentProjectSnapshot();
+    assert.equal(hydrated.id, secondProjectId);
+    assert.equal(hydrated.sourceAssetId, secondAssetId);
+    assert.equal(hydrated.payload.segments[0].translatedText, 'បន្ទាត់បច្ចុប្បន្ន');
+    assert.equal(hydrated.payload.segments[0].takes[0].id, 'take-current-cue');
+    assert.equal(hydrated.payload.speakerNames['speaker-1'], 'Saved speaker');
+    assert.equal(hydrated.payload.exportHistory[0].filename, 'prior-export.srt');
+
+    await act(async () => {
+      resolveFirstBinary?.({
+        bytes: new Uint8Array([0, 0, 0, 4]),
+        mimeType: 'video/mp4',
+        meta: { fileName: 'older-cut.mp4', mimeType: 'video/mp4' },
+      });
+      await Promise.resolve();
+    });
+    assert.equal(dom.container.querySelector('.subtitle-video-frame').getAttribute('data-media-kind'), 'audio');
+    assert.match(dom.container.querySelector('.subtitle-upload-copy').textContent, /current-audio\.mp3/);
+    assert.match(dom.container.querySelector('.subtitle-source-ref').textContent, /Current audio cue/);
+
+    await act(async () => {
+      actionsRef.current.loadProject(missingProject);
+      await new Promise(resolve => setTimeout(resolve, 0));
+    });
+    assert.match(dom.container.querySelector('.subtitle-source-media-notice').textContent, /Saved source media is missing/);
+    assert.match(dom.container.querySelector('.subtitle-source-ref').textContent, /Text remains exportable/);
+    await act(async () => { dom.container.querySelector('#subtitle-export-project-btn').click(); });
+    const exportDialog = dom.container.querySelector('#export-project-dialog');
+    const textExportButton = exportDialog.querySelector('#export-preset-btn-subtitle_srt');
+    assert.equal(Boolean(textExportButton.disabled || textExportButton.hasAttribute('disabled')), false);
+    await act(async () => { exportDialog.querySelector('#export-project-close-btn').click(); });
+    const retryRestore = dom.container.querySelectorAll('.subtitle-source-media-actions')[0]
+      ?.querySelectorAll('button').find(button => button.textContent.includes('Retry restore'));
+    assert.ok(retryRestore, 'missing media exposes a retry action');
+    await act(async () => {
+      retryRestore.click();
+      await new Promise(resolve => setTimeout(resolve, 0));
+    });
+    assert.match(dom.container.querySelector('.subtitle-source-media-notice').textContent, /Saved source media is missing/);
+    assert.match(dom.container.querySelector('.subtitle-source-ref').textContent, /Text remains exportable/);
+    assert.ok(revokedMediaUrls.includes(restoredAudioUrl), 'switching projects revokes the previous source preview URL');
+
+    await act(async () => {
+      actionsRef.current.loadProject(corruptProject);
+      await new Promise(resolve => setTimeout(resolve, 0));
+    });
+    assert.match(dom.container.querySelector('.subtitle-source-media-notice').textContent, /Saved source media is empty or unavailable/);
+    assert.match(dom.container.querySelector('.subtitle-source-ref').textContent, /Corrupt media leaves subtitle text intact/);
+
+    await act(async () => {
+      actionsRef.current.loadProject(unavailableProject);
+      await new Promise(resolve => setTimeout(resolve, 0));
+    });
+    assert.match(dom.container.querySelector('.subtitle-source-media-notice').textContent, /Asset storage is temporarily unavailable/);
+    assert.match(dom.container.querySelector('.subtitle-source-ref').textContent, /Offline media leaves subtitle text intact/);
+
+    const relinkInput = dom.container.querySelector('#subtitle-video-input');
+    await act(async () => {
+      relinkInput.files = [new File(['new-audio-bytes'], 'relinked-audio.mp3', { type: 'audio/mpeg' })];
+      relinkInput.dispatchEvent({ type: 'change', bubbles: true });
+      await new Promise(resolve => setTimeout(resolve, 0));
+    });
+    const relinkedSave = await act(async () => actionsRef.current.prepareForProjectTransition());
+    assert.equal(relinkedSave, true, 'relink must persist new bytes and the new association before it is considered complete');
+    hydrated = actionsRef.current.getCurrentProjectSnapshot();
+    assert.equal(hydrated.id, unavailableProject.id);
+    assert.equal(hydrated.sourceAssetId, relinkedAssetId);
+    assert.equal(hydrated.sourceAsset.fileName, 'relinked-audio.mp3');
+    assert.deepEqual([...storedRelinkedBytes.get(relinkedAssetId)], [...new TextEncoder().encode('new-audio-bytes')]);
+    assert.match(dom.container.querySelector('.subtitle-source-ref').textContent, /Offline media leaves subtitle text intact/);
+
+    await act(async () => {
+      actionsRef.current.loadProject(reviewRequiredProject);
+      await new Promise(resolve => setTimeout(resolve, 0));
+    });
+    hydrated = actionsRef.current.getCurrentProjectSnapshot();
+    assert.equal(hydrated.payload.sourceReviewRequired, true);
+    await act(async () => {
+      dom.container.querySelector('#subtitle-extract-btn').click();
+    });
+    assert.match(dom.container.querySelector('#subtitle-media-replacement-title').textContent, /Replace subtitles with a transcript/);
+    await act(async () => {
+      dom.container.querySelector('#subtitle-media-replacement-title').parentNode.parentNode
+        .querySelectorAll('button')[0]
+        .click();
+    });
+    assert.match(dom.container.querySelector('.subtitle-source-ref').textContent, /Cues need review against the replacement source/);
+    await act(async () => {
+      dom.container.querySelector('#subtitle-source-review-title').parentNode.parentNode
+        .querySelectorAll('button')[0]
+        .click();
+    });
+    assert.equal(actionsRef.current.getCurrentProjectSnapshot().payload.sourceReviewRequired, false);
+    assert.match(dom.container.querySelector('.subtitle-source-ref').textContent, /Cues need review against the replacement source/);
+
+    const unchangedSnapshot = actionsRef.current.getCurrentProjectSnapshot();
+    const mediaInput = dom.container.querySelector('#subtitle-video-input');
+    await act(async () => {
+      mediaInput.files = [new File(['not media'], 'notes.txt', { type: 'text/plain' })];
+      mediaInput.dispatchEvent({ type: 'change', bubbles: true });
+      await new Promise(resolve => setTimeout(resolve, 0));
+    });
+    let afterRejectedImport = actionsRef.current.getCurrentProjectSnapshot();
+    assert.equal(afterRejectedImport.id, unchangedSnapshot.id);
+    assert.equal(afterRejectedImport.sourceAssetId, unchangedSnapshot.sourceAssetId);
+    assert.equal(afterRejectedImport.payload.videoFileName, unchangedSnapshot.payload.videoFileName);
+    assert.equal(afterRejectedImport.payload.segments[0].text, unchangedSnapshot.payload.segments[0].text);
+
+    await act(async () => {
+      mediaInput.files = [{
+        name: 'oversized.mp4',
+        type: 'video/mp4',
+        size: 500 * 1024 * 1024 + 1,
+      }];
+      mediaInput.dispatchEvent({ type: 'change', bubbles: true });
+      await new Promise(resolve => setTimeout(resolve, 0));
+    });
+    afterRejectedImport = actionsRef.current.getCurrentProjectSnapshot();
+    assert.equal(afterRejectedImport.id, unchangedSnapshot.id);
+    assert.equal(afterRejectedImport.sourceAssetId, unchangedSnapshot.sourceAssetId);
+    assert.equal(afterRejectedImport.payload.videoFileName, unchangedSnapshot.payload.videoFileName);
+    assert.equal(afterRejectedImport.payload.segments[0].text, unchangedSnapshot.payload.segments[0].text);
+    assert.equal(dom.container.querySelector('.subtitle-video-frame').getAttribute('data-media-kind'), 'audio');
+  } finally {
+    await act(async () => { root?.unmount(); });
+    await vite.close();
+    dom.restore();
+  }
+});
+
+test('subtitle crash-recovery draft reopens its durable source and restores reviewed project state', async () => {
+  const dom = createDomShim();
+  const React = (await import('react')).default;
+  const { act } = await import('react');
+  const { createRoot } = await import('react-dom/client');
+  const vite = await createServer({
+    root: WEB_ROOT,
+    server: { middlewareMode: true, hmr: false, ws: false, watch: null },
+    appType: 'custom',
+    optimizeDeps: { noDiscovery: true },
+  });
+  let root = null;
+  const projectId = '88888888-8888-4888-8888-888888888888';
+  const assetId = '99999999-9999-4999-8999-999999999999';
+  const localStore = new Map();
+  const storage = {
+    getItem: key => localStore.get(key) ?? null,
+    setItem: (key, value) => localStore.set(key, String(value)),
+    removeItem: key => localStore.delete(key),
+  };
+  const previousLocalStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  Object.defineProperty(globalThis, 'localStorage', {
+    configurable: true,
+    enumerable: previousLocalStorage?.enumerable ?? false,
+    writable: true,
+    value: storage,
+  });
+  try {
+    const { StudioProvider } = await vite.ssrLoadModule('/src/presentation/StudioContext.jsx');
+    const { VideoSubtitleWorkspace } = await vite.ssrLoadModule('/src/presentation/components/VideoSubtitleWorkspace.jsx');
+    const sourceAsset = {
+      id: assetId,
+      fileName: 'recovered-scene.mp4',
+      mimeType: 'video/mp4',
+      kind: 'video',
+      sizeBytes: 8,
+    };
+    const confirmedCue = {
+      id: 'confirmed-cue',
+      start: 1,
+      end: 3,
+      speakerId: 'speaker-1',
+      text: 'Confirmed text.',
+      translatedText: 'អត្ថបទបានបញ្ជាក់។',
+      takes: [{ id: 'take-recovery', characterId: 'char-nisa', audioAssetId: null }],
+    };
+    const recoveredCue = {
+      ...confirmedCue,
+      id: 'recovered-cue',
+      text: 'Recovered edited source.',
+      translatedText: 'អត្ថបទដែលបានស្តារឡើងវិញ។',
+      takes: [{ id: 'take-recovered', characterId: 'char-nisa', audioAssetId: null }],
+    };
+    const confirmedProject = {
+      id: projectId,
+      kind: 'subtitle',
+      type: 'subtitles',
+      title: 'Crash recovery fixture',
+      revision: 1,
+      updatedAt: '2026-12-02T00:00:00.000Z',
+      sourceAssetId: assetId,
+      sourceAsset,
+      payload: {
+        videoFileName: sourceAsset.fileName,
+        detectedLanguage: 'en',
+        hasTranslation: true,
+        translatedLanguage: 'khm_Khmr',
+        speakerNames: { 'speaker-1': 'Saved speaker' },
+        subtitleOptions: { sourceLanguage: 'en', targetLanguage: 'khm_Khmr', previewMode: 'bilingual' },
+        segments: [confirmedCue],
+        exportHistory: [{ presetId: 'subtitle_srt', filename: 'saved.srt', exportedAt: '2026-12-02T00:00:00.000Z' }],
+      },
+      exportHistory: [{ presetId: 'subtitle_srt', filename: 'saved.srt', exportedAt: '2026-12-02T00:00:00.000Z' }],
+    };
+    const draftSnapshot = {
+      ...confirmedProject,
+      exportHistory: [
+        ...confirmedProject.exportHistory,
+        { presetId: 'subtitle_vtt', filename: 'recovered.vtt', exportedAt: '2026-12-03T00:00:00.000Z' },
+      ],
+      payload: {
+        ...confirmedProject.payload,
+        segments: [recoveredCue],
+        speakerNames: { 'speaker-1': 'Recovered speaker' },
+        exportHistory: [...confirmedProject.payload.exportHistory, {
+          presetId: 'subtitle_vtt',
+          filename: 'recovered.vtt',
+          exportedAt: '2026-12-03T00:00:00.000Z',
+        }],
+      },
+    };
+    saveProjectDraft({
+      draft: {
+        projectId,
+        workspace: 'subtitles',
+        snapshot: draftSnapshot,
+        revision: 2,
+        timestamp: new Date().toISOString(),
+      },
+      storage,
+    });
+
+    let binaryReads = 0;
+    const services = {
+      projectRepository: {
+        listProjects: async () => ({ items: [] }),
+        saveProject: async snapshot => ({ project: { ...snapshot, id: snapshot.id || projectId, revision: (snapshot.revision || 1) + 1 } }),
+      },
+      assetRepository: {
+        getAssetMeta: async id => id === assetId ? sourceAsset : null,
+        getAssetBinary: async id => {
+          if (id !== assetId) return null;
+          binaryReads += 1;
+          return {
+            bytes: new Uint8Array([0, 0, 0, 8, 0x66, 0x74, 0x79, 0x70]),
+            mimeType: 'video/mp4',
+            meta: sourceAsset,
+          };
+        },
+      },
+      mediaSubtitleGateway: {
+        checkHealth: async () => ({ online: true, burnInSupported: true, diarizationReady: true, models: {} }),
+      },
+      logger: { debug() {}, warn() {}, error() {} },
+    };
+    const actionsRef = { current: null };
+    root = createRoot(dom.container);
+    await act(async () => {
+      root.render(React.createElement(StudioProvider, { services },
+        React.createElement(VideoSubtitleWorkspace, { actionsRef, autoRestoreLatest: false, notices: null })));
+      await new Promise(resolve => setTimeout(resolve, 0));
+    });
+    await act(async () => {
+      actionsRef.current.loadProject(confirmedProject);
+      await new Promise(resolve => setTimeout(resolve, 0));
+    });
+    assert.ok(dom.container.querySelector('#subtitles-restore-draft-button'), 'a newer recovered media draft is offered');
+
+    await act(async () => {
+      dom.container.querySelector('#subtitles-restore-draft-button').click();
+      await new Promise(resolve => setTimeout(resolve, 0));
+    });
+    const restoredVideo = dom.container.querySelector('.subtitle-video-frame')?.querySelector('video');
+    assert.ok(restoredVideo?.getAttribute('src')?.startsWith('blob:'), 'recovered draft restores playable video input');
+    assert.ok(binaryReads > 0, 'recovery retrieves the original durable source bytes');
+
+    const restored = actionsRef.current.getCurrentProjectSnapshot();
+    assert.equal(restored.id, projectId);
+    assert.equal(restored.sourceAssetId, assetId);
+    assert.equal(restored.payload.segments[0].id, 'recovered-cue');
+    assert.equal(restored.payload.segments[0].translatedText, 'អត្ថបទដែលបានស្តារឡើងវិញ។');
+    assert.equal(restored.payload.segments[0].takes[0].id, 'take-recovered');
+    assert.equal(restored.payload.speakerNames['speaker-1'], 'Recovered speaker');
+    assert.equal(restored.payload.exportHistory.at(-1).filename, 'recovered.vtt');
+    assert.equal(localStore.size, 0, 'restoring the crash draft clears its recovery entry after applying it');
+  } finally {
+    await act(async () => { root?.unmount(); });
+    await vite.close();
+    dom.restore();
+    if (previousLocalStorage) Object.defineProperty(globalThis, 'localStorage', previousLocalStorage);
+    else delete globalThis.localStorage;
   }
 });
 
@@ -2567,16 +3363,18 @@ test('starting a new subtitle project durably saves local media before clearing 
         return { project: saved };
       },
     };
+    let uploadCount = 0;
     const assetRepository = {
-      uploadAsset: async input => ({
-        asset: {
+      uploadAsset: async input => {
+        uploadCount += 1;
+        return { asset: {
           id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
           fileName: input.fileName,
           mimeType: input.mimeType,
-          sizeBytes: input.bytes.length,
+          sizeBytes: input.bytes.size ?? input.bytes.length,
           kind: input.kind,
-        },
-      }),
+        } };
+      },
     };
     const actionsRef = { current: null };
     const services = {
@@ -2599,14 +3397,23 @@ test('starting a new subtitle project durably saves local media before clearing 
     });
     assert.equal(actionsRef.current.hasWork(), true);
     await act(async () => {
-      assert.equal(await actionsRef.current.preserveSourceMediaForNewProject(), true);
-      assert.equal(await actionsRef.current.autosave.flush(), true);
+      assert.equal(await actionsRef.current.autosave.flush(), true, 'ordinary autosave must upload and associate source bytes');
     });
+    assert.equal(uploadCount, 1, 'normal autosave should upload source media once');
     const savedId = actionsRef.current.autosave.getProjectId();
     const saved = savedProjects.get(savedId);
     assert.equal(saved.sourceAssetId, 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb');
     assert.equal(saved.sourceAsset.fileName, 'protected-scene.mp4');
     assert.equal(saved.payload.videoFileName, 'protected-scene.mp4');
+
+    await act(async () => {
+      assert.equal(await actionsRef.current.preserveSourceMediaForNewProject(), true);
+      assert.equal(await actionsRef.current.autosave.flush(), true);
+    });
+    assert.equal(saved.sourceAssetId, 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb');
+    assert.equal(saved.sourceAsset.fileName, 'protected-scene.mp4');
+    assert.equal(saved.payload.videoFileName, 'protected-scene.mp4');
+    assert.equal(uploadCount, 1, 'repeated preservation must reuse the confirmed durable asset');
 
     await act(async () => { assert.equal(actionsRef.current.resetForNewProject(), true); });
     assert.equal(actionsRef.current.hasWork(), false);
@@ -3368,6 +4175,14 @@ test('mounted VideoSubtitleWorkspace supports Undo/Redo across edits/split/merge
     await act(async () => {
       getRow(0).querySelectorAll('.subtitle-validation-fix-btn')
         .find(b => b.getAttribute('data-remedy-action') === 'retranslate_segment').click();
+    });
+    let translationConfirmation = [...dom.container.querySelectorAll('.subtitle-destructive-confirm')]
+      .find(section => section.querySelector('#subtitle-translation-confirm-title'));
+    assert.ok(translationConfirmation, 'replacing a reviewed cue translation requires confirmation');
+    await act(async () => {
+      translationConfirmation.querySelectorAll('button')
+        .find(button => button.textContent === 'Replace translation')
+        .click();
       await new Promise(r => setTimeout(r, 15));
     });
     assert.equal(getRow(0).querySelector('.subtitle-line-input').value, 'បន្ទាត់ទី១។', 'Empty retranslate must preserve prior translation');
@@ -3379,6 +4194,14 @@ test('mounted VideoSubtitleWorkspace supports Undo/Redo across edits/split/merge
     assert.ok(retranslateBtn);
     await act(async () => {
       retranslateBtn.click();
+    });
+    translationConfirmation = [...dom.container.querySelectorAll('.subtitle-destructive-confirm')]
+      .find(section => section.querySelector('#subtitle-translation-confirm-title'));
+    assert.ok(translationConfirmation);
+    await act(async () => {
+      translationConfirmation.querySelectorAll('button')
+        .find(button => button.textContent === 'Replace translation')
+        .click();
       await new Promise(r => setTimeout(r, 15));
     });
     assert.equal(translateCalls.length, 1);

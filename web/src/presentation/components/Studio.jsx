@@ -227,7 +227,7 @@ async function flushAutosaveBeforeProjectSwitch(autosave) {
 }
 
 export async function flushWorkspaceBeforeProjectSwitch(ttsRef, subtitlesRef) {
-  const flushEditor = editorRef => {
+  const flushEditor = async editorRef => {
     const editor = editorRef.current;
     const autosave = editor?.autosave;
     if (
@@ -235,6 +235,14 @@ export async function flushWorkspaceBeforeProjectSwitch(ttsRef, subtitlesRef) {
       && !autosave?.isSaving
       && !autosave?.getProjectId?.()
     ) return Promise.resolve({ ok: true });
+    try {
+      const prepared = await editor?.prepareForProjectTransition?.();
+      if (prepared === false) {
+        return { ok: false, reason: getAutosaveFailureReason(autosave) || 'save-failed' };
+      }
+    } catch {
+      return { ok: false, reason: getAutosaveFailureReason(autosave) || 'save-failed' };
+    }
     return flushAutosaveBeforeProjectSwitch(autosave);
   };
   const outcomes = await Promise.all([

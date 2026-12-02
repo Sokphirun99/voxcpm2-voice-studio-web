@@ -375,7 +375,13 @@ function buildNormalizedProject(project, localMap, id) {
     updatedAt: now,
     deletedAt: null,
   });
-  return { ...normalized, terminology, exportHistory };
+  return {
+    ...normalized,
+    sourceAssetId: project.sourceAssetId || project.sourceAsset?.id || null,
+    ...(project.sourceAsset ? { sourceAsset: project.sourceAsset } : {}),
+    terminology,
+    exportHistory,
+  };
 }
 
 function saveProjectOfflineFallback(ctx, normalized, isCreated) {

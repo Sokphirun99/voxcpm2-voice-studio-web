@@ -595,6 +595,7 @@ const STALE_TRANSLATION_REMEDIES = Object.freeze([
 ]);
 
 function resolveRemedyLabel(issue) {
+  if (issue.type === 'untranslated') return 'Translate cue';
   return REMEDY_ACTION_LABELS[issue.remedyAction] || 'Fix';
 }
 

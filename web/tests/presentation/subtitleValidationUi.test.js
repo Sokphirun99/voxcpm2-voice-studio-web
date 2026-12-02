@@ -94,8 +94,8 @@ test('SubtitleSegmentRow renders warning pills for abnormal line lengths, readin
         type: SUBTITLE_ISSUE_TYPES.UNTRANSLATED,
         severity: SUBTITLE_ISSUE_SEVERITIES.WARNING,
         message: 'Translation text is missing for this cue.',
-        remedyAction: REMEDY_ACTIONS.FOCUS_TRANSLATION,
-        remedyHint: 'Provide translated text.',
+        remedyAction: REMEDY_ACTIONS.RETRANSLATE_SEGMENT,
+        remedyHint: 'Translate this cue or enter the translation manually.',
       },
     ];
 
@@ -115,6 +115,7 @@ test('SubtitleSegmentRow renders warning pills for abnormal line lengths, readin
     assert.ok(html.includes('Line length (85 chars) exceeds 80 character limit.'), 'Must display line length message');
     assert.ok(html.includes('Wrap line'), 'Must render Wrap line remedy button');
     assert.ok(html.includes('Translation text is missing for this cue.'), 'Must display untranslated message');
+    assert.ok(html.includes('Translate cue'), 'Must provide a targeted translation retry');
   });
 });
 

@@ -623,6 +623,7 @@ function buildSubtitleSnapshotPayload(spec) {
     detectedLanguage: typeof spec.detectedLanguage === 'string' ? spec.detectedLanguage : '',
     translatedLanguage: typeof spec.translatedLanguage === 'string' ? spec.translatedLanguage : '',
     hasTranslation: Boolean(spec.hasTranslation),
+    sourceReviewRequired: Boolean(spec.sourceReviewRequired ?? spec.payload?.sourceReviewRequired),
     terminology: normalizeProjectTerminology(spec.terminology ?? spec.payload?.terminology),
     exportHistory: normalizeExportHistory(spec.exportHistory ?? spec.payload?.exportHistory),
   };
@@ -630,7 +631,7 @@ function buildSubtitleSnapshotPayload(spec) {
 
 /**
  * Builds a subtitle project snapshot for legacy workflows.
- * Inputs: `{ id, title, videoFileName, segments, speakerNames, subtitleOptions, detectedLanguage, translatedLanguage, hasTranslation, terminology, exportHistory, createdAt, updatedAt }`.
+ * Inputs: `{ id, title, videoFileName, segments, speakerNames, subtitleOptions, detectedLanguage, translatedLanguage, hasTranslation, sourceReviewRequired, terminology, exportHistory, createdAt, updatedAt }`.
  * Outputs: Legacy subtitle project snapshot.
  * Side effects: none.
  * Failure modes: Throws ValidationError on invalid title.

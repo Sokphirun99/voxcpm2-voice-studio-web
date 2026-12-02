@@ -87,8 +87,12 @@ test('SubtitleTimeline renders subtitle intervals with speaker colors and percen
     assert.ok(html.includes('left:70%'), 'Cue 3 starts at 70%');
     assert.ok(html.includes('width:30%'), 'Cue 3 width is 30%');
 
-    // Verify active cue styling
-    assert.ok(html.includes('aria-current="true"'), 'Active cue must have aria-current');
+    // Verify active cue styling without making the decorative timeline interval focusable.
+    assert.ok(html.includes('subtitle-timeline-cue is-active'), 'Active cue must have active timeline styling');
+    assert.match(html, /<div class="subtitle-timeline-intervals" aria-hidden="true">/);
+    const decorativeIntervals = html.match(/<div class="subtitle-timeline-intervals" aria-hidden="true">([\s\S]*?)<\/div>/)?.[1] || '';
+    assert.ok(decorativeIntervals.includes('<div'), 'Timeline cue visuals remain rendered as non-focusable elements');
+    assert.ok(!decorativeIntervals.includes('<button'), 'Decorative timeline visuals must not add focusable content inside aria-hidden');
   });
 });
 

@@ -176,13 +176,18 @@ async function prepareSaveContext(refs, repo, snapshot) {
 
 async function runSavePipeline(ctx, saveOpts) {
   const { refs, repo, updateStatus, applySaveSuccess, applySaveFailure } = ctx;
-  const snapshot = refs.buildSnapshotRef.current?.();
-  if (!snapshot || typeof snapshot !== 'object') return null;
+  const initialSnapshot = refs.buildSnapshotRef.current?.();
+  if (!initialSnapshot || typeof initialSnapshot !== 'object') return null;
   refs.inFlightRef.current = true;
   refs.pendingSaveRef.current = false;
   refs.dirtyRef.current = false;
   updateStatus(AUTOSAVE_STATUS.SAVING, saveOpts.isUnmounting);
   try {
+    await ctx.beforeSave?.();
+    const snapshot = refs.buildSnapshotRef.current?.();
+    if (!snapshot || typeof snapshot !== 'object') {
+      throw new Error('Project content changed before it could be saved.');
+    }
     const saveCtx = await prepareSaveContext(refs, repo, snapshot);
     const outcome = await performSaveExecution(saveCtx);
     return applySaveSuccess(outcome, saveOpts.isUnmounting);
@@ -212,6 +217,7 @@ export function useProjectAutosave({
   hidden = false,
   projectRepository,
   logger,
+  beforeSave = null,
   onSaveSuccess,
   onSaveError,
   onConflict,
@@ -241,6 +247,8 @@ export function useProjectAutosave({
   const timerRef = useRef(null);
   const buildSnapshotRef = useRef(buildSnapshot);
   buildSnapshotRef.current = buildSnapshot;
+  const beforeSaveRef = useRef(beforeSave);
+  beforeSaveRef.current = beforeSave;
 
   const refs = {
     hasPersistedRef, statusRef, dirtyRef, inFlightRef,
@@ -321,6 +329,7 @@ export function useProjectAutosave({
     }
     const execution = runSavePipeline({
       refs, repo: services.activeRepo, updateStatus, applySaveSuccess, applySaveFailure,
+      beforeSave: beforeSaveRef.current,
     }, saveOpts);
     refs.inFlightPromiseRef.current = execution;
     try {

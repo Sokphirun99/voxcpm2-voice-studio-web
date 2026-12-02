@@ -283,6 +283,7 @@ test('R3-09 mounted workflow: audio/subtitle modes, mixing/ducking sliders, orig
     const downloads = [];
     const dubCalls = [];
     const storedProjects = new Map();
+    const storedSourceAssets = new Map();
     let hasAudioStreamResponse = true;
     let expireNextDub = false;
     let seq = 0;
@@ -315,6 +316,17 @@ test('R3-09 mounted workflow: audio/subtitle modes, mixing/ducking sliders, orig
 
     const buildServices = () => ({
       projectRepository,
+      assetRepository: {
+        uploadAsset: async ({ bytes, fileName, mimeType, kind }) => {
+          const id = `eeeeeeee-eeee-4eee-8eee-${String(++seq).padStart(12, '0')}`;
+          const blob = bytes instanceof Blob ? bytes : new Blob([bytes], { type: mimeType });
+          const asset = { id, fileName, mimeType, kind, sizeBytes: blob.size };
+          storedSourceAssets.set(id, { bytes: new Uint8Array(await blob.arrayBuffer()), mimeType, meta: asset });
+          return { asset };
+        },
+        getAssetMeta: async id => storedSourceAssets.get(id)?.meta || null,
+        getAssetBinary: async id => storedSourceAssets.get(id) || null,
+      },
       speechGateway: {
         checkAvailability: async () => true,
         checkHealth: async () => ({ online: true, ok: true }),
@@ -388,6 +400,7 @@ test('R3-09 mounted workflow: audio/subtitle modes, mixing/ducking sliders, orig
     await act(async () => {
       fileInput.files = [new File(['mp4bytes'], 'panel_talk.mp4', { type: 'video/mp4' })];
       fileInput.dispatchEvent({ type: 'change', bubbles: true });
+      await new Promise(r => setTimeout(r, 0));
     });
     await act(async () => { subPanel.querySelector('#subtitle-extract-btn').click(); });
 
@@ -495,14 +508,25 @@ test('R3-09 mounted workflow: audio/subtitle modes, mixing/ducking sliders, orig
     await act(async () => {
       silentFileInput.files = [new File(['mp4bytes'], 'silent_capture.mp4', { type: 'video/mp4' })];
       silentFileInput.dispatchEvent({ type: 'change', bubbles: true });
+      await new Promise(r => setTimeout(r, 30));
     });
     await act(async () => { reopenedPanel.querySelector('#subtitle-extract-btn').click(); });
+    const mediaReplacementConfirmation = [...reopenedPanel.querySelectorAll('.subtitle-destructive-confirm')]
+      .find(section => section.querySelector('#subtitle-media-replacement-title'));
+    assert.ok(mediaReplacementConfirmation, 'transcribing a changed source requires explicit confirmation');
+    await act(async () => {
+      mediaReplacementConfirmation.querySelectorAll('button')
+        .find(button => button.textContent === 'Generate and replace subtitles')
+        .click();
+      await new Promise(r => setTimeout(r, 20));
+    });
     const srtInput = reopenedPanel.querySelector('#subtitle-file-input');
     await act(async () => {
       srtInput.files = [new File(['1\n00:00:00,100 --> 00:00:01,500\nSilent narration cue\n'], 'silent.srt', { type: 'application/x-subrip' })];
       srtInput.dispatchEvent({ type: 'change', bubbles: true });
       await new Promise(r => setTimeout(r, 20));
     });
+    assert.equal(reopenedPanel.querySelectorAll('.subtitle-line-input').length, 1);
     await act(async () => {
       reopenedPanel.querySelector('.subtitle-cue-voice-btn').click();
       await new Promise(r => setTimeout(r, 20));

@@ -1079,14 +1079,12 @@ test('VideoSubtitleWorkspace SSR renders uploader, options, empty cue state, and
     assert.equal(html.includes('for="subtitle-detect-speakers"'), false);
     assert.equal(html.includes('for="subtitle-include-speaker"'), false);
     assert.ok(html.includes('id="subtitle-extract-btn"'));
-    assert.ok(html.includes('aria-label="Guided video dubbing workflow"'));
-    assert.ok(html.includes('Step 1: Add media (Current)'));
+    assert.ok(html.includes('aria-label="Guided subtitle workflow"'));
+    assert.ok(html.includes('Step 1 of 5'));
+    assert.ok(html.includes('Start with media or existing captions'));
     assert.ok(html.includes('Choose video or audio'));
-    assert.ok(html.includes('Generate subtitles from media'));
     assert.ok(html.includes('Import existing captions (.srt/.vtt)'));
-    assert.ok(html.includes('Translate only when you want speech in another language.'));
-    assert.equal(html.includes('id="subtitle-workflow-action"'), false);
-    assert.equal(html.includes('id="subtitle-workflow-secondary-action"'), false);
+    assert.ok(html.includes('Continue to dubbing') === false, 'dubbing handoff is offered after subtitle cues exist');
     assert.ok(html.includes('id="subtitle-export-project-btn"'));
     assert.ok(html.includes('id="subtitle-send-tts-btn"'));
     assert.equal(html.includes('id="subtitle-project-select"'), false);

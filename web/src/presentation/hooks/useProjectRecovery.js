@@ -48,13 +48,24 @@ async function scanMissingAssets(project, assetRepository, logger, verifiedIds =
   return assessAssetIntegrity(project, statuses);
 }
 
-function executeUploadedRelink(ctx, file, uploaded) {
+async function executeUploadedRelink(ctx, file, uploaded, isCurrent) {
   const { currentProject, targetRef, projectRepository, onProjectUpdated, onNotify } = ctx;
   const updated = relinkProjectAsset(currentProject, targetRef.assetId, uploaded.asset);
-  void projectRepository?.saveProject?.(updated);
-  onProjectUpdated?.(updated);
+  if (typeof projectRepository?.saveProject !== 'function') {
+    throw new Error('Project storage is unavailable; the saved asset association was not changed.');
+  }
+  const saveResult = await projectRepository.saveProject(
+    updated,
+    currentProject.revision ? { expectedRevision: currentProject.revision } : {}
+  );
+  const savedProject = saveResult?.project || saveResult;
+  if (!savedProject?.id || savedProject.id !== currentProject.id) {
+    throw new Error('Project storage did not confirm the re-linked asset. The previous association remains active.');
+  }
+  if (!isCurrent?.()) return null;
+  onProjectUpdated?.(savedProject);
   onNotify?.({ type: 'success', message: `Re-linked asset: ${file.name}` });
-  return updated;
+  return savedProject;
 }
 
 function clearDraftAndNotify({ projectId, workspace, storageOpt, logger, setBanner, onNotify, msg }) {
@@ -132,21 +143,32 @@ function useDraftState({ projectId, workspace, storageOpt, logger, onRestoreDraf
 }
 
 async function executeUploadAndRelink(opts) {
-  const { file, missingAssets, assetRepository, projectId, currentProject, projectRepository, onProjectUpdated, onNotify, logger, setMissingAssets, setShowBanner } = opts;
+  const { file, missingAssets, assetRepository, projectId, currentProject, projectRepository, onProjectUpdated, onNotify, logger, setMissingAssets, setShowBanner, isCurrent } = opts;
   const targetRef = missingAssets[0];
   try {
-    const bytes = new Uint8Array(await file.arrayBuffer());
+    const bytes = typeof Blob !== 'undefined' && file instanceof Blob
+      ? file
+      : new Uint8Array(await file.arrayBuffer());
     const uploaded = await assetRepository.uploadAsset({
       bytes, fileName: file.name, kind: targetRef.kind || 'other',
       mimeType: file.type || 'application/octet-stream', projectId,
     });
-    executeUploadedRelink({ currentProject, targetRef, projectRepository, onProjectUpdated, onNotify }, file, uploaded);
+    if (!isCurrent?.()) return false;
+    const saved = await executeUploadedRelink(
+      { currentProject, targetRef, projectRepository, onProjectUpdated, onNotify },
+      file,
+      uploaded,
+      isCurrent
+    );
+    if (!saved || !isCurrent?.()) return false;
     const remaining = missingAssets.slice(1);
     setMissingAssets(remaining);
     if (remaining.length === 0) setShowBanner(false);
+    return true;
   } catch (err) {
     logger?.error?.('useProjectRecovery.relinkFailed', err, { fileName: file.name });
-    onNotify?.({ type: 'error', message: 'Failed to re-link asset.' });
+    onNotify?.({ type: 'error', message: err?.message || 'Failed to re-link asset. The original project remains unchanged.' });
+    return false;
   }
 }
 
@@ -159,6 +181,7 @@ function useAssetIntegrityState({ projectId, assetRepository, projectRepository,
   if (lastProjectIdRef.current !== projectId) {
     lastProjectIdRef.current = projectId;
     verifiedIdsRef.current.clear();
+    scanSeqRef.current += 1;
   }
   const verifyAssets = useCallback(async project => {
     if (!project || !assetRepository) return;
@@ -179,6 +202,7 @@ function useAssetIntegrityState({ projectId, assetRepository, projectRepository,
         if (newId) verifiedIdsRef.current.add(newId);
         onProjectUpdated?.(updated);
       }, onNotify, logger, setMissingAssets, setShowBanner: setShowMissingAssetBanner,
+      isCurrent: () => lastProjectIdRef.current === projectId,
     });
   }, [missingAssets, assetRepository, projectId, projectRepository, onProjectUpdated, onNotify, logger]);
   return { missingAssets, showMissingAssetBanner, verifyAssets, relinkAssetFile, dismissMissingAssets: () => setShowMissingAssetBanner(false) };

@@ -133,12 +133,9 @@ function TimelineIntervalCue({ interval, onClick }) {
   ].filter(Boolean).join(' ');
   const style = { left: `${interval.leftPercent}%`, width: `${interval.widthPercent}%`, '--spk-color': interval.speakerColor };
   return (
-    <button
-      type="button"
+    <div
       className={classNames}
       style={style}
-      aria-label={`Cue ${interval.index + 1}`}
-      aria-current={interval.isActive ? 'true' : undefined}
       title={buildCueTitle(interval)}
       onClick={e => {
         e.stopPropagation();
@@ -154,7 +151,7 @@ function TimelineIntervalCue({ interval, onClick }) {
       )}
       <span className="subtitle-timeline-cue-label">#{interval.index + 1}</span>
       {interval.hasVoiceClip && <Icon name="waveform" className="subtitle-timeline-cue-wave" />}
-    </button>
+    </div>
   );
 }
 

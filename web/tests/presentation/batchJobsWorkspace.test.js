@@ -877,7 +877,7 @@ test('Audit regressions: crash-window TTS retry deduplicates existing project ta
         // 2) useVideoSubtitles.applyExternalProjectUpdate updates segments & translation WITHOUT wiping videoFile/transcriptEpoch
         const beforeEpoch = subCtrl.transcriptEpoch;
         await act(async () => {
-          subCtrl.selectVideoFile(new File([new Uint8Array([0, 0, 0, 20])], 'lesson.mp4', { type: 'video/mp4' }));
+          await subCtrl.selectVideoFile(new File([new Uint8Array([0, 0, 0, 20])], 'lesson.mp4', { type: 'video/mp4' }));
         });
         const epochAfterVideo = subCtrl.transcriptEpoch;
         assert.ok(epochAfterVideo >= beforeEpoch);

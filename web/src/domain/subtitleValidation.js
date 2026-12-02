@@ -110,8 +110,8 @@ export function validateSegmentText(seg, options = {}) {
   if (shouldCheckTranslation && primaryText && !transText) {
     issues.push(createIssue({
       segmentId: seg.id, type: SUBTITLE_ISSUE_TYPES.UNTRANSLATED, severity: SUBTITLE_ISSUE_SEVERITIES.WARNING,
-      message: 'Translation text is missing for this cue.', remedyAction: REMEDY_ACTIONS.FOCUS_TRANSLATION,
-      remedyHint: 'Provide translated text or run translation on this segment.',
+      message: 'Translation text is missing for this cue.', remedyAction: REMEDY_ACTIONS.RETRANSLATE_SEGMENT,
+      remedyHint: 'Translate this cue or enter the translation manually.',
     }));
   }
   if (primaryText && isSegmentTranslationStale(seg)) {
