@@ -10,13 +10,13 @@ import { DEFAULT_WORKSPACE_ID, isMediaWorkspace, isWorkspaceId, workspaceForProj
 const WEB_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 
 test('navigation groups contain only implemented workspaces with unique stable IDs', () => {
-  assert.equal(DEFAULT_WORKSPACE_ID, 'projects');
-  assert.deepEqual(WORKSPACE_GROUPS.map(group => group.id), ['create', 'library', 'system']);
-  assert.deepEqual(WORKSPACES.map(workspace => workspace.id), ['tts', 'subtitles', 'projects', 'jobs', 'models']);
+  assert.equal(DEFAULT_WORKSPACE_ID, 'home');
+  assert.deepEqual(WORKSPACE_GROUPS.map(group => group.id), ['start', 'create', 'library', 'system']);
+  assert.deepEqual(WORKSPACES.map(workspace => workspace.id), ['home', 'tts', 'subtitles', 'projects', 'jobs', 'models']);
   assert.equal(new Set(WORKSPACES.map(workspace => workspace.id)).size, WORKSPACES.length);
   assert.ok(WORKSPACES.every(workspace => WORKSPACE_GROUPS.some(group => group.id === workspace.group)));
   assert.ok(WORKSPACES.every(workspace => isWorkspaceId(workspace.id)));
-  assert.equal(isWorkspaceId('home'), false);
+  assert.equal(isWorkspaceId('home'), true);
   assert.equal(isWorkspaceId('translation'), false);
   assert.equal(isWorkspaceId('dubbing'), false);
   assert.equal(isMediaWorkspace('subtitles'), true);
@@ -47,7 +47,41 @@ test('grouped navigation preserves active state and job count without presenting
     for (const workspace of WORKSPACES) assert.match(html, new RegExp(`id="nav-${workspace.id}"`));
     assert.match(html, /id="nav-jobs"[^>]*aria-current="page"/);
     assert.match(html, /3 pending or interrupted/);
-    assert.doesNotMatch(html, /id="nav-(home|translation|dubbing|voices)"/);
+    assert.match(html, /id="nav-home"/);
+    assert.doesNotMatch(html, /id="nav-(translation|dubbing|voices)"/);
+  } finally {
+    await vite.close();
+  }
+});
+
+test('Home presents exactly two creation workflows, readiness, recent projects and truthful errors', async () => {
+  const vite = await createServer({
+    root: WEB_ROOT,
+    server: { middlewareMode: true, hmr: false, ws: false, watch: null },
+    appType: 'custom',
+    optimizeDeps: { noDiscovery: true },
+  });
+  try {
+    const { HomeWorkspace } = await vite.ssrLoadModule('/src/presentation/components/HomeWorkspace.jsx');
+    const readyHtml = renderToStaticMarkup(React.createElement(HomeWorkspace, {
+      projects: [{ id: 'recent-1', title: 'Recent audio', type: 'tts', updatedAt: '2026-12-01T10:00:00.000Z' }],
+      projectsLoaded: true,
+      readiness: { status: 'offline_ready', label: 'Ready offline', description: 'Local models are available.' },
+      lastActiveProjectId: 'recent-1',
+    }));
+    assert.equal((readyHtml.match(/class="home-create-card"/g) || []).length, 2);
+    assert.match(readyHtml, /id="home-create-audio"/);
+    assert.match(readyHtml, /id="home-create-subtitles"/);
+    assert.match(readyHtml, /id="home-open-project-recent-1"/);
+    assert.match(readyHtml, /Ready offline/);
+    assert.doesNotMatch(readyHtml, /Create translation|Create dubbing|Translate subtitles|Video dubbing/);
+
+    const errorHtml = renderToStaticMarkup(React.createElement(HomeWorkspace, {
+      projectsLoaded: true,
+      projectsError: 'Storage unavailable',
+    }));
+    assert.match(errorHtml, /Recent projects could not be loaded/);
+    assert.doesNotMatch(errorHtml, /No recent projects are available/);
   } finally {
     await vite.close();
   }

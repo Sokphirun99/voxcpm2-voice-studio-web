@@ -606,6 +606,10 @@ test('Mounted Studio queues TTS batch from unsaved script, executes segments, sy
           root.render(React.createElement(StudioProvider, { services }, React.createElement(Studio)));
         });
 
+        assert.equal(dom.container.querySelector('#nav-home').getAttribute('aria-current'), 'page');
+        assert.equal(dom.container.querySelectorAll('.home-create-card').length, 2);
+        assert.equal(savedProjects.size, 0, 'Opening Home must not create an empty project');
+
         await act(async () => { dom.container.querySelector('#nav-tts').click(); });
         const scriptEl = dom.container.querySelector('#script');
         await act(async () => {
@@ -618,6 +622,14 @@ test('Mounted Studio queues TTS batch from unsaved script, executes segments, sy
         assert.ok(queueBtn, 'Expected Queue batch button in Segments mode');
         await act(async () => { queueBtn.click(); });
         await act(async () => { await synthesisStarted; });
+
+        await act(async () => { dom.container.querySelector('#nav-home').click(); });
+        assert.equal(dom.container.querySelector('#nav-home').getAttribute('aria-current'), 'page');
+        assert.equal(dom.container.querySelectorAll('.home-create-card').length, 2);
+        assert.ok(dom.container.querySelector('#script'), 'Speech editor must remain mounted while Home is visible');
+        await act(async () => { dom.container.querySelector('#home-create-audio').click(); });
+        assert.equal(dom.container.querySelector('#nav-tts').getAttribute('aria-current'), 'page');
+        assert.equal(scriptEl.value, 'Sentence one. Sentence two.', 'Create audio must return to the same mounted editor');
 
         await act(async () => { dom.container.querySelector('#nav-jobs').click(); });
         assert.equal(dom.container.querySelector('#nav-jobs').getAttribute('aria-current'), 'page');

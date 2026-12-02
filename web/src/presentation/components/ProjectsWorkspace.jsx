@@ -445,7 +445,7 @@ function ProjectsBannerAndContent({ api }) {
 
 /**
  * Renders the top-level Projects workspace panel.
- * Inputs: `{ hidden, onOpenProject, onDeleteProject, onNotify, projectRepository, initialProjects, globalTerminology }`.
+ * Inputs: `{ hidden, onOpenProject, onDeleteProject, onNotify, projectRepository, initialProjects, globalTerminology, actionsRef, onProjectsStateChange }`.
  * Outputs: `<div className="workspace-panel projects-workspace">` container.
  * Side effects: loads and mutates project resources via injected project repository; refreshes when shown.
  * Failure modes: displays errors inside status banner or active modal alert without crashing.
@@ -460,8 +460,19 @@ export function ProjectsWorkspace({
   projectRepository,
   initialProjects = [],
   globalTerminology = null,
+  actionsRef = null,
+  onProjectsStateChange = null,
 } = {}) {
   const api = useProjects({ hidden, onOpenProject, onDeleteProject, onNotify, projectRepository, initialProjects });
+  if (actionsRef) actionsRef.current = { refresh: api.loadProjects };
+  useEffect(() => {
+    onProjectsStateChange?.({
+      projects: api.projects,
+      loading: api.loading,
+      loaded: api.loaded,
+      error: api.error,
+    });
+  }, [api.projects, api.loading, api.loaded, api.error, onProjectsStateChange]);
   const services = useStudioServices();
   const [initialProjectType, setInitialProjectType] = useState('tts');
   const openNewProject = type => {

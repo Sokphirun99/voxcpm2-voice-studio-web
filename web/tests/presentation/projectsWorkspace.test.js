@@ -335,19 +335,21 @@ test('ProjectsWorkspace SSR renders toolbar, search, filter chips, cards, and mo
   });
 });
 
-test('Sidebar SSR renders nav-projects alongside nav-tts and nav-subtitles', async () => {
+test('Sidebar SSR renders Home and Projects alongside the two Create workflows', async () => {
   await withViteSsr(async vite => {
     const { Sidebar } = await vite.ssrLoadModule('/src/presentation/components/Sidebar.jsx');
     const html = renderToStaticMarkup(
       React.createElement(Sidebar, { activeWorkspace: 'projects', onSelectWorkspace() {} })
     );
 
+    assert.ok(html.includes('id="nav-home"'));
     assert.ok(html.includes('id="nav-projects"'));
     assert.ok(html.includes('id="nav-tts"'));
     assert.ok(html.includes('id="nav-subtitles"'));
     assert.ok(html.includes('Projects'));
     assert.ok(html.includes('Text to speech'));
     assert.ok(html.includes('Video to subtitle'));
+    assert.equal((html.match(/class="button sidebar-item workspace-nav"/g) || []).length, 6);
   });
 });
 
@@ -377,9 +379,14 @@ test('Studio SSR renders Projects workspace and wires navigation between views',
     );
 
     assert.ok(html.includes('id="nav-projects"'));
+    assert.ok(html.includes('id="nav-home"'));
     assert.ok(html.includes('id="nav-tts"'));
     assert.ok(html.includes('id="nav-subtitles"'));
     assert.ok(html.includes('class="workspace-panel projects-workspace"'));
+    assert.ok(html.includes('class="workspace-panel home-workspace"'));
+    assert.ok(html.includes('id="home-create-audio"'));
+    assert.ok(html.includes('id="home-create-subtitles"'));
+    assert.match(html, /id="nav-home"[^>]*aria-current="page"/);
     assert.ok(html.includes('No projects found'));
   });
 });
@@ -714,5 +721,113 @@ test('mounted ProjectsWorkspace deletes project by UUID on real button click and
       await act(async () => { root.unmount(); });
       dom.restore();
     }
+  });
+});
+
+test('mounted Home opens only the audio and subtitle workflows and never creates projects itself', async () => {
+  const dom = createMountedTestDom();
+  const { act } = await import('react');
+  const { createRoot } = await import('react-dom/client');
+
+  await withViteSsr(async vite => {
+    const { HomeWorkspace } = await vite.ssrLoadModule('/src/presentation/components/HomeWorkspace.jsx');
+    const container = dom.doc.createElement('div');
+    dom.doc.body.appendChild(container);
+    const root = createRoot(container);
+    const selected = [];
+    const samples = [];
+    const opened = [];
+    const resumed = [];
+    const recentProject = { id: 'recent-project', title: 'Recent subtitle', type: 'subtitles', updatedAt: '2026-12-01T10:00:00.000Z' };
+
+    try {
+      await act(async () => {
+        root.render(React.createElement(HomeWorkspace, {
+          projects: [recentProject],
+          projectsLoaded: true,
+          lastActiveProjectId: 'older-project',
+          onCreateAudio: () => selected.push('tts'),
+          onCreateSubtitles: () => selected.push('subtitles'),
+          onInsertSample: text => { samples.push(text); return false; },
+          onOpenProject: project => opened.push(project.id),
+          onResumeLastProject: () => resumed.push(true),
+        }));
+      });
+
+      assert.ok(container.querySelector('#home-create-audio'));
+      assert.ok(container.querySelector('#home-create-subtitles'));
+      assert.equal(container.querySelector('#home-create-translation'), null);
+      assert.equal(container.querySelector('#home-create-dubbing'), null);
+      await act(async () => { container.querySelector('#home-open-project-recent-project').dispatchEvent({ type: 'click', bubbles: true }); });
+      await act(async () => { container.querySelector('#home-resume-last-project').dispatchEvent({ type: 'click', bubbles: true }); });
+      await act(async () => { container.querySelector('#home-create-audio').dispatchEvent({ type: 'click', bubbles: true }); });
+      await act(async () => { container.querySelector('#home-create-subtitles').dispatchEvent({ type: 'click', bubbles: true }); });
+      await act(async () => { container.querySelector('#home-sample-english').dispatchEvent({ type: 'click', bubbles: true }); });
+
+      assert.deepEqual(selected, ['tts', 'subtitles']);
+      assert.deepEqual(opened, ['recent-project']);
+      assert.deepEqual(resumed, [true]);
+      assert.equal(samples.length, 1);
+      assert.match(samples[0], /Welcome to Voice Studio/);
+      assert.match(container.querySelector('.home-sample-feedback').textContent, /existing or recovering work is kept/i);
+    } finally {
+      await act(async () => { root.unmount(); });
+      dom.restore();
+    }
+  });
+});
+
+test('ProjectsWorkspace exposes recent-project state and a refresh action to Home', async () => {
+  const dom = createMountedTestDom();
+  const { act } = await import('react');
+  const { createRoot } = await import('react-dom/client');
+
+  await withViteSsr(async vite => {
+    const { StudioProvider } = await vite.ssrLoadModule('/src/presentation/StudioContext.jsx');
+    const { ProjectsWorkspace } = await vite.ssrLoadModule('/src/presentation/components/ProjectsWorkspace.jsx');
+    const recent = { id: '11111111-1111-4111-8111-111111111111', title: 'Recent project', type: 'tts' };
+    const repo = createMockProjectRepository([recent]);
+    const actionsRef = { current: null };
+    const stateUpdates = [];
+    const container = dom.doc.createElement('div');
+    dom.doc.body.appendChild(container);
+    const root = createRoot(container);
+
+    try {
+      await act(async () => {
+        root.render(React.createElement(
+          StudioProvider,
+          { services: { projectRepository: repo, logger: { debug() {}, warn() {}, error() {} } } },
+          React.createElement(ProjectsWorkspace, {
+            projectRepository: repo,
+            actionsRef,
+            onProjectsStateChange: state => stateUpdates.push(state),
+          })
+        ));
+      });
+
+      assert.equal(typeof actionsRef.current?.refresh, 'function');
+      assert.ok(stateUpdates.some(state => state.loaded && state.projects[0]?.id === recent.id));
+      await act(async () => { await actionsRef.current.refresh(); });
+      assert.ok(stateUpdates.at(-1).loaded);
+      assert.equal(stateUpdates.at(-1).projects[0].title, 'Recent project');
+    } finally {
+      await act(async () => { root.unmount(); });
+      dom.restore();
+    }
+  });
+});
+
+test('audio samples are rejected for saved, busy, non-empty, generated, or recoverable work', async () => {
+  await withViteSsr(async vite => {
+    const { canInsertSampleIntoDraft } = await vite.ssrLoadModule('/src/presentation/components/TextToSpeechWorkspace.jsx');
+    assert.equal(canInsertSampleIntoDraft(), true);
+    assert.equal(canInsertSampleIntoDraft({ script: 'Existing words' }), false);
+    assert.equal(canInsertSampleIntoDraft({ projectId: 'saved-project' }), false);
+    assert.equal(canInsertSampleIntoDraft({ busy: true }), false);
+    assert.equal(canInsertSampleIntoDraft({ hasRecoverableDraft: true }), false);
+    assert.equal(canInsertSampleIntoDraft({ hasOutput: true }), false);
+    assert.equal(canInsertSampleIntoDraft({ restorationReady: false }), false);
+    assert.equal(canInsertSampleIntoDraft({ segments: [{ takes: [{ id: 'take-1' }] }] }), false);
   });
 });

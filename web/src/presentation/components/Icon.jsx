@@ -13,6 +13,14 @@ const STROKE_STYLE = {
 };
 
 const ICON_PATHS = {
+  // Iconoir: home-simple
+  home: (
+    <g {...STROKE_STYLE}>
+      <path d="M3 10.5L12 3L21 10.5" />
+      <path d="M5.5 9V20H18.5V9" />
+      <path d="M9.5 20V14H14.5V20" />
+    </g>
+  ),
   // Iconoir: voice
   waveform: (
     <g {...STROKE_STYLE}>

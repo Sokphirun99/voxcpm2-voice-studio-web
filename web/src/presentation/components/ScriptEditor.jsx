@@ -5,10 +5,9 @@
 import React, { useState } from 'react';
 import { expandKhmerNumbers, hasConvertibleKhmerNumbers } from '../../domain/khmerText.js';
 import { MAX_SCRIPT_LENGTH } from '../../domain/presets.js';
+import { KHMER_SCRIPT_SAMPLE } from '../../domain/scriptSamples.js';
 import { Icon } from './Icon.jsx';
 import { SegmentEditor } from './SegmentEditor.jsx';
-
-const KHMER_EXAMPLE = 'សួស្តីអ្នកទាំងអស់គ្នា។ ថ្ងៃនេះយើងនឹងសាកល្បងបម្លែងអត្ថបទជាភាសាខ្មែរទៅជាសំឡេងដោយប្រើតួអង្គតែមួយគត់។';
 
 function EditorViewToggle({ segmentsCount, effectiveMode, onToggleMode }) {
   if (segmentsCount === 0) return null;
@@ -75,7 +74,7 @@ function EditorHeadingActions(props) {
         </button>
       )}
       <button type="button" className="button subtle-button" id="khmer-example"
-        onClick={() => onReplaceScript(KHMER_EXAMPLE)}>
+        onClick={() => onReplaceScript(KHMER_SCRIPT_SAMPLE)}>
         <Icon name="text_quote" />Khmer example
       </button>
     </div>

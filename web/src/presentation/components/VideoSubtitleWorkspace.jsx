@@ -1070,8 +1070,12 @@ export function VideoSubtitleWorkspace({
   const modelHints = resolveModelReadinessHints(health.models, state.options);
 
   useEffect(() => {
-    onStateChange?.({ busy, hasVideo: Boolean(state.videoFile || state.segments.length) });
-  }, [busy, state.videoFile, state.segments.length, onStateChange]);
+    onStateChange?.({
+      busy,
+      hasVideo: Boolean(state.videoFile || state.segments.length),
+      projectId: activeProjectId,
+    });
+  }, [busy, state.videoFile, state.segments.length, activeProjectId, onStateChange]);
 
   useEffect(() => {
     if (hidden || exportProjectOpen || terminologyOpen || (!ctrl.canUndo && !ctrl.canRedo)) return undefined;

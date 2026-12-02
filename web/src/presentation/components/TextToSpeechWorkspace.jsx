@@ -81,6 +81,23 @@ const INITIAL_OPTIONS = {
   verifyAudio: false,
 };
 
+/**
+ * Determines whether a sample can be inserted without replacing existing or recoverable work.
+ */
+export function canInsertSampleIntoDraft({
+  script = '',
+  projectId = '',
+  segments = [],
+  busy = false,
+  restorationReady = true,
+  hasRecoverableDraft = false,
+  hasOutput = false,
+} = {}) {
+  const hasGeneratedWork = segments.some(segment => Array.isArray(segment.takes) && segment.takes.length > 0);
+  return restorationReady && !busy && !hasRecoverableDraft && !hasOutput
+    && !String(script).trim() && !projectId && !hasGeneratedWork;
+}
+
 function isApplePlatform() {
   const uaPlatform = navigator.userAgentData?.platform;
   if (typeof uaPlatform === 'string') return /mac|iphone|ipad|ipod/i.test(uaPlatform);
@@ -985,8 +1002,8 @@ function useTextToSpeechWorkspace({ shared, hidden, actionsRef, externalScript: 
     setPlayingTakeId(null);
   }, []);
   useEffect(() => {
-    onTtsStateChange?.({ busy: synthesis.busy, hasScript, libraryOpen: libraryModal.open });
-  }, [synthesis.busy, hasScript, libraryModal.open, onTtsStateChange]);
+    onTtsStateChange?.({ busy: synthesis.busy, hasScript, libraryOpen: libraryModal.open, projectId });
+  }, [synthesis.busy, hasScript, libraryModal.open, projectId, onTtsStateChange]);
 
   const handleRestoreDraft = useCallback(snapshot => {
     projectIdRef.current = snapshot?.id || '';
@@ -1040,6 +1057,20 @@ function useTextToSpeechWorkspace({ shared, hidden, actionsRef, externalScript: 
   if (actionsRef) {
     actionsRef.current = {
       focusScript: () => scriptRef.current?.focus(),
+      insertSampleIfEmpty: text => {
+        const currentScript = scriptRef.current?.value ?? script;
+        if (!canInsertSampleIntoDraft({
+          script: currentScript,
+          projectId: projectIdRef.current,
+          segments,
+          busy: synthesis.busy,
+          restorationReady: projectsReady,
+          hasRecoverableDraft: recovery.showDraftBanner,
+          hasOutput: Boolean(synthesis.recording),
+        })) return false;
+        handleReplaceScript(text);
+        return true;
+      },
       cancelIfCharacter: id => { if (synthesis.activeCharacterId === id) synthesis.cancel(); },
       setStatus: synthesis.setStatus,
       closeLibrary: () => setLibraryModal({ open: false, openForm: false }),

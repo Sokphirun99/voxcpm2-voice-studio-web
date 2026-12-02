@@ -16,6 +16,7 @@ import { useGlobalTerminology } from '../hooks/useTerminology.js';
 import { useVoiceAnchors } from '../hooks/useVoiceAnchors.js';
 import { useVoiceLibrary } from '../hooks/useVoiceLibrary.js';
 import { BatchJobsWorkspace } from './BatchJobsWorkspace.jsx';
+import { HomeWorkspace } from './HomeWorkspace.jsx';
 import { Icon } from './Icon.jsx';
 import { OfflineReadinessBadge } from './OfflineReadinessBadge.jsx';
 import { ModelsSetupWorkspace } from './ModelsSetupWorkspace.jsx';
@@ -131,13 +132,16 @@ async function flushWorkspaceBeforeProjectSwitch(ttsRef, subtitlesRef) {
   if (saves.length > 0) await Promise.all(saves);
 }
 
-async function openWorkspaceProject({ project, repo, logger, ttsRef, subtitlesRef, setActiveWorkspace }) {
+async function openWorkspaceProject({ project, repo, logger, ttsRef, subtitlesRef, setActiveWorkspace, setLastActiveProjectId }) {
   if (!project) return;
   await flushWorkspaceBeforeProjectSwitch(ttsRef, subtitlesRef);
   const snapshot = await resolveProjectSnapshot(project, repo, logger);
   const type = snapshot?.type || (snapshot?.kind === 'subtitle' ? 'subtitles' : 'tts');
   const workspace = workspaceForProject(snapshot);
-  if (snapshot?.id) saveLastActiveProject({ projectId: snapshot.id, workspace: type, logger });
+  if (snapshot?.id) {
+    saveLastActiveProject({ projectId: snapshot.id, workspace: type, logger });
+    setLastActiveProjectId?.(snapshot.id);
+  }
   if (workspace === 'tts') {
     ttsRef.current?.loadProject?.(snapshot);
     setActiveWorkspace('tts');
@@ -159,36 +163,66 @@ async function openWorkspaceProject({ project, repo, logger, ttsRef, subtitlesRe
 export function Studio() {
   const ttsRef = useRef(null);
   const subtitlesRef = useRef(null);
+  const projectsRef = useRef(null);
   const [speechWorkflowRun, setSpeechWorkflowRun] = useState(null);
   const [activeWorkspace, setActiveWorkspace] = useState(DEFAULT_WORKSPACE_ID);
   const [sidebarOpen, setSidebarOpen] = useState(() => !globalThis.matchMedia?.('(max-width: 1024px)').matches);
   const [externalScript, setExternalScript] = useState('');
-  const [ttsState, setTtsState] = useState({ busy: false, hasScript: false, libraryOpen: false });
-  const [subtitleState, setSubtitleState] = useState({ busy: false, hasVideo: false });
+  const [ttsState, setTtsState] = useState({ busy: false, hasScript: false, libraryOpen: false, projectId: '' });
+  const [subtitleState, setSubtitleState] = useState({ busy: false, hasVideo: false, projectId: '' });
+  const [recentProjectsState, setRecentProjectsState] = useState({
+    projects: [], loading: true, loaded: false, error: null,
+  });
   const notifications = useNotifications();
   const services = useStudioServices();
+  const [lastActiveProjectId, setLastActiveProjectId] = useState(
+    () => getLastActiveProject({ logger: services?.logger })?.projectId || ''
+  );
   const globalTerminology = useGlobalTerminology({
     terminologyRepository: services?.terminologyRepository,
     glossaryRepository: services?.glossaryRepository,
     logger: services?.logger,
   });
   const handleTtsStateChange = useCallback(next => {
-    setTtsState(prev => (prev.busy === next.busy && prev.hasScript === next.hasScript && prev.libraryOpen === next.libraryOpen ? prev : next));
+    setTtsState(prev => (
+      prev.busy === next.busy && prev.hasScript === next.hasScript
+      && prev.libraryOpen === next.libraryOpen && prev.projectId === next.projectId
+        ? prev
+        : next
+    ));
+    if (next.projectId) setLastActiveProjectId(next.projectId);
   }, []);
   const handleSubtitleStateChange = useCallback(next => {
-    setSubtitleState(prev => (prev.busy === next.busy && prev.hasVideo === next.hasVideo ? prev : next));
+    setSubtitleState(prev => (
+      prev.busy === next.busy && prev.hasVideo === next.hasVideo && prev.projectId === next.projectId
+        ? prev
+        : next
+    ));
+    if (next.projectId) setLastActiveProjectId(next.projectId);
+  }, []);
+  const handleProjectsStateChange = useCallback(next => {
+    setRecentProjectsState(prev => (
+      prev.projects === next.projects && prev.loading === next.loading
+      && prev.loaded === next.loaded && prev.error === next.error
+        ? prev
+        : next
+    ));
   }, []);
   const handleSendToTts = useCallback(script => {
     setExternalScript(script);
     selectWorkspace('tts', setActiveWorkspace, ttsRef);
   }, []);
   const handleOpenProject = useCallback(project => {
-    void openWorkspaceProject({ project, repo: services?.projectRepository, logger: services?.logger, ttsRef, subtitlesRef, setActiveWorkspace });
+    void openWorkspaceProject({
+      project, repo: services?.projectRepository, logger: services?.logger,
+      ttsRef, subtitlesRef, setActiveWorkspace, setLastActiveProjectId,
+    });
   }, [services, setActiveWorkspace]);
   const handleDeleteProject = useCallback(deletedId => {
     if (!deletedId) return;
     if (getLastActiveProject({ logger: services?.logger })?.projectId === deletedId) {
       clearLastActiveProject({ logger: services?.logger });
+      setLastActiveProjectId('');
     }
     ttsRef.current?.detachDeletedProject?.(deletedId);
     subtitlesRef.current?.detachDeletedProject?.(deletedId);
@@ -201,12 +235,32 @@ export function Studio() {
         notifications.notify({ kind: 'error', title: 'Project not found', message: 'This batch job project was deleted or is unavailable.' });
         return;
       }
-      await openWorkspaceProject({ project, repo: services.projectRepository, logger: services.logger, ttsRef, subtitlesRef, setActiveWorkspace });
+      await openWorkspaceProject({
+        project, repo: services.projectRepository, logger: services.logger,
+        ttsRef, subtitlesRef, setActiveWorkspace, setLastActiveProjectId,
+      });
     } catch (err) {
       services?.logger?.error?.('Studio.handleOpenProjectById', err, { projectId });
       notifications.notify({ kind: 'error', title: 'Could not open project', message: err?.message || 'Project failed to load.' });
     }
   }, [services, setActiveWorkspace, notifications]);
+  const handleResumeLastProject = useCallback(async () => {
+    if (!lastActiveProjectId || !services?.projectRepository) return;
+    try {
+      const project = await services.projectRepository.getProject(lastActiveProjectId);
+      if (!project) {
+        notifications.notify({ kind: 'error', title: 'Project not found', message: 'Your last project is unavailable right now. Check Projects or try again when storage is available.' });
+        return;
+      }
+      await openWorkspaceProject({
+        project, repo: services.projectRepository, logger: services.logger,
+        ttsRef, subtitlesRef, setActiveWorkspace, setLastActiveProjectId,
+      });
+    } catch (err) {
+      services?.logger?.error?.('Studio.handleResumeLastProject', err, { projectId: lastActiveProjectId });
+      notifications.notify({ kind: 'error', title: 'Could not open project', message: err?.message || 'Project failed to load.' });
+    }
+  }, [lastActiveProjectId, services, setActiveWorkspace, notifications]);
   const syncProjectFromJob = useCallback(async job => {
     if (!job) return;
     if (job.type === 'subtitle_voiceover') {
@@ -233,6 +287,19 @@ export function Studio() {
   const handleSelectModels = useCallback(() => {
     selectWorkspace('models', setActiveWorkspace, ttsRef);
   }, []);
+  const handleWorkspaceSelection = useCallback(id => {
+    if (!isWorkspaceId(id)) return;
+    selectWorkspace(id, setActiveWorkspace, ttsRef);
+    if (id === 'home' && activeWorkspace !== 'home') {
+      void flushWorkspaceBeforeProjectSwitch(ttsRef, subtitlesRef)
+        .then(() => projectsRef.current?.refresh?.())
+        .catch(error => services?.logger?.error?.('Studio.refreshHomeProjects', error));
+    }
+    if (globalThis.matchMedia?.('(max-width: 1024px)').matches) {
+      setSidebarOpen(false);
+      if (id !== 'tts') globalThis.document?.getElementById?.('sidebar-toggle')?.focus();
+    }
+  }, [activeWorkspace, services]);
   const catalog = useSharedCharacterCatalog({
     ttsRef,
     onNotify: notifications.notify,
@@ -272,13 +339,7 @@ export function Studio() {
       <Sidebar
         activeWorkspace={activeWorkspace}
         workspaces={DEFAULT_WORKSPACES}
-         onSelectWorkspace={id => {
-           selectWorkspace(id, setActiveWorkspace, ttsRef);
-           if (globalThis.matchMedia?.('(max-width: 1024px)').matches) {
-             setSidebarOpen(false);
-             if (id !== 'tts') globalThis.document?.getElementById?.('sidebar-toggle')?.focus();
-           }
-         }}
+        onSelectWorkspace={handleWorkspaceSelection}
          jobsBadgeCount={productionJobs.badgeCount}
          onClose={() => {
            setSidebarOpen(false);
@@ -319,6 +380,26 @@ export function Studio() {
         </div>
       </header>
       <main className="studio-workspace">
+        <HomeWorkspace
+          hidden={activeWorkspace !== 'home'}
+          projects={recentProjectsState.projects}
+          projectsLoaded={recentProjectsState.loaded}
+          projectsLoading={recentProjectsState.loading}
+          projectsError={recentProjectsState.error}
+          lastActiveProjectId={lastActiveProjectId}
+          readiness={offlineReadiness}
+          onCreateAudio={() => handleWorkspaceSelection('tts')}
+          onCreateSubtitles={() => handleWorkspaceSelection('subtitles')}
+          onInsertSample={text => {
+            const inserted = ttsRef.current?.insertSampleIfEmpty?.(text) || false;
+            if (inserted) handleWorkspaceSelection('tts');
+            return inserted;
+          }}
+          onOpenProject={handleOpenProject}
+          onResumeLastProject={handleResumeLastProject}
+          onOpenProjects={() => handleWorkspaceSelection('projects')}
+          onSelectModels={handleSelectModels}
+        />
         <ProjectsWorkspace
           hidden={activeWorkspace !== 'projects'}
           onOpenProject={handleOpenProject}
@@ -326,6 +407,8 @@ export function Studio() {
           onNotify={notifications.notify}
           projectRepository={services?.projectRepository}
           globalTerminology={globalTerminology}
+          actionsRef={projectsRef}
+          onProjectsStateChange={handleProjectsStateChange}
         />
         <TextToSpeechWorkspace shared={sharedTts} notices={ttsNotices} hidden={activeWorkspace !== 'tts'} actionsRef={ttsRef}
           externalScript={externalScript} onConsumeExternalScript={handleConsumeExternalScript} />

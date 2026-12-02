@@ -4,12 +4,14 @@
  */
 
 export const WORKSPACE_GROUPS = Object.freeze([
+  { id: 'start', label: 'Start' },
   { id: 'create', label: 'Create' },
   { id: 'library', label: 'Library' },
   { id: 'system', label: 'System' },
 ]);
 
 export const WORKSPACES = Object.freeze([
+  { id: 'home', label: 'Home', icon: 'home', group: 'start' },
   { id: 'tts', label: 'Text to speech', icon: 'square_pencil', group: 'create' },
   { id: 'subtitles', label: 'Video to subtitle', icon: 'subtitles', group: 'create' },
   { id: 'projects', label: 'Projects', icon: 'folder', group: 'library' },
@@ -17,7 +19,7 @@ export const WORKSPACES = Object.freeze([
   { id: 'models', label: 'Models & Setup', icon: 'cpu', group: 'system' },
 ]);
 
-export const DEFAULT_WORKSPACE_ID = 'projects';
+export const DEFAULT_WORKSPACE_ID = 'home';
 
 export function isWorkspaceId(id) {
   return WORKSPACES.some(workspace => workspace.id === id);

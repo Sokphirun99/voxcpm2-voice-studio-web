@@ -117,20 +117,29 @@ export async function fetchProjectList({ repo, filterType, searchQuery, currentI
 function useProjectListState({ repo, filterType, searchQuery, logger, initialProjects = [] }) {
   const [projects, setProjects] = useState(initialProjects);
   const [loading, setLoading] = useState(false);
+  const [loaded, setLoaded] = useState(false);
   const [error, setError] = useState(null);
   const requestIdRef = useRef(0);
 
   const loadProjects = useCallback(async () => {
-    if (!repo) { setProjects([]); return; }
+    if (!repo) {
+      setProjects([]);
+      setLoading(false);
+      setLoaded(true);
+      return;
+    }
     const currentId = ++requestIdRef.current;
     setLoading(true);
     setError(null);
     await fetchProjectList({ repo, filterType, searchQuery, currentId, requestIdRef, setProjects, setError, logger });
-    if (currentId === requestIdRef.current) setLoading(false);
+    if (currentId === requestIdRef.current) {
+      setLoaded(true);
+      setLoading(false);
+    }
   }, [repo, filterType, searchQuery, logger]);
 
   useEffect(() => { void loadProjects(); }, [loadProjects]);
-  return { projects, loading, error, setError, loadProjects };
+  return { projects, loading, loaded, error, setError, loadProjects };
 }
 
 async function persistNewProject(repo, trimmed, type) {
@@ -285,7 +294,7 @@ function useProjectModalState(setError) {
 
 function buildProjectsController({ list, modals, actions, busy, filterState }) {
   return {
-    projects: list.projects, loading: list.loading, busy, error: list.error,
+    projects: list.projects, loading: list.loading, loaded: list.loaded, busy, error: list.error,
     filterType: filterState.filterType, searchQuery: filterState.searchQuery,
     createModalOpen: modals.createModalOpen, renameTarget: modals.renameTarget, deleteTarget: modals.deleteTarget,
     setFilterType: filterState.setFilterType, setSearchQuery: filterState.setSearchQuery,
