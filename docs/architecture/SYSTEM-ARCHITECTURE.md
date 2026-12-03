@@ -55,6 +55,7 @@ flowchart TD
 | Screen/workspace selection and opened project transitions | `Studio` plus `projectTransitions.js` | In-memory UI; project snapshots use repositories |
 | TTS editor state, voice profile selection, takes | Existing TTS workspace hooks/components | Project repository and audio asset repository |
 | Subtitle cues, translations, speaker labels, timing, source `File`/URL, options, export history | `useVideoSubtitles` | In-memory authoritative state; saved project via `projectRepository`; source bytes via `assetRepository` |
+| Subtitle playhead time and active cue | Zustand playback store owned by `useVideoSubtitles` | One in-memory store per mounted subtitle workspace. Playback position resets when loading a project, clearing the workspace, or replacing source media. |
 | Subtitle editing history | Subtitle editing hook and pure history helpers | In-memory undo/redo; included in project state where applicable |
 | Ordinary crash/autosave draft | `useProjectAutosave` / `projectRecoveryStorage` | Browser local storage; cleared after a successful ordinary save |
 | Preserved unresolved conflict versions | `projectRecoveryStorage` conflict slots | Separate browser local-storage keys; ordinary saves/clears do not delete them |

@@ -17,7 +17,8 @@
     "@fontsource-variable/noto-sans-khmer": "5.3.0",
     "loading-dev": "0.3.8",
     "react": "19.3.1",
-    "react-dom": "19.3.1"
+    "react-dom": "19.3.1",
+    "zustand": "5.1.0"
   },
   "devDependencies": {
     "vite": "8.3.8"

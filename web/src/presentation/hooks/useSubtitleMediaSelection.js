@@ -24,9 +24,8 @@ export function useSubtitleMediaSelection({
   invalidatePendingUpload,
   prepareMediaReplacement,
   setBusyMeta,
-  setActiveSegmentId,
+  setPlaybackPosition,
   setTtsSpeakerId,
-  setCurrentTime,
   setMediaDuration,
   onNotify,
 }) {
@@ -155,9 +154,8 @@ export function useSubtitleMediaSelection({
     const nextUrl = typeof URL !== 'undefined' ? URL.createObjectURL(file) : '';
     const audioOnly = isAudioOnlyFile(file);
     setBusyMeta(null);
-    setActiveSegmentId('');
+    setPlaybackPosition(0, '');
     setTtsSpeakerId('');
-    setCurrentTime(0);
     setMediaDuration(0);
     setState(prev => {
       return {
@@ -213,8 +211,8 @@ export function useSubtitleMediaSelection({
     return { accepted: true, relinked: relinkSourceMedia, preservedWork: keepExistingWork };
   }, [
     stateRef, setState, sourceMediaEpochRef, abortRef, invalidatePendingUpload,
-    prepareMediaReplacement, setBusyMeta, setActiveSegmentId, setTtsSpeakerId,
-    setCurrentTime, setMediaDuration, onNotify,
+    prepareMediaReplacement, setBusyMeta, setPlaybackPosition, setTtsSpeakerId,
+    setMediaDuration, onNotify,
   ]);
   return selectVideoFile;
 }

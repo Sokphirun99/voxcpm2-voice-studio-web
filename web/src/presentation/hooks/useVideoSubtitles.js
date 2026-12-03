@@ -3,7 +3,9 @@
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useStore } from 'zustand';
 import { createMediaSubtitleGateway } from '../../data/mediaSubtitleGateway.js';
+import { createSubtitlePlaybackStore } from '../subtitles/subtitlePlaybackStore.js';
 import {
   DEFAULT_ENGLISH_TARGET,
   DEFAULT_KHMER_TARGET,
@@ -279,9 +281,11 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
   const videoRef = useRef(null);
   const abortRef = useRef(null);
   const [busyMeta, setBusyMeta] = useState(null);
-  const [activeSegmentId, setActiveSegmentId] = useState('');
+  const [playbackStore] = useState(createSubtitlePlaybackStore);
+  const activeSegmentId = useStore(playbackStore, state => state.activeSegmentId);
+  const currentTime = useStore(playbackStore, state => state.currentTime);
+  const { setPlaybackPosition, setActiveSegmentId } = playbackStore.getState();
   const [ttsSpeakerId, setTtsSpeakerId] = useState('');
-  const [currentTime, setCurrentTime] = useState(0);
   const [mediaDuration, setMediaDuration] = useState(0);
   const [transcriptEpoch, setTranscriptEpoch] = useState(0);
   const bumpTranscriptEpoch = useCallback(() => setTranscriptEpoch(n => n + 1), []);
@@ -394,7 +398,7 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
   const selectVideoFile = useSubtitleMediaSelection({
     stateRef, setState, sourceMediaEpochRef, abortRef, invalidatePendingUpload,
     prepareMediaReplacement: sourceMediaPersistence.prepareMediaReplacement,
-    setBusyMeta, setActiveSegmentId, setTtsSpeakerId, setCurrentTime, setMediaDuration, onNotify,
+    setBusyMeta, setPlaybackPosition, setTtsSpeakerId, setMediaDuration, onNotify,
   });
 
   const importSubtitleFile = useCallback(async file => {
@@ -441,7 +445,7 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
       onNotify?.({ kind: 'error', title: 'Subtitle import failed', message });
       return false;
     }
-  }, [onNotify, services, bumpTranscriptEpoch]);
+  }, [onNotify, services, bumpTranscriptEpoch, setActiveSegmentId]);
 
   const clearWorkspace = useCallback(() => {
     sourceMediaEpochRef.current += 1;
@@ -450,9 +454,8 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
     abortRef.current = null;
     controller?.abort();
     setBusyMeta(null);
-    setActiveSegmentId('');
+    setPlaybackPosition(0, '');
     setTtsSpeakerId('');
-    setCurrentTime(0);
     setMediaDuration(0);
     bumpTranscriptEpoch();
     setState(prev => ({
@@ -485,7 +488,7 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
       options: { ...prev.options, spillApprovals: DEFAULT_OPTIONS.spillApprovals },
       status: { message: '', error: false },
     }));
-  }, [bumpTranscriptEpoch, invalidatePendingUpload]);
+  }, [bumpTranscriptEpoch, invalidatePendingUpload, setPlaybackPosition]);
 
   const updateOption = useCallback((key, value) => {
     setState(prev => {
@@ -537,20 +540,18 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
       el.currentTime = safeSec;
       void el.play?.().catch(err => services?.logger?.debug?.('useVideoSubtitles.seekToSegment', err?.message || 'Playback skipped'));
     }
-    setCurrentTime(safeSec);
     const targetId = segmentId || findActiveSegmentId(state.segments, safeSec);
-    if (targetId) setActiveSegmentId(targetId);
-  }, [services, state.segments]);
+    setPlaybackPosition(safeSec, targetId || undefined);
+  }, [services, state.segments, setPlaybackPosition]);
 
   const seekToTime = useCallback(seconds => {
     const el = videoRef.current;
     if (!Number.isFinite(seconds)) return;
     const safeSec = Math.max(0, seconds);
     if (el) el.currentTime = safeSec;
-    setCurrentTime(safeSec);
     const nextId = findActiveSegmentId(state.segments, safeSec);
-    setActiveSegmentId(prev => (prev === nextId ? prev : nextId));
-  }, [state.segments]);
+    setPlaybackPosition(safeSec, nextId);
+  }, [state.segments, setPlaybackPosition]);
 
   const handleVideoMetadata = useCallback(videoEl => {
     const width = Number(videoEl?.videoWidth) || 0;
@@ -563,12 +564,11 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
 
   const handleVideoTimeUpdate = useCallback((currTime, dur) => {
     if (Number.isFinite(currTime)) {
-      setCurrentTime(currTime);
       const nextId = findActiveSegmentId(state.segments, currTime);
-      setActiveSegmentId(prev => (prev === nextId ? prev : nextId));
+      setPlaybackPosition(currTime, nextId);
     }
     if (Number.isFinite(dur) && dur > 0) setMediaDuration(dur);
-  }, [state.segments]);
+  }, [state.segments, setPlaybackPosition]);
 
   const recordExportHistory = useCallback((presetId, spec = {}) => {
     setState(prev => ({
@@ -832,8 +832,7 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
     abortRef.current = null;
     activeTask?.abort();
     setBusyMeta(null);
-    setActiveSegmentId('');
-    setCurrentTime(0);
+    setPlaybackPosition(0, '');
     setMediaDuration(Number.isFinite(snapshotDuration) && snapshotDuration > 0 ? snapshotDuration : 0);
     bumpTranscriptEpoch();
     const nextState = {
@@ -883,7 +882,7 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
     if (sourceAssetId) {
       void hydrateSourceMediaAsset({ projectId, assetId: sourceAssetId, epoch, snapshot });
     }
-  }, [bumpTranscriptEpoch, hydrateSourceMediaAsset, invalidatePendingUpload]);
+  }, [bumpTranscriptEpoch, hydrateSourceMediaAsset, invalidatePendingUpload, setPlaybackPosition]);
 
   const applyExternalProjectUpdate = useCallback(snapshot => {
     if (!snapshot) return;
