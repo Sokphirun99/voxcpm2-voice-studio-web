@@ -28,7 +28,7 @@ flowchart LR
   Data --> Engine[VoxCPM Gradio API<br/>speech synthesis]
 ```
 
-The root workspace rules keep `engine/` as an untouched upstream clone. The React application calls the existing local services through the configured data adapters; this follow-up adds no service, endpoint, package, or deployment dependency.
+The root workspace rules keep `engine/` as an untouched upstream clone. The React application calls the existing local services through the configured data adapters. A later Zustand 5.1.0 pilot adds a per-workspace subtitle playback store without changing service endpoints or project persistence.
 
 ## Frontend boundaries
 
@@ -60,7 +60,7 @@ sequenceDiagram
 ```
 
 - `Studio` fetches project details before activating a project, and serializes overlapping open requests so a stale response cannot replace a newer selection.
-- `useVideoSubtitles` remains the single subtitle/translation controller. It owns the in-memory media `File`, cues, source-asset association, and guards asynchronous work with project/media epochs.
+- `useVideoSubtitles` remains the subtitle/translation controller and owns cues, the in-memory media `File`, source-asset association, and asynchronous project/media guards. Its scoped Zustand store owns only playhead time and active cue selection.
 - `useSubtitleSourceMediaPersistence` owns the reusable upload/deduplication, persistence-status and save-before-transition lifecycle; `useVideoSubtitles` delegates to it while retaining workspace state ownership.
 - `useProjectAutosave` owns dirty tracking, revision-aware persistence, flushes, and local recovery drafts. A 409 conflict blocks further saves until the user chooses a resolution.
 - `useProjectConflictResolution` owns the shared conflict actions used by the TTS and subtitle workspaces. It delegates snapshot construction, repositories, and workspace-specific application to the existing owners.

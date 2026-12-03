@@ -35,6 +35,10 @@ The resolution code never treats local drafts as remote authority and does not m
 
 The exact metric method, source-wide counts, dependency edges, complexity hotspots, and residual debt are in [ARCHITECTURE-AUDIT.md](ARCHITECTURE-AUDIT.md). System boundaries and ownership are in [SYSTEM-ARCHITECTURE.md](SYSTEM-ARCHITECTURE.md); maintainable extension rules are in [CODE-QUALITY-STANDARDS.md](CODE-QUALITY-STANDARDS.md).
 
+### Follow-up after Phase 06.2
+
+Zustand 5.1.0 now owns subtitle playback time and active cue selection in a store scoped to each mounted subtitle workspace. Subtitle content remains owned by `useVideoSubtitles`; persisted projects and recovery continue through existing repositories and hooks. The follow-up passed all 740 JavaScript tests, lint, the architecture check, and the production build. The architecture audit addendum records the updated source graph and notes that its detailed function metrics are the earlier Phase 06.2 snapshot.
+
 ## Algorithm review and measurements
 
 - Overlap timing is computed over sorted interval descriptors and returns pairs in original cue order. Touching endpoints remain non-overlapping. Millisecond rounding and existing timing validation rules remain intact.

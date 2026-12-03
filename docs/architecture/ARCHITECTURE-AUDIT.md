@@ -1,14 +1,14 @@
 # Voice Studio architecture audit
 
 **Audit date:** 2026-12-03  
-**Comparison:** reviewed commit `eaa2e75` to the current `stage-phirun` working tree  
+**Comparison:** reviewed commit `eaa2e75` to the Phase 06.2 acceptance tree. A later Zustand playback pilot is recorded in the addendum below.
 **Scope:** JavaScript/JSX modules under `web/src/`; service and browser behavior is described separately where relevant.
 
 This audit records measured structure, dependency direction, state ownership, asynchronous risks, and algorithm review. It supplements the architecture overview and the two accepted ADRs; it does not replace them.
 
 ## Measurement method
 
-The source metric pass parsed `.js`, `.jsx`, and `.mjs` files with `@babel/parser` 7.26.7 on Node 26.12.1. The parser was resolved from the machine-level Node modules, not added to `web/package.json` or its lockfile. The one-off report script was not committed, so these are reproducible only by applying the method below with the same parser version.
+The source metric pass parsed `.js`, `.jsx`, and `.mjs` files with `@babel/parser` 7.26.7 on Node 26.12.1. At Phase 06.2, the parser was resolved from the machine-level Node modules and was not added to `web/package.json` or its lockfile. The one-off report script was not committed, so these are reproducible only by applying the method below with the same parser version.
 
 - **File lines:** physical source lines, excluding a terminal newline.
 - **Function length:** inclusive AST start/end line count for function declarations, expressions, arrow functions, object methods, and class methods. Nested functions are counted independently; their lines are also part of the enclosing function's span.
@@ -109,7 +109,7 @@ The check is intentionally small and dependency-free. It inspects JavaScript/JSX
 
 ## Business logic, state ownership, and asynchronous lifecycle
 
-- **Single subtitle owner:** `useVideoSubtitles` remains the authoritative owner for subtitle cues, media file/URL, language/options, export history, busy state, and the project snapshot. `useSubtitleEditing`, `useSubtitleAsyncActions`, and `useSubtitleMediaSelection` coordinate focused operations through injected state/ref operations; they do not create parallel subtitle stores. `SubtitleSettingsForm` is controlled by that owner.
+- **Subtitle content owner:** `useVideoSubtitles` remains authoritative for subtitle cues, media file/URL, language/options, export history, busy state, and the project snapshot. A scoped Zustand store owns only playback time and active cue selection for its mounted workspace. `useSubtitleEditing`, `useSubtitleAsyncActions`, and `useSubtitleMediaSelection` coordinate content operations through injected state/ref operations. `SubtitleSettingsForm` remains controlled by the content owner.
 - **Project lifecycle:** `Studio` owns screen composition. Shared project open/new/duplicate transition procedures live in `projectTransitions.js`; repositories remain the source of persisted project data. TTS retains its existing owner and only consumes the shared conflict busy flag.
 - **Conflict recovery:** ordinary autosave drafts and preserved conflict drafts use different keys. The original/local conflict slot and the local snapshot kept while loading the remote latest revision are separate from ordinary draft cleanup. Loading latest requires an authoritative repository result with the expected project ID and a valid server revision. Change-version checks prevent an asynchronous copy/load operation from clearing edits made while it is pending.
 - **Media selection:** candidate fingerprinting and source-preservation awaits are guarded by both selection and source-media epochs and the current file identity. A stale selection does not commit. Replacing media aborts an active request and invalidates pending upload work. Object URLs are revoked on replacement, clear, and unmount.
@@ -164,3 +164,7 @@ These results justify removing the quadratic overlap search and repeated ID scan
 - The production bundle still emits Vite's existing large-chunk advisory; bundle splitting was outside this safety-focused change.
 
 Related records: [system architecture](SYSTEM-ARCHITECTURE.md), [quality standards](CODE-QUALITY-STANDARDS.md), [refactoring report](REFACTORING-REPORT.md), [ADR-0001](ADR-0001-project-revision-conflicts.md), and [ADR-0002](ADR-0002-source-media-identity.md).
+
+## Post-acceptance addendum: Zustand playback pilot
+
+The scoped Zustand pilot adds `presentation/subtitles/subtitlePlaybackStore.js` and pins `zustand` 5.1.0 in the web package manifest and lockfile. The store is created per mounted subtitle workspace and owns `currentTime` and `activeSegmentId`; project content, autosave, conflict recovery, and durable assets retain their existing owners. `npm run check:architecture` now reports 129 source modules and 395 relative module edges with no detected static cycles or forbidden layer imports. The Phase 06.2 file/function and complexity tables above remain the measured snapshot from before this pilot. The 740-test JavaScript suite, lint, architecture check, and production build passed after the integration.
