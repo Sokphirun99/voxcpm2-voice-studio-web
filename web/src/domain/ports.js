@@ -34,9 +34,9 @@
  * @property {(query?: { limit?: number, offset?: number, type?: string, kind?: string, status?: string, search?: string, includeDeleted?: boolean }) => Promise<{ items: Array<object>, total: number, limit: number, offset: number, hasMore: boolean }>} listProjects
  * @property {(id: string, options?: { includeDeleted?: boolean }) => Promise<object|null>} getProject
  * @property {() => Promise<Array<object>>} loadProjectReferenceInventory - Strict complete inventory; must not use offline fallback.
- * @property {(project: object, options?: { expectedRevision?: number }) => Promise<{ project: object, isCreated: boolean }>} saveProject
+ * @property {(project: object, options?: { expectedRevision?: number, requireAuthoritative?: boolean }) => Promise<{ project: object, isCreated: boolean }>} saveProject
  * @property {(id: string, options?: { expectedRevision?: number }) => Promise<{ deleted: boolean, id: string }>} deleteProject
- * @property {(project: object) => Promise<{ project: object, isCreated: boolean }>} [createProject]
+ * @property {(project: object, options?: { requireAuthoritative?: boolean }) => Promise<{ project: object, isCreated: boolean }>} [createProject]
  * @property {(id: string, options?: { title?: string, name?: string }) => Promise<{ project: object }>} [duplicateProject]
  * @property {(id: string, options?: { expectedRevision?: number }) => Promise<{ project: object, restored?: boolean }>} [restoreProject]
  */

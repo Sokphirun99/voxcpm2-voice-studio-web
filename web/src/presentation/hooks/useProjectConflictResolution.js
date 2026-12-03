@@ -3,7 +3,7 @@
  */
 
 import { useCallback, useRef, useState } from 'react';
-import { clearProjectDraft, saveProjectDraft } from '../../data/projectRecoveryStorage.js';
+import { saveProjectDraft } from '../../data/projectRecoveryStorage.js';
 
 function createForkSnapshot(snapshot) {
   const fork = {
@@ -80,30 +80,18 @@ export function useProjectConflictResolution({
         throw new Error('Project storage is unavailable; local changes remain in this editor.');
       }
       const result = typeof create === 'function'
-        ? await create(snapshot)
-        : await save(snapshot);
+        ? await create(snapshot, { requireAuthoritative: true })
+        : await save(snapshot, { requireAuthoritative: true });
       const saved = result?.project || result;
-      if (!saved?.id) {
+      if (!saved?.id || saved.id === previousProjectId || saved.localOnly === true
+        || !Number.isSafeInteger(saved.revision) || saved.revision < 1) {
         throw new Error('Project storage did not confirm the new copy. Local changes remain in this editor.');
       }
       if (didEditorChange(autosave, editorVersion)) {
         throw new Error('The copy was saved, but the editor changed while storage was responding. Your latest edits remain here with the conflict still open.');
       }
 
-      clearProjectDraft({
-        projectId: previousProjectId,
-        workspace,
-        storage,
-        logger,
-      });
-      clearProjectDraft({
-        projectId: previousProjectId,
-        workspace,
-        conflict: true,
-        storage,
-        logger,
-      });
-      autosave.resetProject?.(saved.id, saved.revision || 1);
+      autosave.resetProject?.(saved.id, saved.revision);
       onSaveAsNew?.(saved, snapshot);
       return true;
     } catch (error) {
@@ -122,8 +110,6 @@ export function useProjectConflictResolution({
     onSaveAsNew,
     prepareSnapshotForNewProject,
     projectRepository,
-    storage,
-    workspace,
   ]);
 
   const loadLatestProject = useCallback(async () => {
@@ -156,9 +142,10 @@ export function useProjectConflictResolution({
         storage,
         logger,
         conflictSlot: 'latest',
+        requireDurable: true,
       });
       if (!draft) {
-        throw new Error('Local changes could not be stored for recovery. The latest project was not loaded.');
+        throw new Error('Local changes could not be stored in durable recovery storage. The latest project was not loaded.');
       }
 
       autosave.resetProject?.(latest.id, latestRevision);

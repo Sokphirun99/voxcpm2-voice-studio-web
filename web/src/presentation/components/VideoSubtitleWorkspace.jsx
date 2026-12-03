@@ -30,7 +30,7 @@ import { useTerminology } from '../hooks/useTerminology.js';
 import { useVideoSubtitles } from '../hooks/useVideoSubtitles.js';
 import { Icon } from './Icon.jsx';
 import { SubtitleSettingsForm } from './SubtitleSettingsForm.jsx';
-import { DraftRecoveryBanner } from './DraftRecoveryBanner.jsx';
+import { ProjectDraftRecoveryBanners } from './DraftRecoveryBanner.jsx';
 import { DubbingWorkflowGuide } from './DubbingWorkflowGuide.jsx';
 import { ExportProjectModal } from './ExportProjectModal.jsx';
 import { MissingAssetBanner } from './MissingAssetBanner.jsx';
@@ -1229,14 +1229,7 @@ export function VideoSubtitleWorkspace({
             </div>
           </section>
         )}
-        <DraftRecoveryBanner
-          visible={ctrl.recovery?.showDraftBanner}
-          timestamp={ctrl.recovery?.recoveredDraft?.timestamp}
-          conflict={Boolean(ctrl.recovery?.recoveredDraft?.conflict)}
-          onRestore={ctrl.recovery?.restoreDraft}
-          onDiscard={ctrl.recovery?.discardDraft}
-          workspace="subtitles"
-        />
+        <ProjectDraftRecoveryBanners recovery={ctrl.recovery} workspace="subtitles" />
         <MissingAssetBanner
           visible={ctrl.recovery?.showMissingAssetBanner}
           missingAssets={ctrl.recovery?.missingAssets}

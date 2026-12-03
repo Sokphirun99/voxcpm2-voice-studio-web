@@ -1022,9 +1022,8 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
   autosaveRef.current = autosave;
 
   const handleRestoreDraft = useCallback(snapshot => {
-    autosave.resetProject(snapshot?.id || '', snapshot?.revision || 1);
+    autosave.resetProject(snapshot?.id || '', snapshot?.revision || 1, { saveAfterRestore: true });
     loadProjectFromSnapshot(snapshot);
-    autosave.markDirty();
   }, [autosave, loadProjectFromSnapshot]);
 
   const currentProjectSnapshot = useMemo(() => ({

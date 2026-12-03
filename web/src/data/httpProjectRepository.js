@@ -425,7 +425,16 @@ function createProjectOffline(ctx, normalized, localMap) {
   return saveProjectOfflineFallback(ctx, normalized, true);
 }
 
-async function createProjectInRepo(ctx, project) {
+function readConfirmedWrite(response, normalized, options) {
+  const project = response?.data?.project;
+  if (options.requireAuthoritative && (project?.id !== normalized.id
+    || !Number.isSafeInteger(project?.revision) || project.revision < 1)) {
+    throw new Error('Project storage did not confirm the saved project and its revision.');
+  }
+  return { ...(project || normalized), localOnly: false };
+}
+
+async function createProjectInRepo(ctx, project, options = {}) {
   if (!project || typeof project !== 'object' || Array.isArray(project)) {
     throw new ValidationError('Project snapshot is required.', 'project', 'INVALID_PROJECT_RECORD');
   }
@@ -435,12 +444,12 @@ async function createProjectInRepo(ctx, project) {
   const url = buildStorageApiUrl(ctx.baseUrl, '/projects');
   try {
     const res = await requestStorageJson({ fetchImpl: ctx.fetchImpl, url, options: { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(normalized) } });
-    const saved = { ...(res?.data?.project || normalized), localOnly: false };
+    const saved = readConfirmedWrite(res, normalized, options);
     cacheProjectLocally(ctx, saved);
     return { project: saved, isCreated: true };
   } catch (error) {
     handleProjectConflictError(error);
-    if (!(error instanceof StorageUnavailableError)) throw error;
+    if (options.requireAuthoritative || !(error instanceof StorageUnavailableError)) throw error;
     return createProjectOffline(ctx, normalized, localMap);
   }
 }
@@ -483,12 +492,12 @@ async function saveProjectToRepo(ctx, projectOrId, snapshotOrOptions = {}, maybe
   const headers = buildRevisionHeaders(options, { 'content-type': 'application/json' });
   try {
     const res = await requestStorageJson({ fetchImpl: ctx.fetchImpl, url, options: { method: 'PUT', headers, body: JSON.stringify(normalized) } });
-    const saved = { ...(res?.data?.project || normalized), localOnly: false };
+    const saved = readConfirmedWrite(res, normalized, options);
     cacheProjectLocally(ctx, saved);
     return { project: saved, isCreated: res.status === 201 };
   } catch (error) {
     handleProjectConflictError(error);
-    if (!(error instanceof StorageUnavailableError)) throw error;
+    if (options.requireAuthoritative || !(error instanceof StorageUnavailableError)) throw error;
     assertOfflineRevisionMatch(localMap[normalized.id], options.expectedRevision);
     return saveProjectOfflineFallback(ctx, normalized, !localMap[normalized.id]);
   }
@@ -579,7 +588,7 @@ export function createHttpProjectRepository({
     loadProjectReferenceInventory: () => loadProjectReferenceInventory(ctx),
     saveProject: (projectOrId, snapshotOrOptions, maybeOptions) =>
       saveProjectToRepo(ctx, projectOrId, snapshotOrOptions, maybeOptions),
-    createProject: project => createProjectInRepo(ctx, project),
+    createProject: (project, options) => createProjectInRepo(ctx, project, options),
     duplicateProject: (id, options) => duplicateProjectInRepo(ctx, id, options),
     restoreProject: (id, options) => restoreProjectInRepo(ctx, id, options),
     deleteProject: (id, options) => deleteProjectFromRepo(ctx, id, options),

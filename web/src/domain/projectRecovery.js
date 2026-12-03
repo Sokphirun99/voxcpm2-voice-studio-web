@@ -146,14 +146,12 @@ function isDraftDifferentFromConfirmed(draftSnapshot, confirmedProject, workspac
 export function shouldOfferDraftRecovery({ draft, confirmedProject = null } = {}) {
   if (!draft || typeof draft !== 'object' || !draft.snapshot) return false;
   const workspace = draft.workspace || 'tts';
+  if (draft.conflict === true) return true;
   if (!confirmedProject) return hasSubstantiveDraftContent(draft.snapshot, workspace);
   const draftTime = new Date(draft.timestamp || 0).getTime();
   const confirmedTime = new Date(confirmedProject.updatedAt || confirmedProject.createdAt || 0).getTime();
   const draftRevision = Number(draft.revision) || 1;
   const confirmedRevision = Number(confirmedProject.revision) || 1;
-  if (draft.conflict === true) {
-    return draftTime > confirmedTime && isDraftDifferentFromConfirmed(draft.snapshot, confirmedProject, workspace);
-  }
   if (draftRevision < confirmedRevision) return false;
   if (draftTime > confirmedTime) {
     return isDraftDifferentFromConfirmed(draft.snapshot, confirmedProject, workspace);

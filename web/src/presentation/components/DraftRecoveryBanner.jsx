@@ -48,3 +48,25 @@ export function DraftRecoveryBanner({ visible, timestamp, onRestore, onDiscard, 
     </div>
   );
 }
+
+export function ProjectDraftRecoveryBanners({ recovery, workspace }) {
+  return (
+    <>
+      <DraftRecoveryBanner
+        visible={Boolean(recovery?.recoveredDraft)}
+        timestamp={recovery?.recoveredDraft?.timestamp}
+        onRestore={() => recovery?.restoreDraft('ordinary')}
+        onDiscard={() => recovery?.discardDraft('ordinary')}
+        workspace={workspace}
+      />
+      <DraftRecoveryBanner
+        visible={Boolean(recovery?.recoveredConflictDraft)}
+        timestamp={recovery?.recoveredConflictDraft?.timestamp}
+        onRestore={() => recovery?.restoreDraft('conflict')}
+        onDiscard={() => recovery?.discardDraft('conflict')}
+        workspace={`${workspace}-conflict`}
+        conflict
+      />
+    </>
+  );
+}

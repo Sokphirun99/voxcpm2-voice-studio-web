@@ -59,7 +59,7 @@ import { useSpeechVerification } from '../hooks/useSpeechVerification.js';
 import { useTerminology } from '../hooks/useTerminology.js';
 import { AudioPlayer } from './AudioPlayer.jsx';
 import { ChunkSegmentsPanel } from './ChunkSegmentsPanel.jsx';
-import { DraftRecoveryBanner } from './DraftRecoveryBanner.jsx';
+import { ProjectDraftRecoveryBanners } from './DraftRecoveryBanner.jsx';
 import { ExportProjectModal } from './ExportProjectModal.jsx';
 import { Icon } from './Icon.jsx';
 import { MissingAssetBanner } from './MissingAssetBanner.jsx';
@@ -1011,7 +1011,7 @@ function useTextToSpeechWorkspace({ shared, hidden, actionsRef, externalScript: 
   }, []);
   const handleRestoreDraft = useCallback(snapshot => {
     projectIdRef.current = snapshot?.id || '';
-    autosave.resetProject(snapshot?.id || '', snapshot?.revision || 1);
+    autosave.resetProject(snapshot?.id || '', snapshot?.revision || 1, { saveAfterRestore: true });
     applyProjectSnapshotToTts(snapshot, {
       setProjectId,
       setProjectTitle,
@@ -1025,7 +1025,6 @@ function useTextToSpeechWorkspace({ shared, hidden, actionsRef, externalScript: 
       allVoices: allVoicesRef.current,
       characterActions: characterActionsRef.current,
     });
-    autosave.markDirty();
   }, [autosave]);
 
   const currentProjectSnapshot = useMemo(() => ({
@@ -1212,7 +1211,6 @@ function useTextToSpeechWorkspace({ shared, hidden, actionsRef, externalScript: 
         setProjectId('');
         setProjectTitle('');
         setProjectRevision(1);
-        recovery.discardDraft?.();
       },
       autosave: autosaveWithConflictResolution,
     };
@@ -1291,14 +1289,7 @@ export function TextToSpeechWorkspace({ shared, notices, hidden = false, actions
     <div className="workspace-panel tts-workspace-panel" data-mode={presentationMode} hidden={hidden}>
       <div className="workspace-notices">
         {notices}
-        <DraftRecoveryBanner
-          visible={ctrl.recovery.showDraftBanner}
-          timestamp={ctrl.recovery.recoveredDraft?.timestamp}
-          conflict={Boolean(ctrl.recovery.recoveredDraft?.conflict)}
-          onRestore={ctrl.recovery.restoreDraft}
-          onDiscard={ctrl.recovery.discardDraft}
-          workspace="tts"
-        />
+        <ProjectDraftRecoveryBanners recovery={ctrl.recovery} workspace="tts" />
         <MissingAssetBanner
           visible={ctrl.recovery.showMissingAssetBanner}
           missingAssets={ctrl.recovery.missingAssets}

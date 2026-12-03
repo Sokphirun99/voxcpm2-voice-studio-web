@@ -239,3 +239,26 @@ All project/media browser data was created in a temporary storage directory and 
 - Real model inference and playable MP4 quality were not part of the isolated browser test; its media responses were synthetic. Existing Python media tests passed separately.
 
 **Phase 06.2 implementation and requested automated/isolated acceptance: complete. Overall Phase 6 acceptance remains conditional on the real VoiceOver pass.** No commit, push, deployment, engine edit, data migration, or Phase 7 work occurred.
+
+## Phase 06 final recovery safety
+
+Run on December 3, 2026, on `stage-phirun` against reviewed commit `12da2c9`.
+
+- **Load latest** requires a verified server revision and a successful write and readback of the local conflict copy in browser storage. Unavailable storage, rejected writes, readback mismatches, and the in-memory fallback leave the active editor and its edits in place.
+- **Save local edits as new project** requires a confirmed server write with the new project ID and revision. Offline fallback and incomplete responses cannot switch the active editor. Existing recovery entries for the source project remain available.
+- Both editors show separate controls when an eligible autosave draft and a preserved conflict copy coexist. A preserved conflict copy stays discoverable after newer server saves. Restoring a conflict copy keeps its backup available for explicit discard. Restoring an ordinary draft retains its backup until autosave succeeds. The first autosave backup uses the restored editor state, which protects any draft belonging to the previous project.
+
+### Verification
+
+| Check | Result |
+| --- | --- |
+| Full JavaScript regression suite | 742 passed, 0 failed |
+| Python media suite | 87 passed with one existing Starlette TestClient deprecation warning |
+| Lint | Passed, 231 files checked |
+| Architecture check | Passed, 129 source files and 395 relative edges with no static import cycles or forbidden layer imports |
+| Production build | Passed with Vite's existing chunk size advisory |
+| `git diff --check` | Passed |
+
+An isolated Chrome session used a disposable TTS project and the real local storage API. Both draft types appeared after a page reload and reopening the project. Restoring the conflict copy preserved the ordinary draft. Discarding the conflict copy left the ordinary draft visible, and restoring the ordinary draft cleared its backup after autosave. With browser storage access blocked during a real revision conflict, Load latest kept the local text in the editor. Restoring storage access allowed the switch and produced a verified conflict copy with the local text.
+
+This browser check covered recovery only. The real VoiceOver check remains blocked as recorded above.

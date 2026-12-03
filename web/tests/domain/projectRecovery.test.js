@@ -74,7 +74,7 @@ test('conflict drafts remain recoverable even when based on an older project rev
       draft: { ...conflictDraft, timestamp: '2026-11-21T10:00:00.000Z' },
       confirmedProject: latestProject,
     }),
-    false
+    true
   );
 });
 

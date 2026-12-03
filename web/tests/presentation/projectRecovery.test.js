@@ -14,6 +14,7 @@ import {
   saveLastActiveProject,
   getLastActiveProject,
   saveProjectDraft,
+  getProjectDrafts,
   clearLastActiveProject,
 } from '../../src/data/projectRecoveryStorage.js';
 import {
@@ -372,6 +373,83 @@ test('useProjectRecovery detects uncommitted draft and handles restore and disca
     await act(async () => root?.unmount());
     await vite?.close();
     dom?.restore();
+  }
+});
+
+test('coexisting ordinary and conflict drafts remain independently recoverable after a reload', async () => {
+  const dom = createDomShim();
+  const vite = await createViteInstance();
+  const initialLocalStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  const records = new Map();
+  Object.defineProperty(globalThis, 'localStorage', {
+    configurable: true,
+    value: {
+      getItem: key => records.get(key) ?? null,
+      setItem: (key, value) => records.set(key, String(value)),
+      removeItem: key => records.delete(key),
+    },
+  });
+  let root;
+  try {
+    const { useProjectRecovery } = await vite.ssrLoadModule('/src/presentation/hooks/useProjectRecovery.js');
+    const { ProjectDraftRecoveryBanners } = await vite.ssrLoadModule('/src/presentation/components/DraftRecoveryBanner.jsx');
+    const projectId = '11111111-1111-4111-8111-111111111111';
+    const scope = { projectId, workspace: 'tts' };
+    const confirmed = { id: projectId, revision: 3, updatedAt: '2026-11-21T17:00:00Z', payload: { script: 'Saved' } };
+    const ordinary = {
+      ...scope, revision: 3, timestamp: '2026-11-21T19:00:00Z', snapshot: { id: projectId, payload: { script: 'Ordinary' } },
+    };
+    const conflict = {
+      ...scope, revision: 2, timestamp: '2026-11-21T16:00:00Z', snapshot: { id: '', payload: { script: 'Conflict' } }, conflict: true,
+    };
+    const restored = [];
+    let recovery;
+    function Host() {
+      recovery = useProjectRecovery({ ...scope, currentProject: confirmed, onRestoreDraft: snapshot => restored.push(snapshot) });
+      return React.createElement(ProjectDraftRecoveryBanners, { recovery, workspace: scope.workspace });
+    }
+    async function remount() {
+      await act(async () => root?.unmount());
+      root = createRoot(dom.container);
+      await act(async () => root.render(React.createElement(Host)));
+    }
+
+    saveProjectDraft({ draft: ordinary });
+    saveProjectDraft({ draft: conflict, requireDurable: true });
+    await remount();
+    assert.match(dom.container.textContent, /Unsaved draft recovered/);
+    assert.match(dom.container.textContent, /Preserved conflict copy/);
+    await act(async () => recovery.restoreDraft('conflict'));
+    assert.deepEqual(restored, [conflict.snapshot]);
+    assert.equal(dom.container.textContent.includes('Preserved conflict copy'), false);
+    assert.match(dom.container.textContent, /Unsaved draft recovered/);
+    assert.ok(getProjectDrafts(scope).conflict, 'restoring a conflict leaves its durable copy available');
+
+    await remount();
+    assert.match(dom.container.textContent, /Preserved conflict copy/);
+    await act(async () => recovery.discardDraft('conflict'));
+    assert.equal(getProjectDrafts(scope).conflict, null);
+    assert.deepEqual(getProjectDrafts(scope).ordinary.snapshot, ordinary.snapshot);
+
+    saveProjectDraft({ draft: conflict, requireDurable: true });
+    await remount();
+    await act(async () => recovery.restoreDraft('ordinary'));
+    assert.deepEqual(restored, [conflict.snapshot, ordinary.snapshot]);
+    assert.deepEqual(getProjectDrafts(scope).ordinary.snapshot, ordinary.snapshot, 'the backup stays until autosave succeeds');
+    assert.match(dom.container.textContent, /Preserved conflict copy/);
+
+    saveProjectDraft({ draft: ordinary });
+    await remount();
+    await act(async () => recovery.discardDraft('ordinary'));
+    await remount();
+    assert.equal(recovery.recoveredDraft, null);
+    assert.deepEqual(recovery.recoveredConflictDraft.snapshot, conflict.snapshot);
+  } finally {
+    await act(async () => root?.unmount());
+    await vite.close();
+    dom.restore();
+    if (initialLocalStorage) Object.defineProperty(globalThis, 'localStorage', initialLocalStorage);
+    else delete globalThis.localStorage;
   }
 });
 

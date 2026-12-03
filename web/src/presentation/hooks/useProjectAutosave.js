@@ -397,8 +397,10 @@ export function useProjectAutosave({
   const prevInitialProjectIdRef = useRef(initialProjectId);
   const prevInitialRevisionRef = useRef(initialRevision);
 
-  const resetProject = useCallback((nextId, nextRev) => {
+  const saveAfterResetRef = useRef(false);
+  const resetProject = useCallback((nextId, nextRev, { saveAfterRestore = false } = {}) => {
     resetStatus();
+    saveAfterResetRef.current = saveAfterRestore;
     suppressDepsRef.current = true;
     hasPersistedRef.current = Boolean(nextId && nextRev);
     projectIdRef.current = nextId || null;
@@ -440,6 +442,13 @@ export function useProjectAutosave({
     if (!enabled) return;
     scheduleDebouncedSave(debounceMs);
   }, deps); // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => {
+    if (!saveAfterResetRef.current) return;
+    // Wait for the restored editor state before taking its first draft snapshot.
+    saveAfterResetRef.current = false;
+    scheduleDebouncedSave(debounceMs);
+  });
 
   useEffect(() => {
     isMountedRef.current = true;

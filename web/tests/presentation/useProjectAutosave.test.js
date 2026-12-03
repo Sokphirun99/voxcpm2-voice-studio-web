@@ -1144,23 +1144,31 @@ test('useProjectAutosave resetProject cleanly loads project without triggering d
   let root = null;
   try {
     const { useProjectAutosave, AUTOSAVE_STATUS } = await vite.ssrLoadModule('/src/presentation/hooks/useProjectAutosave.js');
+    const { createMemoryStorage, getProjectDraft, saveProjectDraft } = await vite.ssrLoadModule('/src/data/projectRecoveryStorage.js');
+    const storage = createMemoryStorage(new Map());
+    const initialId = '11111111-1111-4111-8111-111111111111';
+    const nextId = '22222222-2222-4222-8222-222222222222';
     let saveCount = 0;
     const mockRepo = {
       saveProject: async () => {
         saveCount += 1;
-        return { project: { id: 'p1', revision: 2 } };
+        return { project: { id: initialId, revision: 2 } };
       },
     };
 
     let hookResult = null;
     let setContent = null;
+    let setEditorProjectId = null;
     function TestHost() {
       const [content, updateContent] = useState('Existing loaded script');
       setContent = updateContent;
+      const [editorProjectId, updateEditorProjectId] = useState(initialId);
+      setEditorProjectId = updateEditorProjectId;
       hookResult = useProjectAutosave({
-        projectId: 'p1',
+        projectId: editorProjectId,
         initialRevision: 1,
-        buildSnapshot: () => ({ id: 'p1', script: content }),
+        buildSnapshot: () => ({ id: editorProjectId, script: content }),
+        recoveryStorage: storage,
         deps: [content],
         debounceMs: 50,
         projectRepository: mockRepo,
@@ -1178,13 +1186,14 @@ test('useProjectAutosave resetProject cleanly loads project without triggering d
 
     // Simulate loading another project via resetProject
     await act(async () => {
-      hookResult.resetProject('p2', 3);
+      hookResult.resetProject(nextId, 3);
+      setEditorProjectId(nextId);
       setContent('Switched project text');
     });
 
     // Must remain IDLE, NOT DIRTY!
     assert.equal(hookResult.status, AUTOSAVE_STATUS.IDLE);
-    assert.equal(hookResult.projectId, 'p2');
+    assert.equal(hookResult.projectId, nextId);
     assert.equal(hookResult.revision, 3);
 
     // Wait for timer that shouldn't exist
@@ -1193,6 +1202,15 @@ test('useProjectAutosave resetProject cleanly loads project without triggering d
     });
 
     assert.equal(saveCount, 0, 'Loading a project via resetProject must not trigger autosave');
+    saveProjectDraft({ draft: { projectId: nextId, workspace: 'tts', snapshot: { script: 'Independent ordinary draft' } }, storage });
+    await act(async () => {
+      hookResult.resetProject('', 1, { saveAfterRestore: true });
+      setEditorProjectId('');
+      setContent('Restored conflict draft text');
+    });
+    assert.equal(getProjectDraft({ projectId: nextId, storage }).snapshot.script, 'Independent ordinary draft');
+    assert.equal(getProjectDraft({ projectId: null, storage }).snapshot.script, 'Restored conflict draft text');
+
   } finally {
     await act(async () => root?.unmount());
     await vite.close();
@@ -1486,8 +1504,13 @@ test('loading the latest remote revision first stores local conflict edits as a 
   try {
     const { useProjectAutosave } = await vite.ssrLoadModule('/src/presentation/hooks/useProjectAutosave.js');
     const { useProjectConflictResolution } = await vite.ssrLoadModule('/src/presentation/hooks/useProjectConflictResolution.js');
-    const { createMemoryStorage, getProjectDraft } = await vite.ssrLoadModule('/src/data/projectRecoveryStorage.js');
-    const storage = createMemoryStorage(new Map());
+    const { getProjectDraft } = await vite.ssrLoadModule('/src/data/projectRecoveryStorage.js');
+    const records = new Map();
+    const storage = {
+      getItem: key => records.get(key) ?? null,
+      setItem: (key, value) => records.set(key, String(value)),
+      removeItem: key => records.delete(key),
+    };
     const projectId = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
     const remoteProject = { id: projectId, revision: 5, kind: 'tts', title: 'Remote', updatedAt: new Date(Date.now() - 60_000).toISOString(), payload: { script: 'Remote edits' } };
     let remoteLoaded = null;
@@ -1577,6 +1600,7 @@ test('loading the latest remote revision first stores local conflict edits as a 
 
 test('loading latest stays blocked when conflict recovery storage fails', async () => {
   const dom = createDomShim();
+  const initialLocalStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
   const vite = await createServer({
     root: WEB_ROOT,
     server: { middlewareMode: true, hmr: false, ws: false, watch: null },
@@ -1588,15 +1612,17 @@ test('loading latest stays blocked when conflict recovery storage fails', async 
     const { useProjectAutosave } = await vite.ssrLoadModule('/src/presentation/hooks/useProjectAutosave.js');
     const { useProjectConflictResolution } = await vite.ssrLoadModule('/src/presentation/hooks/useProjectConflictResolution.js');
     const projectId = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
-    const storage = {
+    const unwritable = {
       getItem: () => null,
       setItem: () => { throw new Error('quota exceeded'); },
       removeItem: () => {},
     };
+    let storage = unwritable;
     let loadedLatest = false;
     let result = null;
     const repository = {
       saveProject: async () => { throw new ConflictError('Revision conflict', { code: 'REVISION_CONFLICT', status: 409 }); },
+      createProject: async () => ({ project: { id: 'offline-copy', revision: 1, localOnly: true } }),
       getProject: async () => ({ id: projectId, revision: 5, kind: 'tts', payload: { script: 'Remote' } }),
     };
     const buildSnapshot = () => ({ id: projectId, kind: 'tts', payload: { script: 'Local' } });
@@ -1622,14 +1648,29 @@ test('loading latest stays blocked when conflict recovery storage fails', async 
     await act(async () => { root.render(React.createElement(TestHost)); });
     await act(async () => { await result.saveNow(); });
     assert.equal(result.isConflict, true);
-    await act(async () => { assert.equal(await result.loadLatestProject(), false); });
+    const { createMemoryStorage } = await vite.ssrLoadModule('/src/data/projectRecoveryStorage.js');
+    const ignoredWrites = { ...unwritable, setItem() {} };
+    Object.defineProperty(globalThis, 'localStorage', {
+      configurable: true,
+      get() { throw new Error('browser storage disabled'); },
+    });
+    for (const adapter of [unwritable, ignoredWrites, createMemoryStorage(new Map()), undefined]) {
+      storage = adapter;
+      await act(async () => { root.render(React.createElement(TestHost)); });
+      await act(async () => { assert.equal(await result.loadLatestProject(), false); });
+      assert.match(result.resolutionError, /durable recovery storage/i);
+      assert.equal(result.revision, 2);
+    }
+    await act(async () => { assert.equal(await result.saveLocalAsNewProject(), false); });
+    assert.equal(result.projectId, projectId);
     assert.equal(loadedLatest, false);
     assert.equal(result.isConflict, true);
-    assert.match(result.resolutionError, /could not be stored/i);
   } finally {
     await act(async () => root?.unmount());
     await vite.close();
     dom.restore();
+    if (initialLocalStorage) Object.defineProperty(globalThis, 'localStorage', initialLocalStorage);
+    else delete globalThis.localStorage;
   }
 });
 

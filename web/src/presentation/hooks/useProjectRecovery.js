@@ -11,7 +11,7 @@ import {
 } from '../../domain/projectRecovery.js';
 import {
   clearProjectDraft,
-  getProjectDraft,
+  getProjectDrafts,
 } from '../../data/projectRecoveryStorage.js';
 
 async function checkAssetExists(assetRepository, assetId, logger) {
@@ -68,12 +68,6 @@ async function executeUploadedRelink(ctx, file, uploaded, isCurrent) {
   return savedProject;
 }
 
-function clearDraftAndNotify({ projectId, workspace, conflict = false, storageOpt, logger, setBanner, onNotify, msg }) {
-  clearProjectDraft({ projectId, workspace, conflict, storage: storageOpt, logger });
-  setBanner(false);
-  onNotify?.({ type: 'info', message: msg });
-}
-
 export async function saveRecoverableDraftCopy({ draft, projectRepository } = {}) {
   if (!draft?.snapshot) return null;
   const create = projectRepository?.createProject;
@@ -91,70 +85,100 @@ export async function saveRecoverableDraftCopy({ draft, projectRepository } = {}
     updatedAt: undefined,
     deletedAt: null,
   };
+  const options = draft.conflict ? { requireAuthoritative: true } : undefined;
   const result = typeof create === 'function'
-    ? await create(snapshot)
-    : await save(snapshot);
+    ? await create(snapshot, options)
+    : await save(snapshot, options);
   const saved = result?.project || result;
-  if (!saved?.id) throw new Error('Project storage did not confirm the recovered draft. The original draft remains available.');
+  if (!saved?.id || (draft.conflict && (saved.localOnly === true
+    || !Number.isSafeInteger(saved.revision) || saved.revision < 1))) {
+    throw new Error('Project storage did not confirm the recovered draft. The original draft remains available.');
+  }
   return saved;
 }
 
 function useDraftState({ projectId, workspace, storageOpt, logger, onRestoreDraft, onNotify, projectRepository }) {
-  const [recoveredDraft, setRecoveredDraft] = useState(null);
-  const [showDraftBanner, setShowDraftBanner] = useState(false);
+  const scope = `${workspace}:${projectId || 'new'}`;
+  const [offer, setOffer] = useState(null);
+  const ordinary = offer?.scope === scope ? offer.ordinary : null;
+  const conflict = offer?.scope === scope ? offer.conflict : null;
   const preservedDraftKeysRef = useRef(new Set());
   const checkForDraft = useCallback(confirmed => {
-    const draft = getProjectDraft({ projectId, workspace, storage: storageOpt, logger });
-    const shouldOffer = shouldOfferDraftRecovery({ draft, confirmedProject: confirmed });
-    setRecoveredDraft(shouldOffer ? draft : null);
-    setShowDraftBanner(shouldOffer);
-  }, [projectId, workspace, storageOpt, logger]);
-  const restoreDraft = useCallback(() => {
-    if (!recoveredDraft?.snapshot) return;
-    onRestoreDraft?.(recoveredDraft.snapshot);
-    if (recoveredDraft.conflict) {
-      setShowDraftBanner(false);
-      onNotify?.({ type: 'info', message: 'Conflict edits were restored. The preserved copy remains available until you discard it.' });
-      return;
-    }
-    clearDraftAndNotify({ projectId, workspace, storageOpt, logger, setBanner: setShowDraftBanner, onNotify, msg: 'Unsaved draft restored.' });
-  }, [recoveredDraft, onRestoreDraft, projectId, workspace, storageOpt, logger, onNotify]);
-  const discardDraft = useCallback(() => {
-    clearDraftAndNotify({
-      projectId,
-      workspace,
-      conflict: Boolean(recoveredDraft?.conflict),
-      storageOpt,
-      logger,
-      setBanner: setShowDraftBanner,
-      onNotify,
-      msg: 'Unsaved draft discarded.',
+    const drafts = getProjectDrafts({ projectId, workspace, storage: storageOpt, logger });
+    setOffer({
+      scope,
+      ordinary: shouldOfferDraftRecovery({ draft: drafts.ordinary, confirmedProject: confirmed }) ? drafts.ordinary : null,
+      conflict: shouldOfferDraftRecovery({ draft: drafts.conflict, confirmedProject: confirmed }) ? drafts.conflict : null,
     });
-  }, [projectId, workspace, recoveredDraft, storageOpt, logger, onNotify]);
-  const preserveDraftForNewProject = useCallback(async () => {
-    if (!recoveredDraft?.snapshot) return true;
-    const key = `${workspace}:${recoveredDraft.projectId || 'new'}:${recoveredDraft.timestamp || ''}`;
-    if (preservedDraftKeysRef.current.has(key)) return true;
-    const saved = await saveRecoverableDraftCopy({ draft: recoveredDraft, projectRepository });
-    if (!saved) return false;
-    preservedDraftKeysRef.current.add(key);
-    clearProjectDraft({
-      projectId: recoveredDraft.projectId || null,
-      workspace: recoveredDraft.workspace || workspace,
-      conflict: Boolean(recoveredDraft.conflict),
+  }, [scope, projectId, workspace, storageOpt, logger]);
+
+  const hideDraft = useCallback((type, draft) => {
+    setOffer(current => current?.scope === scope && current[type] === draft
+      ? { ...current, [type]: null }
+      : current);
+  }, [scope]);
+
+  const clearDraft = useCallback((type, draft) => {
+    const cleared = clearProjectDraft({
+      projectId: draft.projectId || null,
+      workspace: draft.workspace || workspace,
+      conflict: type === 'conflict',
       storage: storageOpt,
       logger,
     });
-    setRecoveredDraft(null);
-    setShowDraftBanner(false);
-    onNotify?.({
-      kind: 'success',
-      title: 'Recoverable draft saved',
-      message: 'The recovered draft was saved as a separate project before starting a new one.',
-    });
+    if (cleared) hideDraft(type, draft);
+    else onNotify?.({ type: 'error', message: 'The recovery copy could not be removed from storage.' });
+    return cleared;
+  }, [workspace, storageOpt, logger, hideDraft, onNotify]);
+
+  const restoreDraft = useCallback((type = 'ordinary') => {
+    const draft = type === 'conflict' ? conflict : ordinary;
+    if (!draft?.snapshot || !onRestoreDraft) return;
+    onRestoreDraft(draft.snapshot);
+    if (type === 'conflict') {
+      hideDraft(type, draft);
+      onNotify?.({ type: 'info', message: 'Conflict edits were restored. The preserved copy remains available until you discard it.' });
+    } else {
+      hideDraft(type, draft);
+      onNotify?.({ type: 'info', message: 'Unsaved draft restored.' });
+    }
+  }, [ordinary, conflict, onRestoreDraft, hideDraft, onNotify]);
+
+  const discardDraft = useCallback((type = 'ordinary') => {
+    const draft = type === 'conflict' ? conflict : ordinary;
+    if (draft && clearDraft(type, draft)) {
+      onNotify?.({ type: 'info', message: type === 'conflict' ? 'Preserved conflict copy discarded.' : 'Unsaved draft discarded.' });
+    }
+  }, [ordinary, conflict, clearDraft, onNotify]);
+
+  const preserveDraftForNewProject = useCallback(async () => {
+    for (const [type, draft] of [['ordinary', ordinary], ['conflict', conflict]]) {
+      if (!draft?.snapshot) continue;
+      const key = `${scope}:${type}:${draft.timestamp || ''}`;
+      if (!preservedDraftKeysRef.current.has(key)) {
+        const saved = await saveRecoverableDraftCopy({ draft, projectRepository });
+        if (!saved) return false;
+        preservedDraftKeysRef.current.add(key);
+      }
+      if (!clearDraft(type, draft)) return false;
+      onNotify?.({
+        kind: 'success',
+        title: 'Recoverable draft saved',
+        message: 'The recovered draft was saved as a separate project before starting a new one.',
+      });
+    }
     return true;
-  }, [recoveredDraft, workspace, projectRepository, storageOpt, logger, onNotify]);
-  return { recoveredDraft, showDraftBanner, checkForDraft, restoreDraft, discardDraft, preserveDraftForNewProject };
+  }, [ordinary, conflict, scope, projectRepository, clearDraft, onNotify]);
+
+  return {
+    recoveredDraft: ordinary,
+    recoveredConflictDraft: conflict,
+    showDraftBanner: Boolean(ordinary || conflict),
+    checkForDraft,
+    restoreDraft,
+    discardDraft,
+    preserveDraftForNewProject,
+  };
 }
 
 async function executeUploadAndRelink(opts) {
@@ -241,7 +265,7 @@ export function useProjectRecovery(options = {}) {
   const { projectId = null, workspace = 'tts', currentProject = null, storage: storageOpt, logger, assetRepository } = options;
   const currentProjectRef = useRef(currentProject);
   currentProjectRef.current = currentProject;
-  const draft = useDraftState({ ...options, storageOpt });
+  const draft = useDraftState({ ...options, projectId, workspace, storageOpt });
   const integrity = useAssetIntegrityState(options);
 
   useEffect(() => {

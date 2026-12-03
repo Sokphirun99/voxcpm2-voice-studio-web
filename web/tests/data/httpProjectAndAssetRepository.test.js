@@ -248,6 +248,30 @@ test('getProject can require an authoritative response and rejects an offline ca
   );
 });
 
+test('authoritative project writes reject offline fallback and missing server confirmation', async () => {
+  const project = { kind: 'tts', title: 'Conflict copy', payload: { script: 'Local edits' } };
+  const options = { requireAuthoritative: true };
+  const storage = createMemoryStorage(new Map());
+  const offline = createHttpProjectRepository({
+    storage,
+    fetchImpl: async () => { throw new TypeError('offline'); },
+  });
+  await assert.rejects(() => offline.createProject(project, options), /offline|unavailable/i);
+  await assert.rejects(() => offline.saveProject(project, options), /offline|unavailable/i);
+  const unconfirmed = createHttpProjectRepository({
+    storage,
+    fetchImpl: async () => Response.json({ data: {}, error: null, meta: {} }, { status: 201 }),
+  });
+  await assert.rejects(() => unconfirmed.createProject(project, options), /did not confirm/i);
+  const confirmed = createHttpProjectRepository({
+    storage,
+    fetchImpl: async (_url, request) => Response.json({
+      data: { project: { ...JSON.parse(request.body), revision: 1 } }, error: null, meta: {},
+    }, { status: 201 }),
+  });
+  assert.equal((await confirmed.createProject(project, options)).project.revision, 1);
+});
+
 test('createHttpProjectRepository createProject uses POST /projects and enforces conflict handling', async () => {
   let postCalled = false;
   let postedBody = null;
