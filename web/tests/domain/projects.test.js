@@ -340,6 +340,7 @@ test('domain projects: createSubtitleProjectSnapshot stores metadata not blobs',
     translatedLanguage: 'km',
     hasTranslation: true,
     sourceReviewRequired: true,
+    sourceMediaFingerprint: `sha256-chunks-v1:${'a'.repeat(64)}`,
   });
   assert.equal(snapshot.kind, 'subtitle');
   assert.equal(snapshot.title, 'Subtitle Project');
@@ -353,6 +354,7 @@ test('domain projects: createSubtitleProjectSnapshot stores metadata not blobs',
   assert.equal(snapshot.payload.translatedLanguage, 'km');
   assert.equal(snapshot.payload.hasTranslation, true);
   assert.equal(snapshot.payload.sourceReviewRequired, true);
+  assert.equal(snapshot.payload.sourceMediaFingerprint, `sha256-chunks-v1:${'a'.repeat(64)}`);
   assert.ok(snapshot.createdAt);
   assert.ok(snapshot.updatedAt);
   assert.equal(snapshot.deletedAt, null);
@@ -371,6 +373,7 @@ test('domain projects: createSubtitleProjectSnapshot stores metadata not blobs',
   assert.deepEqual(minimal.payload.subtitleOptions, {});
   assert.equal(minimal.payload.hasTranslation, false);
   assert.equal(minimal.payload.sourceReviewRequired, false);
+  assert.equal(minimal.payload.sourceMediaFingerprint, null);
 });
 
 test('domain projects: createTtsProjectSnapshot stores script and voice options', () => {

@@ -624,6 +624,9 @@ function buildSubtitleSnapshotPayload(spec) {
     translatedLanguage: typeof spec.translatedLanguage === 'string' ? spec.translatedLanguage : '',
     hasTranslation: Boolean(spec.hasTranslation),
     sourceReviewRequired: Boolean(spec.sourceReviewRequired ?? spec.payload?.sourceReviewRequired),
+    sourceMediaFingerprint: typeof spec.sourceMediaFingerprint === 'string'
+      ? spec.sourceMediaFingerprint
+      : (typeof spec.payload?.sourceMediaFingerprint === 'string' ? spec.payload.sourceMediaFingerprint : null),
     terminology: normalizeProjectTerminology(spec.terminology ?? spec.payload?.terminology),
     exportHistory: normalizeExportHistory(spec.exportHistory ?? spec.payload?.exportHistory),
   };

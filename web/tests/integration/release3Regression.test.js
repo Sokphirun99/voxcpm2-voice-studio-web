@@ -860,7 +860,7 @@ test('R3-10 end-to-end Release 3 validation: Khmer/multilingual import, edit, al
 
     // Relink video and immediately export dubbed MP4 with zero regeneration or manual repair
     await act(async () => {
-      await subtitleCtrl.selectVideoFile(new File(['khmer-relinked'], 'khmer-lesson.mp4', { type: 'video/mp4' }));
+      await subtitleCtrl.selectVideoFile(new File(['khmer'], 'khmer-lesson.mp4', { type: 'video/mp4' }));
     });
     await act(async () => {
       const saved = await subtitleCtrl.flushProjectSave();

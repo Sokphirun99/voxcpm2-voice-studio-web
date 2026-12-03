@@ -183,7 +183,7 @@ function useSharedCharacterCatalog({ ttsRef, subtitlesRef, onNotify, onUnlockSou
 
 async function resolveProjectSnapshot(project, repo, logger) {
   if (!project) return null;
-  if (!repo || project.payload || project.segments) return project;
+  if (!project.id || typeof repo?.getProject !== 'function') return project;
   try {
     const fetched = await repo.getProject(project.id);
     if (!fetched) throw new Error('Project details are unavailable.');

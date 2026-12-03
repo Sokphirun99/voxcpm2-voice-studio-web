@@ -51,6 +51,33 @@ test('buildProjectDraft freezes validated draft records', () => {
   assert.throws(() => buildProjectDraft({ workspace: 'tts', snapshot: null }), ValidationError);
 });
 
+test('conflict drafts remain recoverable even when based on an older project revision', () => {
+  const conflictDraft = buildProjectDraft({
+    projectId: '11111111-1111-1111-1111-111111111111',
+    workspace: 'tts',
+    snapshot: { id: '', payload: { script: 'Local edits' } },
+    revision: 2,
+    timestamp: '2026-11-21T12:00:00.000Z',
+    conflict: true,
+  });
+  const latestProject = {
+    id: conflictDraft.projectId,
+    revision: 7,
+    updatedAt: '2026-11-21T11:00:00.000Z',
+    payload: { script: 'Remote edits' },
+  };
+
+  assert.equal(conflictDraft.conflict, true);
+  assert.equal(shouldOfferDraftRecovery({ draft: conflictDraft, confirmedProject: latestProject }), true);
+  assert.equal(
+    shouldOfferDraftRecovery({
+      draft: { ...conflictDraft, timestamp: '2026-11-21T10:00:00.000Z' },
+      confirmedProject: latestProject,
+    }),
+    false
+  );
+});
+
 test('shouldOfferDraftRecovery detects unsaved draft after abrupt crash', () => {
   const draftTime = '2026-11-21T12:00:00.000Z';
   const savedTime = '2026-11-21T11:00:00.000Z';

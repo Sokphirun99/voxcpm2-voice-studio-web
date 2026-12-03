@@ -45,6 +45,12 @@ import {
 } from '../../domain/subtitles.js';
 import { ValidationError } from '../../domain/errors.js';
 import {
+  classifySourceMediaIdentity,
+  resolveSourceMediaSelection,
+  SOURCE_MEDIA_IDENTITY,
+} from '../../domain/sourceMediaIdentity.js';
+import { fingerprintMediaFile } from '../../data/mediaFingerprint.js';
+import {
   DEFAULT_DUB_MIX_SETTINGS,
   DEFAULT_DUB_SUBTITLE_MODE,
   EXPORT_PRESET_IDS,
@@ -69,7 +75,7 @@ import {
   selectSubtitleSegmentTake,
 } from '../../domain/subtitleTts.js';
 import { assertFeatureOfflineReady } from '../../domain/offlineReadiness.js';
-import { createAssetReference, createSubtitleProjectSnapshot } from '../../domain/projects.js';
+import { createSubtitleProjectSnapshot } from '../../domain/projects.js';
 import {
   TERM_CATEGORIES,
   createEmptyProjectTerminology,
@@ -78,80 +84,17 @@ import {
 } from '../../domain/terminology.js';
 import { useStudioServices } from '../StudioContext.jsx';
 import { useProjectAutosave } from './useProjectAutosave.js';
+import { useProjectConflictResolution } from './useProjectConflictResolution.js';
 import { useProjectRecovery } from './useProjectRecovery.js';
+import { useSubtitleSourceMediaPersistence } from './useSubtitleSourceMediaPersistence.js';
+import {
+  createSourceMediaFile,
+  hasAllowedSubtitleSourceMediaExtension,
+  MAX_SUBTITLE_SOURCE_MEDIA_BYTES,
+} from '../../data/subtitleSourceMedia.js';
 
-const MAX_CLIENT_VIDEO_BYTES = 500 * 1024 * 1024;
-const ALLOWED_EXT_PATTERN = /\.(mp4|mov|m4v|webm|mkv|avi|mp3|wav|m4a|aac|ogg|flac)$/i;
 const MEDIA_OFFLINE_POLL_MS = 10000;
 const VTT_PREVIEW_DEBOUNCE_MS = 200;
-
-export async function uploadSubtitleSourceMedia({ file, assetRepository, projectId = null } = {}) {
-  if (!file || typeof file.arrayBuffer !== 'function') {
-    throw new Error('The selected media file is not available to protect.');
-  }
-  if (typeof assetRepository?.uploadAsset !== 'function') {
-    throw new Error('Media storage is unavailable; the selected source file was not protected.');
-  }
-  if (Number(file.size) > MAX_CLIENT_VIDEO_BYTES) {
-    throw new Error('Media exceeds the 500 MB local processing cap; the source file was not protected.');
-  }
-
-  const kind = isAudioOnlyFile(file) ? 'audio' : 'video';
-  const mimeType = file.type || (kind === 'audio' ? 'audio/wav' : 'video/mp4');
-  const bytes = typeof Blob !== 'undefined' && file instanceof Blob
-    ? file
-    : new Uint8Array(await file.arrayBuffer());
-  const uploaded = await assetRepository.uploadAsset({
-    bytes,
-    fileName: file.name || 'source-media',
-    mimeType,
-    kind,
-    projectId: projectId || undefined,
-  });
-  const asset = uploaded?.asset;
-  if (!asset?.id) throw new Error('Media storage did not return a source asset. The editor was not reset.');
-  return createAssetReference({
-    id: asset.id,
-    fileName: asset.fileName || file.name || 'source-media',
-    mimeType: asset.mimeType || mimeType,
-    sizeBytes: Number.isFinite(Number(asset.sizeBytes)) ? Number(asset.sizeBytes) : Number(file.size) || 0,
-    kind: asset.kind || kind,
-    createdAt: asset.createdAt,
-  });
-}
-
-function createSourceMediaFile(binary, snapshot) {
-  const payload = snapshot?.payload || {};
-  const bytes = binary?.bytes;
-  const byteLength = Number(bytes?.byteLength ?? bytes?.length);
-  if (!bytes || !Number.isFinite(byteLength) || byteLength <= 0) {
-    throw new Error('Saved source media is empty or unavailable. Re-link the original file to preview or process it.');
-  }
-  if (byteLength > MAX_CLIENT_VIDEO_BYTES) {
-    throw new Error('Saved source media exceeds the 500 MB local processing cap. Re-link a supported file.');
-  }
-
-  const fileName = [
-    binary?.meta?.fileName,
-    snapshot?.sourceAsset?.fileName,
-    payload.videoFileName,
-  ].find(value => typeof value === 'string' && value.trim())?.trim();
-  const mimeType = String(
-    binary?.mimeType
-    || binary?.meta?.mimeType
-    || snapshot?.sourceAsset?.mimeType
-    || 'application/octet-stream'
-  );
-  if (!fileName || (!ALLOWED_EXT_PATTERN.test(fileName) && !/^(video|audio)\//i.test(mimeType))) {
-    throw new Error('Saved source media has unsupported or missing file details. Re-link a supported video or audio file.');
-  }
-
-  const blob = new Blob([bytes], { type: mimeType });
-  if (typeof File === 'function') return new File([blob], fileName, { type: mimeType });
-  Object.defineProperty(blob, 'name', { configurable: true, value: fileName });
-  Object.defineProperty(blob, 'lastModified', { configurable: true, value: Date.now() });
-  return blob;
-}
 
 const DEFAULT_OPTIONS = Object.freeze({
   sourceLanguage: 'km',
@@ -1284,6 +1227,7 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
     videoFileName: null,
     sourceAssetId: null,
     sourceAsset: null,
+    sourceMediaFingerprint: null,
     sourceMediaStatus: { state: 'empty', message: '' },
     relinkSourceMedia: false,
     sourceMediaChanged: false,
@@ -1311,9 +1255,23 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
   const stateRef = useRef(state);
   stateRef.current = state;
   const sourceMediaEpochRef = useRef(0);
-  const sourceUploadRef = useRef(null);
+  const mediaSelectionEpochRef = useRef(0);
   const prepareMediaReplacementRef = useRef(async () => true);
   const autosaveRef = useRef(null);
+  const sourceMediaPersistence = useSubtitleSourceMediaPersistence({
+    stateRef,
+    setState,
+    sourceMediaEpochRef,
+    autosaveRef,
+    services,
+  });
+  const {
+    ensureSourceMediaPersisted,
+    invalidatePendingUpload,
+    prepareForProjectTransition,
+    persistCurrentProject,
+    preserveSourceMediaForNewProject,
+  } = sourceMediaPersistence;
 
   useEffect(() => () => {
     abortRef.current?.abort();
@@ -1374,13 +1332,13 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
 
   const selectVideoFile = useCallback(async file => {
     if (!file) return { accepted: false, relinked: false };
-    if (!ALLOWED_EXT_PATTERN.test(file.name || '') && !String(file.type || '').startsWith('video/') && !String(file.type || '').startsWith('audio/')) {
+    if (!hasAllowedSubtitleSourceMediaExtension(file.name) && !String(file.type || '').startsWith('video/') && !String(file.type || '').startsWith('audio/')) {
       const msg = 'Choose a valid video or audio file (.mp4, .mov, .mkv, .webm, .wav, .mp3).';
       setState(prev => ({ ...prev, status: { message: msg, error: true } }));
       onNotify?.({ kind: 'error', title: 'Unsupported file', message: msg });
       return { accepted: false, relinked: false };
     }
-    if (file.size > MAX_CLIENT_VIDEO_BYTES) {
+    if (file.size > MAX_SUBTITLE_SOURCE_MEDIA_BYTES) {
       const msg = 'Media exceeds the 500 MB local processing cap.';
       setState(prev => ({ ...prev, status: { message: msg, error: true } }));
       onNotify?.({ kind: 'error', title: 'File too large', message: msg });
@@ -1389,6 +1347,8 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
 
     const current = stateRef.current;
     if (current.videoFile === file) return { accepted: true, relinked: false };
+    const selectionEpoch = ++mediaSelectionEpochRef.current;
+    const startingEpoch = sourceMediaEpochRef.current;
     const hadExistingWork = Boolean(
       current.projectId
       || current.videoFile
@@ -1397,14 +1357,36 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
       || current.segments.length
       || current.exportHistory.length
     );
-    const startingEpoch = sourceMediaEpochRef.current;
+    if (hadExistingWork) {
+      stateRef.current = { ...current, busyAction: 'preserving-media' };
+      setState(prev => ({ ...prev, busyAction: 'preserving-media' }));
+    }
+    const candidateFingerprintPromise = fingerprintMediaFile(file);
+    const candidateFingerprint = hadExistingWork ? await candidateFingerprintPromise : null;
+    if (
+      hadExistingWork
+      && (
+        mediaSelectionEpochRef.current !== selectionEpoch
+        || sourceMediaEpochRef.current !== startingEpoch
+        || stateRef.current.videoFile !== current.videoFile
+      )
+    ) {
+      if (
+        mediaSelectionEpochRef.current === selectionEpoch
+        && stateRef.current.videoFile === current.videoFile
+        && stateRef.current.busyAction === 'preserving-media'
+      ) {
+        const next = { ...stateRef.current, busyAction: '' };
+        stateRef.current = next;
+        setState(prev => prev.busyAction === 'preserving-media' ? { ...prev, busyAction: '' } : prev);
+      }
+      return { accepted: false, relinked: false };
+    }
     const isRelinkingMissingSource = Boolean(
       !current.videoFile
       && (current.projectId || current.videoFileName || current.segments.length)
     );
     if (hadExistingWork) {
-      stateRef.current = { ...current, busyAction: 'preserving-media' };
-      setState(prev => ({ ...prev, busyAction: 'preserving-media' }));
       try {
         const preserved = await prepareMediaReplacementRef.current({
           allowMissingSource: isRelinkingMissingSource,
@@ -1413,6 +1395,8 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
           throw new Error('The current subtitle project could not be saved with its source media. The selected file was not opened.');
         }
         if (
+          mediaSelectionEpochRef.current !== selectionEpoch
+          ||
           sourceMediaEpochRef.current !== startingEpoch
           || stateRef.current.videoFile !== current.videoFile
         ) {
@@ -1437,34 +1421,32 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
     }
 
     const cur = stateRef.current;
-    const knownSourceName = cur.videoFileName || cur.sourceAsset?.fileName || '';
-    const isReattachingMedia = Boolean(
-      !cur.sourceMediaChanged
-      &&
-      !cur.videoFile
-      && (cur.projectId || cur.videoFileName || cur.sourceAssetId || cur.segments.length)
-      && knownSourceName
-      && knownSourceName === file.name
-    );
-    const isExpiredSessionRelink = Boolean(
-      !cur.sourceMediaChanged
-      &&
-      cur.relinkSourceMedia
-      && cur.videoFile
-      && knownSourceName
-      && knownSourceName === file.name
-    );
-    const relinkSourceMedia = isReattachingMedia || isExpiredSessionRelink;
-    const keepExistingWork = Boolean(
-      cur.projectId
-      || cur.videoFile
-      || cur.videoFileName
-      || cur.sourceAssetId
-      || cur.segments.length
-      || cur.exportHistory.length
-    );
+    const savedFingerprint = cur.sourceMediaFingerprint
+      || (cur.videoFile ? await fingerprintMediaFile(cur.videoFile) : null);
+    if (
+      mediaSelectionEpochRef.current !== selectionEpoch
+      || sourceMediaEpochRef.current !== startingEpoch
+      || stateRef.current.videoFile !== cur.videoFile
+    ) {
+      return { accepted: false, relinked: false };
+    }
+    const mediaSelection = resolveSourceMediaSelection({
+      current: cur,
+      savedFingerprint,
+      candidateFingerprint,
+    });
+    const {
+      isSameSource,
+      relinkSourceMedia,
+      keepExistingWork,
+      sourceMediaChanged,
+    } = mediaSelection;
+    if (mediaSelectionEpochRef.current !== selectionEpoch) {
+      return { accepted: false, relinked: false };
+    }
     sourceMediaEpochRef.current += 1;
-    sourceUploadRef.current = null;
+    const selectedSourceEpoch = sourceMediaEpochRef.current;
+    invalidatePendingUpload();
     const controller = abortRef.current;
     abortRef.current = null;
     controller?.abort();
@@ -1480,11 +1462,12 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
         ...prev,
         videoFile: file,
         videoFileName: file.name || null,
-        sourceAssetId: null,
-        sourceAsset: null,
+        sourceAssetId: isSameSource ? cur.sourceAssetId : null,
+        sourceAsset: isSameSource ? cur.sourceAsset : null,
+        sourceMediaFingerprint: candidateFingerprint,
         sourceMediaStatus: { state: 'saving', message: 'Media is ready locally. Saving a durable copy for this project…' },
         relinkSourceMedia,
-        sourceMediaChanged: keepExistingWork && !relinkSourceMedia,
+        sourceMediaChanged,
         videoUrl: nextUrl,
         isAudioOnly: audioOnly,
         hasAudioStream: true,
@@ -1507,8 +1490,26 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
         },
       };
     });
-    return { accepted: true, relinked: isReattachingMedia, preservedWork: keepExistingWork };
-  }, [onNotify]);
+    if (!hadExistingWork) {
+      void candidateFingerprintPromise.then(fingerprint => {
+        if (
+          !fingerprint
+          || sourceMediaEpochRef.current !== selectedSourceEpoch
+          || stateRef.current.videoFile !== file
+        ) {
+          return;
+        }
+        const next = { ...stateRef.current, sourceMediaFingerprint: fingerprint };
+        stateRef.current = next;
+        setState(prev => (
+          prev.videoFile === file
+            ? { ...prev, sourceMediaFingerprint: fingerprint }
+            : prev
+        ));
+      });
+    }
+    return { accepted: true, relinked: relinkSourceMedia, preservedWork: keepExistingWork };
+  }, [invalidatePendingUpload, onNotify]);
 
   const importSubtitleFile = useCallback(async file => {
     try {
@@ -1558,7 +1559,7 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
 
   const clearWorkspace = useCallback(() => {
     sourceMediaEpochRef.current += 1;
-    sourceUploadRef.current = null;
+    invalidatePendingUpload();
     const controller = abortRef.current;
     abortRef.current = null;
     controller?.abort();
@@ -1574,6 +1575,7 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
       videoFileName: null,
       sourceAssetId: null,
       sourceAsset: null,
+      sourceMediaFingerprint: null,
       sourceMediaStatus: { state: 'empty', message: '' },
       relinkSourceMedia: false,
       sourceMediaChanged: false,
@@ -1597,7 +1599,7 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
       options: { ...prev.options, spillApprovals: DEFAULT_OPTIONS.spillApprovals },
       status: { message: '', error: false },
     }));
-  }, [bumpTranscriptEpoch]);
+  }, [bumpTranscriptEpoch, invalidatePendingUpload]);
 
   const updateOption = useCallback((key, value) => {
     setState(prev => {
@@ -1845,6 +1847,14 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
       }
 
       const file = createSourceMediaFile(binary, snapshot);
+      const actualFingerprint = await fingerprintMediaFile(file);
+      const savedFingerprint = snapshot?.payload?.sourceMediaFingerprint || null;
+      const restoredIdentity = classifySourceMediaIdentity({
+        savedFingerprint,
+        candidateFingerprint: actualFingerprint,
+      });
+      const identityMismatch = Boolean(savedFingerprint)
+        && restoredIdentity !== SOURCE_MEDIA_IDENTITY.SAME;
       const videoUrl = typeof URL?.createObjectURL === 'function' ? URL.createObjectURL(file) : '';
       if (!isCurrent()) {
         revokeUrl(videoUrl);
@@ -1853,14 +1863,23 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
       setRestoreState({
         videoFile: file,
         videoFileName: file.name || snapshot?.payload?.videoFileName || null,
+        sourceMediaFingerprint: actualFingerprint || savedFingerprint,
+        ...(identityMismatch ? { sourceMediaChanged: true } : {}),
         videoUrl,
         isAudioOnly: isAudioOnlyFile(file),
         hasAudioStream: true,
         sourceMediaStatus: {
           state: 'ready',
-          message: `Restored ${file.name || 'saved media'} from project storage.`,
+          message: identityMismatch
+            ? `The restored media does not match the project's saved fingerprint. Review the subtitles before processing.`
+            : `Restored ${file.name || 'saved media'} from project storage.`,
         },
-        status: { message: `Source media restored: ${file.name || 'saved media'}.`, error: false },
+        status: {
+          message: identityMismatch
+            ? 'Saved media identity changed; review the source and current subtitles.'
+            : `Source media restored: ${file.name || 'saved media'}.`,
+          error: identityMismatch,
+        },
       });
       return true;
     } catch (error) {
@@ -1891,7 +1910,10 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
       id: current.projectId,
       sourceAssetId: current.sourceAssetId,
       sourceAsset: current.sourceAsset,
-      payload: { videoFileName: current.videoFileName },
+      payload: {
+        videoFileName: current.videoFileName,
+        sourceMediaFingerprint: current.sourceMediaFingerprint,
+      },
     };
     setState(prev => ({
       ...prev,
@@ -1915,8 +1937,11 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
     const projectId = snapshot.id || '';
     const sourceAssetId = snapshot.sourceAssetId || snapshot.sourceAsset?.id || null;
     const videoFileName = typeof payload.videoFileName === 'string' ? payload.videoFileName : null;
+    const sourceMediaFingerprint = typeof payload.sourceMediaFingerprint === 'string'
+      ? payload.sourceMediaFingerprint
+      : null;
     const epoch = ++sourceMediaEpochRef.current;
-    sourceUploadRef.current = null;
+    invalidatePendingUpload();
     const activeTask = abortRef.current;
     abortRef.current = null;
     activeTask?.abort();
@@ -1932,6 +1957,7 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
       revision: snapshot.revision || 1,
       sourceAssetId,
       sourceAsset: snapshot.sourceAsset || null,
+      sourceMediaFingerprint,
       videoFile: null,
       videoFileName,
       videoUrl: '',
@@ -1971,7 +1997,7 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
     if (sourceAssetId) {
       void hydrateSourceMediaAsset({ projectId, assetId: sourceAssetId, epoch, snapshot });
     }
-  }, [bumpTranscriptEpoch, hydrateSourceMediaAsset]);
+  }, [bumpTranscriptEpoch, hydrateSourceMediaAsset, invalidatePendingUpload]);
 
   const applyExternalProjectUpdate = useCallback(snapshot => {
     if (!snapshot) return;
@@ -1993,6 +2019,9 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
         sourceMediaChanged: payload.sourceReviewRequired !== undefined
           ? Boolean(payload.sourceReviewRequired)
           : prev.sourceMediaChanged,
+        sourceMediaFingerprint: payload.sourceMediaFingerprint !== undefined
+          ? payload.sourceMediaFingerprint
+          : prev.sourceMediaFingerprint,
         speakerNames: typeof payload.speakerNames === 'object' && payload.speakerNames ? payload.speakerNames : prev.speakerNames,
         history: nextSegments !== null ? createEmptySubtitleHistory() : prev.history,
         options: rawOpts ? normalizeRestoredSubtitleOptions(rawOpts, prev.options) : prev.options,
@@ -2040,6 +2069,7 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
       videoFileName: current.videoFileName || current.videoFile?.name || null,
       sourceAssetId: current.sourceAssetId || null,
       sourceAsset: current.sourceAsset || null,
+      sourceMediaFingerprint: current.sourceMediaFingerprint || null,
       mediaDuration: Number.isFinite(Number(mediaDuration)) && Number(mediaDuration) > 0 ? Number(mediaDuration) : undefined,
       segments: current.segments,
       speakerNames: current.speakerNames,
@@ -2052,112 +2082,6 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
       exportHistory: current.exportHistory,
     });
   }, [mediaDuration]);
-
-  const ensureSourceMediaPersisted = useCallback(async ({
-    markDirty = true,
-    requireAvailable = false,
-  } = {}) => {
-    const current = stateRef.current;
-    if (current.sourceAssetId || !current.videoFile) {
-      if (requireAvailable && current.videoFileName && !current.sourceAssetId && !current.videoFile) {
-        const message = 'The saved source file is unavailable and has no durable asset. Re-link it before replacing or resetting this project.';
-        setState(prev => ({
-          ...prev,
-          sourceMediaStatus: { state: 'missing', message },
-          status: { message, error: true },
-        }));
-        throw new Error(message);
-      }
-      return true;
-    }
-
-    const file = current.videoFile;
-    const projectId = current.projectId || null;
-    const epoch = sourceMediaEpochRef.current;
-    const inFlight = sourceUploadRef.current;
-    let uploadPromise;
-    if (inFlight?.file === file && inFlight.projectId === projectId && inFlight.epoch === epoch) {
-      uploadPromise = inFlight.promise;
-    } else {
-      const upload = uploadSubtitleSourceMedia({
-        file,
-        assetRepository: services?.assetRepository,
-        projectId,
-      }).then(sourceAsset => {
-        const latest = stateRef.current;
-        if (
-          sourceMediaEpochRef.current !== epoch
-          || latest.projectId !== (projectId || '')
-          || latest.videoFile !== file
-        ) {
-          return false;
-        }
-        const updated = {
-          ...latest,
-          sourceAssetId: sourceAsset.id,
-          sourceAsset,
-          sourceMediaStatus: {
-            state: 'ready',
-            message: `Source media saved to project storage: ${sourceAsset.fileName}.`,
-          },
-          status: { message: `Source media saved: ${sourceAsset.fileName}.`, error: false },
-        };
-        stateRef.current = updated;
-        setState(prev => (
-          prev.projectId === (projectId || '') && prev.videoFile === file
-            ? {
-              ...prev,
-              sourceAssetId: sourceAsset.id,
-              sourceAsset,
-              sourceMediaStatus: updated.sourceMediaStatus,
-              status: updated.status,
-            }
-            : prev
-        ));
-        return true;
-      }).catch(error => {
-        const latest = stateRef.current;
-        if (
-          sourceMediaEpochRef.current === epoch
-          && latest.projectId === (projectId || '')
-          && latest.videoFile === file
-        ) {
-          const message = error?.message || 'Source media could not be saved. Retry before leaving or replacing this project.';
-          const updated = {
-            ...latest,
-            sourceMediaStatus: { state: 'error', message },
-            status: { message, error: true },
-          };
-          stateRef.current = updated;
-          setState(prev => (
-            prev.projectId === (projectId || '') && prev.videoFile === file
-              ? { ...prev, sourceMediaStatus: updated.sourceMediaStatus, status: updated.status }
-              : prev
-          ));
-        }
-        throw error;
-      }).finally(() => {
-        if (sourceUploadRef.current?.promise === uploadPromise) sourceUploadRef.current = null;
-      });
-      uploadPromise = upload;
-      sourceUploadRef.current = { file, projectId, epoch, promise: uploadPromise };
-      const latest = {
-        ...stateRef.current,
-        sourceMediaStatus: { state: 'saving', message: 'Saving a durable copy of the source media…' },
-      };
-      stateRef.current = latest;
-      setState(prev => (
-        prev.projectId === (projectId || '') && prev.videoFile === file
-          ? { ...prev, sourceMediaStatus: latest.sourceMediaStatus }
-          : prev
-      ));
-    }
-
-    const persisted = await uploadPromise;
-    if (!persisted) return false;
-    if (markDirty) autosaveRef.current?.markDirty?.();
-    return true;
-  }, [services]);
 
   const buildSnapshot = useCallback(() => {
     const current = stateRef.current;
@@ -2177,6 +2101,7 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
       state.videoFileName,
       state.sourceAssetId,
       state.sourceAsset,
+      state.sourceMediaFingerprint,
       state.sourceMediaChanged,
       mediaDuration,
       state.speakerNames,
@@ -2210,15 +2135,7 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
     },
   });
   autosaveRef.current = autosave;
-  prepareMediaReplacementRef.current = async ({ allowMissingSource = false } = {}) => {
-    const persisted = await ensureSourceMediaPersisted({
-      markDirty: false,
-      requireAvailable: !allowMissingSource,
-    });
-    if (!persisted) return false;
-    autosaveRef.current?.markDirty?.();
-    return autosaveRef.current?.flush?.() ?? true;
-  };
+  prepareMediaReplacementRef.current = sourceMediaPersistence.prepareMediaReplacement;
 
   const handleRestoreDraft = useCallback(snapshot => {
     autosave.resetProject(snapshot?.id || '', snapshot?.revision || 1);
@@ -2239,12 +2156,13 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
         segments: state.segments,
         videoFileName: state.videoFileName,
         sourceReviewRequired: Boolean(state.sourceMediaChanged),
+        sourceMediaFingerprint: state.sourceMediaFingerprint || null,
         speakerNames: state.speakerNames,
       subtitleOptions: state.options,
       terminology: state.terminology,
       exportHistory: state.exportHistory,
     },
-  }), [state.projectId, state.projectTitle, state.revision, state.sourceAssetId, state.sourceAsset, state.segments, state.videoFileName, state.speakerNames, state.options, state.terminology, state.exportHistory, state.sourceMediaChanged]);
+  }), [state.projectId, state.projectTitle, state.revision, state.sourceAssetId, state.sourceAsset, state.sourceMediaFingerprint, state.segments, state.videoFileName, state.speakerNames, state.options, state.terminology, state.exportHistory, state.sourceMediaChanged]);
 
   const recovery = useProjectRecovery({
     projectId: state.projectId,
@@ -2258,11 +2176,57 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
     onNotify,
   });
 
-  const preserveSourceMediaForNewProject = useCallback(async () => {
-    const persisted = await ensureSourceMediaPersisted({ markDirty: false, requireAvailable: true });
-    if (!persisted) return false;
-    return true;
-  }, [ensureSourceMediaPersisted]);
+  const conflictResolution = useProjectConflictResolution({
+    autosave,
+    projectRepository,
+    workspace: 'subtitles',
+    buildSnapshot,
+    prepareSnapshotForNewProject: async () => {
+      const persisted = await ensureSourceMediaPersisted({
+        markDirty: false,
+        requireAvailable: true,
+      });
+      if (!persisted) throw new Error('Source media could not be preserved for the new project.');
+      return buildProjectSnapshot();
+    },
+    onSaveAsNew: (saved, forkSnapshot) => {
+      const current = stateRef.current;
+      const next = {
+        ...current,
+        projectId: saved.id,
+        projectTitle: saved.title || current.projectTitle,
+        revision: saved.revision || 1,
+        sourceAssetId: saved.sourceAssetId || forkSnapshot.sourceAssetId || current.sourceAssetId,
+        sourceAsset: saved.sourceAsset || forkSnapshot.sourceAsset || current.sourceAsset,
+      };
+      stateRef.current = next;
+      setState(prev => ({
+        ...prev,
+        projectId: next.projectId,
+        projectTitle: next.projectTitle,
+        revision: next.revision,
+        sourceAssetId: next.sourceAssetId,
+        sourceAsset: next.sourceAsset,
+      }));
+      onNotify?.({
+        kind: 'success',
+        title: 'Local edits saved as a new project',
+        message: 'The remote version was left unchanged.',
+      });
+    },
+    onLoadLatest: latest => {
+      loadProjectFromSnapshot(latest);
+      recovery.checkForDraft(latest);
+      void recovery.verifyAssets(latest);
+      onNotify?.({
+        kind: 'info',
+        title: 'Latest project loaded',
+        message: 'Your local edits are available in the recovery banner as a separate draft.',
+      });
+    },
+    logger: services?.logger,
+  });
+  const autosaveWithConflictResolution = { ...autosave, ...conflictResolution };
 
   const confirmSourceMediaReview = useCallback(() => {
     const current = stateRef.current;
@@ -2287,29 +2251,6 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
     autosaveRef.current?.markDirty?.();
     return true;
   }, []);
-
-  const prepareForProjectTransition = useCallback(async () => {
-    const current = stateRef.current;
-    const hasWork = Boolean(
-      current.projectId
-      || current.videoFile
-      || current.videoFileName
-      || current.sourceAssetId
-      || current.segments.length
-      || current.exportHistory.length
-    );
-    if (!hasWork) return true;
-    const persisted = await ensureSourceMediaPersisted({ markDirty: false, requireAvailable: true });
-    if (!persisted) return false;
-    autosave.markDirty();
-    return autosave.flush();
-  }, [autosave, ensureSourceMediaPersisted]);
-
-  const persistCurrentProject = useCallback(async () => {
-    const persisted = await ensureSourceMediaPersisted({ markDirty: false });
-    if (!persisted) return false;
-    return autosave.saveNow();
-  }, [autosave, ensureSourceMediaPersisted]);
 
   const getTtsHandoff = useCallback((speakerId = ttsSpeakerId, selectedIds = null) => {
     const idSet = selectedIds?.length ? new Set(selectedIds) : null;
@@ -2420,7 +2361,7 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
     setTtsSpeakerId,
     projectId: state.projectId,
     projectTitle: state.projectTitle,
-    autosave,
+    autosave: autosaveWithConflictResolution,
     recovery,
     flushProjectSave: persistCurrentProject,
     prepareForProjectTransition,

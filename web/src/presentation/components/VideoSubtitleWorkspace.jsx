@@ -1198,7 +1198,7 @@ export function VideoSubtitleWorkspace({
     else void ctrl.translateNow();
   };
   const requestMediaTranscription = () => {
-    if (state.sourceMediaChanged && state.segments.length) {
+    if (state.segments.length && (state.sourceMediaChanged || !state.relinkSourceMedia)) {
       setPendingMediaTranscriptReplacement(true);
       return;
     }
@@ -1569,8 +1569,8 @@ export function VideoSubtitleWorkspace({
           <div>
             <strong id="subtitle-media-replacement-title">Replace subtitles with a transcript from this media?</strong>
             <p>
-              This file differs from the source used for the current cues. Generating a new transcript replaces cue text,
-              translations, timing, speaker assignments, and cue-linked voice takes. The current source file and export history remain saved.
+              Generating a new transcript replaces cue text, translations, timing, speaker assignments, and cue-linked voice takes.
+              This also applies when transcribing the same source again. The current source file and export history remain saved.
             </p>
           </div>
           <div className="subtitle-workflow-actions">

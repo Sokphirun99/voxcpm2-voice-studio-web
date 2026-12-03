@@ -13,6 +13,25 @@ import { JOB_STATUS, createProductionJob } from '../../src/domain/productionJobs
 
 const WEB_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 
+async function waitForMediaSelection(container, act, expectedFileName) {
+  let button = null;
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    button = container.querySelector('#subtitle-extract-btn');
+    const selectedFileName = container.querySelector('.subtitle-upload-copy')?.querySelector('strong')?.textContent;
+    if (
+      button
+      && selectedFileName === expectedFileName
+      && !(button.disabled || button.hasAttribute('disabled'))
+    ) {
+      return;
+    }
+    await act(async () => {
+      await new Promise(resolve => setTimeout(resolve, 10));
+    });
+  }
+  assert.fail(`media selection did not finish for ${expectedFileName} (button=${button?.textContent || 'missing'})`);
+}
+
 function createTestWavBlob(durationMs = 200) {
   const sampleRate = 48000;
   const frames = Math.max(1, Math.round((sampleRate * durationMs) / 1000));
@@ -506,10 +525,10 @@ test('R3-09 mounted workflow: audio/subtitle modes, mixing/ducking sliders, orig
     hasAudioStreamResponse = false;
     const silentFileInput = reopenedPanel.querySelector('#subtitle-video-input');
     await act(async () => {
-      silentFileInput.files = [new File(['mp4bytes'], 'silent_capture.mp4', { type: 'video/mp4' })];
+      silentFileInput.files = [new File(['silent-media-bytes'], 'silent_capture.mp4', { type: 'video/mp4' })];
       silentFileInput.dispatchEvent({ type: 'change', bubbles: true });
-      await new Promise(r => setTimeout(r, 30));
     });
+    await waitForMediaSelection(reopenedPanel, act, 'silent_capture.mp4');
     await act(async () => { reopenedPanel.querySelector('#subtitle-extract-btn').click(); });
     const mediaReplacementConfirmation = [...reopenedPanel.querySelectorAll('.subtitle-destructive-confirm')]
       .find(section => section.querySelector('#subtitle-media-replacement-title'));

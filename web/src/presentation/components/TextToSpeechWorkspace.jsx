@@ -52,6 +52,7 @@ import { persistTakeAsset, resolveTakeAudioUrl } from '../../data/takeAssetStora
 import { useStudioServices } from '../StudioContext.jsx';
 import { resolveEffectiveSeed } from '../hooks/useCharacterActions.js';
 import { useProjectAutosave } from '../hooks/useProjectAutosave.js';
+import { useProjectConflictResolution } from '../hooks/useProjectConflictResolution.js';
 import { useProjectRecovery } from '../hooks/useProjectRecovery.js';
 import { useSpeechSynthesis } from '../hooks/useSpeechSynthesis.js';
 import { useSpeechVerification } from '../hooks/useSpeechVerification.js';
@@ -1061,6 +1062,48 @@ function useTextToSpeechWorkspace({ shared, hidden, actionsRef, externalScript: 
     onNotify: shared.onNotify,
   });
 
+  const conflictResolution = useProjectConflictResolution({
+    autosave,
+    projectRepository,
+    workspace: 'tts',
+    buildSnapshot,
+    onSaveAsNew: saved => {
+      projectIdRef.current = saved.id;
+      setProjectId(saved.id);
+      setProjectTitle(saved.title || projectTitle);
+      setProjectRevision(saved.revision || 1);
+      shared.onNotify?.({
+        type: 'success',
+        message: 'Local edits were saved as a new project. The remote version was left unchanged.',
+      });
+    },
+    onLoadLatest: snapshot => {
+      projectIdRef.current = snapshot.id || '';
+      synthesis.clearTakes?.();
+      applyProjectSnapshotToTts(snapshot, {
+        setProjectId,
+        setProjectTitle,
+        setProjectRevision,
+        setScript,
+        setSegments,
+        setOptions,
+        setProjectTerminology,
+        setProjectSourceLanguage,
+        setExportHistory,
+        allVoices: allVoicesRef.current,
+        characterActions: characterActionsRef.current,
+      });
+      recovery.checkForDraft(snapshot);
+      void recovery.verifyAssets(snapshot);
+      shared.onNotify?.({
+        type: 'info',
+        message: 'The latest project was loaded. Your local edits are available in the recovery banner.',
+      });
+    },
+    logger,
+  });
+  const autosaveWithConflictResolution = { ...autosave, ...conflictResolution };
+
   if (actionsRef) {
     actionsRef.current = {
       focusScript: () => scriptRef.current?.focus(),
@@ -1166,7 +1209,7 @@ function useTextToSpeechWorkspace({ shared, hidden, actionsRef, externalScript: 
         setProjectRevision(1);
         recovery.discardDraft?.();
       },
-      autosave,
+      autosave: autosaveWithConflictResolution,
     };
   }
   const count = countGraphemes(script);
@@ -1204,7 +1247,7 @@ function useTextToSpeechWorkspace({ shared, hidden, actionsRef, externalScript: 
     logger, glossaryRepository, assetRepository, projectId, projectTitle,
     terminologyCtrl, projectTerminology, projectSourceLanguage, exportHistory,
     synthesis, activeCharacter, activeAnchor, actions: characterActions,
-    count, isOverLimit, generateDisabled, autosave, recovery,
+    count, isOverLimit, generateDisabled, autosave: autosaveWithConflictResolution, recovery,
   };
   return { state, ctrl };
 }

@@ -3,7 +3,7 @@
 **Branch:** `stage-phirun`  
 **Baseline commit:** `5d6d8e3b73a35e320f33018c6a0526bd1b6b3854`  
 **Baseline date:** 2026-12-02  
-**Status:** Implementation and isolated synthetic-media acceptance review complete; conditional pending owner review and real screen-reader validation. Results and limitations are recorded in `docs/Voice-Studio-UX-V3-Phase-6-Acceptance.md`.
+**Status:** Initial implementation and isolated synthetic-media review are complete. The safety follow-up and bounded architecture refactor are implemented; automated checks pass. Acceptance remains conditional pending owner review, refreshed browser/responsive/theme checks, and real screen-reader validation.
 
 ## Goal and approved scope
 
@@ -69,7 +69,9 @@ No schema, dependency or engine changes are planned. Reverting only Phase 6 sour
 - All 29 acceptance scenarios have evidence or explicit blockers; viewport, keyboard and assistive-technology limitations are stated accurately.
 - The acceptance record names every modified file and remaining release blocker. Stop before Phase 7. No commit, push or deployment.
 
-## Final verification and acceptance — 2026-12-03
+## Initial Phase 6 verification and acceptance — 2026-12-03
+
+These results are the evidence for the original Phase 6 implementation. The safety follow-up below has additional checks recorded separately so its results are not conflated with this earlier run.
 
 - `cd web && npm test -- --test-reporter=spec` — **718 passed, 0 failed**.
 - `cd web && npm run lint` — passed; 212 files checked.
@@ -82,3 +84,27 @@ No schema, dependency or engine changes are planned. Reverting only Phase 6 sour
 - One same-session reopen produced a revision conflict (`expected 7, found 8`) and Visible Retry recovered at revision 9 without data loss. Review confirmed the autosave hook’s in-flight guard and the storage queue’s serialized expected-revision check. A controlled parallel-write race against a separate disposable synthetic fixture returned one `200`/revision 2 and one `409 REVISION_CONFLICT` (`expected 1, found 2`). This confirms expected stale-writer protection but not the historical writer; no code change was justified. The final restart/reload/reopen and MP4 export completed without conflict.
 - The 29-scenario evidence and explicit blockers are in `docs/Voice-Studio-UX-V3-Phase-6-Acceptance.md`. P6-11 passed with a controlled partial-response fault injected after the live translator returned a complete batch; the cue-only retry went through the real translator and preserved the edited cue. The model’s natural partial-failure behavior was not induced. P6-28 remains partial pending screen-reader validation, and the recovered revision conflict remains under investigation. This is conditional acceptance, not production readiness.
 - No commit, push, deployment, engine modification, migration, live user-data test, or Phase 7 work occurred.
+
+## Safety follow-up and bounded architecture refactor — 2026-12-03
+
+The follow-up addresses evidence-backed data-loss and stale-state risks without changing the application’s project/repository/service structure:
+
+- Project opens now fetch the current snapshot rather than trusting list-card payloads. Overlapping opens and editor changes while a fetch is pending cannot activate a stale snapshot.
+- A revision conflict stops automatic retries against a newly fetched revision. The user can save local edits as a separate project or preserve a recoverable local draft before loading the verified latest project.
+- Source-media identity and selection-state policy use a versioned chunked content fingerprint, not a filename. Same, different and uncertain identity are pure-domain outcomes; uncertain media requires review.
+- Re-transcribing existing cues requires explicit confirmation, including for the current source. Cancellation and failure retain reviewed cues.
+- Source upload/restoration moved to `data/subtitleSourceMedia.js`; upload deduplication and save-before-transition logic moved to `useSubtitleSourceMediaPersistence`; media-selection policy is now a pure `sourceMediaIdentity` decision. The shared `useProjectConflictResolution` hook remains the common conflict-action seam. The existing workspace controllers, project repository, project IDs and record envelope remain in use.
+- This is a bounded reduction, not a controller rewrite: `useVideoSubtitles.js` decreased from 2,711 lines before the extraction to 2,501 lines (210 fewer). It is also 59 lines smaller than the 2,560-line file at `HEAD`; source-selection orchestration stays in the existing controller.
+- Architecture context, boundaries, and the two safety decisions are recorded in `docs/architecture/`.
+
+Verification on the uncommitted follow-up working tree:
+
+- `cd web && npm test -- --test-reporter=spec` — **732 passed, 0 failed**.
+- `cd web && npm run lint` — passed; 220 files checked.
+- `cd web && npm run build` — passed. Vite reports the main JavaScript chunk at 1,050.25 kB, above its 500 kB advisory threshold.
+- `cd media && .venv/bin/pytest -q tests` — **87 passed**; one Starlette/httpx `TestClient` deprecation warning.
+- `git diff --check` — passed.
+- `./studio.sh status` — engine, media service, storage and studio report healthy; the two studio proxy probes returned HTTP 200. This was a status/health check only; no live project or asset data was read or changed.
+- The in-app browser was paired-offline. Post-follow-up viewport/theme checks and browser interaction checks could not be repeated; the initial Phase 6 results above remain historical and are not evidence for the new conflict UI or fingerprint flow. VoiceOver remains unverified and requires a person.
+
+No commit, push, deployment, engine modification, migration, live user-data test, or Phase 7 work occurred.

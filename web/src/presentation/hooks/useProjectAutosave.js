@@ -68,17 +68,6 @@ function calculateNextRevision(saved, expectedRevision) {
   return expectedRevision ? expectedRevision + 1 : DEFAULT_INITIAL_REVISION;
 }
 
-async function resolveLatestRevisionIfConflict(repo, id, isConflict) {
-  if (!isConflict || !id || typeof repo?.getProject !== 'function') return undefined;
-  try {
-    const remote = await repo.getProject(id);
-    const remoteRev = Number(remote?.revision);
-    return Number.isFinite(remoteRev) && remoteRev > 0 ? remoteRev : undefined;
-  } catch (err) {
-    return undefined;
-  }
-}
-
 async function performSaveExecution(ctx) {
   const { repo, id, expectedRevision, snapshot } = ctx;
   const saveOptions = expectedRevision ? { expectedRevision } : {};
@@ -138,17 +127,20 @@ function handlePostSuccessDirty(refs, debounceMs, isUnmounting, updateStatus, sc
   scheduleDebouncedSave(debounceMs);
 }
 
-function backupLocalDraft(refs, workspace, logger) {
+function backupLocalDraft(refs, workspace, logger, { conflict = false } = {}) {
   try {
     const snap = refs.buildSnapshotRef.current?.();
     if (!snap) return;
+    const snapshot = conflict ? { ...snap, id: '' } : snap;
+    if (conflict) delete snapshot.revision;
     saveProjectDraft({
       draft: {
         projectId: refs.projectIdRef.current || snap.id || null,
         workspace,
-        snapshot: snap,
+        snapshot,
         revision: refs.revisionRef.current || 1,
         timestamp: new Date().toISOString(),
+        conflict,
       },
       logger,
     });
@@ -166,10 +158,8 @@ function clearLocalDraft(refs, workspace, nextId, previousId, logger) {
   }
 }
 
-async function prepareSaveContext(refs, repo, snapshot) {
+function prepareSaveContext(refs, repo, snapshot) {
   const id = refs.projectIdRef.current || snapshot.id || null;
-  const remoteRev = await resolveLatestRevisionIfConflict(repo, id, refs.isConflictRef.current);
-  if (remoteRev) refs.revisionRef.current = remoteRev;
   const expectedRevision = resolveExpectedRevision(refs.revisionRef.current, refs.hasPersistedRef.current);
   return { repo, id, expectedRevision, snapshot };
 }
@@ -188,7 +178,7 @@ async function runSavePipeline(ctx, saveOpts) {
     if (!snapshot || typeof snapshot !== 'object') {
       throw new Error('Project content changed before it could be saved.');
     }
-    const saveCtx = await prepareSaveContext(refs, repo, snapshot);
+    const saveCtx = prepareSaveContext(refs, repo, snapshot);
     const outcome = await performSaveExecution(saveCtx);
     return applySaveSuccess(outcome, saveOpts.isUnmounting);
   } catch (err) {
@@ -268,12 +258,18 @@ export function useProjectAutosave({
   const scheduleDebouncedSave = useCallback(delayMs => {
     changeVersionRef.current += 1;
     dirtyRef.current = true;
-    updateStatus(AUTOSAVE_STATUS.DIRTY, false);
-    if (enableDraftBackup) backupLocalDraft(refs, workspace, callbacks.current.logger);
+    if (enableDraftBackup) {
+      backupLocalDraft(refs, workspace, callbacks.current.logger, { conflict: isConflictRef.current });
+    }
     if (timerRef.current) {
       globalThis.clearTimeout(timerRef.current);
       timerRef.current = null;
     }
+    if (isConflictRef.current) {
+      updateStatus(AUTOSAVE_STATUS.ERROR, false);
+      return;
+    }
+    updateStatus(AUTOSAVE_STATUS.DIRTY, false);
     timerRef.current = globalThis.setTimeout(() => {
       timerRef.current = null;
       void executeSaveRef.current?.();
@@ -304,6 +300,9 @@ export function useProjectAutosave({
     dirtyRef.current = true;
     const conflict = isConflictError(err);
     isConflictRef.current = conflict;
+    if (conflict && enableDraftBackup) {
+      backupLocalDraft(refs, workspace, callbacks.current.logger, { conflict: true });
+    }
     if (!isUnmounting && isMountedRef.current) {
       setError(err);
       setIsConflict(conflict);
@@ -316,13 +315,14 @@ export function useProjectAutosave({
       revision: revisionRef.current,
     });
     return null;
-  }, [updateStatus]);
+  }, [updateStatus, enableDraftBackup, workspace]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const executeSave = useCallback(async (saveOpts = {}) => {
     if (timerRef.current) {
       globalThis.clearTimeout(timerRef.current);
       timerRef.current = null;
     }
+    if (isConflictRef.current) return null;
     if (inFlightRef.current) {
       pendingSaveRef.current = true;
       return null;

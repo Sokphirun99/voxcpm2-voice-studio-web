@@ -2,9 +2,9 @@
 
 **Phase:** Subtitle & Translation  
 **Branch:** `stage-phirun`  
-**Reviewed HEAD / baseline:** `5d6d8e3b73a35e320f33018c6a0526bd1b6b3854`  
+**Starting baseline commit:** `5d6d8e3b73a35e320f33018c6a0526bd1b6b3854`
 **Verification date:** 2026-12-03  
-**Status:** Implementation and isolated synthetic-media acceptance review complete; **conditional, pending owner review and real screen-reader validation**. The live media round-trip, rendered MP4 export, and storage-process-restart reopen are verified; full assistive-technology acceptance remains unverified.  
+**Status:** Initial implementation and isolated synthetic-media acceptance review complete; safety follow-up automated checks pass. **Conditional, pending owner review, refreshed browser/responsive/theme checks, and real screen-reader validation.** The live media round-trip, rendered MP4 export, and storage-process-restart reopen are verified for the initial Phase 6 implementation; they were not rerun for the follow-up.
 **Scope:** Local source changes, deterministic tests, and synthetic-media browser validation against the existing loopback media service with isolated temporary storage. No commit, push, deployment, engine update, schema migration, dependency installation, or real user-data test was performed.
 
 ## Outcome
@@ -124,9 +124,74 @@ Phase documentation:
 
 The user-provided Phase 06 specification is not included in the changes above and was not edited.
 
+## Safety follow-up and architecture refactor
+
+The follow-up adds focused protections without replacing the existing workspace controllers or changing project IDs, asset IDs, the record envelope, repositories, or local media services:
+
+- Project openings fetch the current project snapshot. A failed fetch or an obsolete overlapping request leaves the current editor active.
+- `useProjectAutosave` no longer fetches a newer revision and silently retries a stale snapshot. It records a conflict draft and blocks further saves until the user saves local edits as a new project or saves a recoverable draft and loads a verified latest project.
+- Subtitle source matching is based on a versioned, bounded-memory content fingerprint. Equal valid fingerprints establish a match; different bytes are different; unavailable evidence is uncertain and requires review. Filename equality is not trusted.
+- Re-transcription with existing cues requires explicit confirmation even if the selected file is the same source. Cancel/failure paths retain existing cue work.
+- The bounded refactor extracts file hashing and source-asset transfer/restoration to the data layer, source-selection policy to the pure domain layer, and conflict/source-persistence coordination to presentation hooks. The existing TTS and subtitle workspace state owners remain in place.
+- `useVideoSubtitles.js` is 2,501 lines, down from 2,711 in the pre-extraction working tree (210 fewer). It is also 59 lines smaller than the 2,560-line file at `HEAD`. This is a measurable, bounded reduction; the callback that commits a media selection remains in the existing controller rather than introducing another workspace controller.
+- Architecture boundaries and rationale are documented in `docs/architecture/README.md` and ADR-0001/ADR-0002.
+
+### Follow-up files
+
+Implementation:
+
+- `web/src/data/mediaFingerprint.js` (new)
+- `web/src/data/subtitleSourceMedia.js` (new)
+- `web/src/domain/sourceMediaIdentity.js` (new)
+- `web/src/domain/projectRecovery.js`
+- `web/src/domain/projects.js`
+- `web/src/presentation/components/ProjectAutosaveBadge.jsx`
+- `web/src/presentation/components/Studio.jsx`
+- `web/src/presentation/components/TextToSpeechWorkspace.jsx`
+- `web/src/presentation/components/VideoSubtitleWorkspace.jsx`
+- `web/src/presentation/hooks/useProjectAutosave.js`
+- `web/src/presentation/hooks/useProjectConflictResolution.js` (new)
+- `web/src/presentation/hooks/useSubtitleSourceMediaPersistence.js` (new)
+- `web/src/presentation/hooks/useVideoSubtitles.js`
+- `web/src/presentation/styles/studio.css`
+
+Tests:
+
+- `web/tests/data/mediaFingerprint.test.js` (new)
+- `web/tests/data/subtitleSourceMedia.test.js` (new)
+- `web/tests/domain/projectRecovery.test.js`
+- `web/tests/domain/projects.test.js`
+- `web/tests/integration/release3Regression.test.js`
+- `web/tests/domain/sourceMediaIdentity.test.js` (new)
+- `web/tests/presentation/projectSwitching.test.js`
+- `web/tests/presentation/useProjectAutosave.test.js`
+- `web/tests/presentation/videoDubExportMounted.test.js`
+- `web/tests/presentation/videoSubtitleMounted.test.js`
+
+Architecture:
+
+- `docs/architecture/README.md` (new)
+- `docs/architecture/ADR-0001-project-revision-conflicts.md` (new)
+- `docs/architecture/ADR-0002-source-media-identity.md` (new)
+- `docs/UX-V3-PHASE6-PLAN.md`
+- `docs/Voice-Studio-UX-V3-Phase-6-Acceptance.md`
+
+### Follow-up verification
+
+- `cd web && npm test -- --test-reporter=spec` — **732 passed, 0 failed**. This includes project-open freshness, conflict preservation/resolution, media fingerprint and selection policy, source-asset adapter behavior, and transcript-replacement regressions.
+- `cd web && npm run lint` — passed; 220 files checked.
+- `cd web && npm run build` — passed. Vite emitted its large-chunk advisory: the main bundle is 1,050.25 kB against a 500 kB threshold (302.13 kB gzip).
+- `cd media && .venv/bin/pytest -q tests` — **87 passed**; one Starlette/httpx `TestClient` deprecation warning.
+- `git diff --check` — passed.
+- `./studio.sh status` — engine, media service, storage and studio reported healthy; studio proxy probes returned HTTP 200. This was a read-only health/status check, not a follow-up end-to-end workflow, and no project/asset data was accessed or changed.
+- Browser extension status was `paired-offline`; therefore post-follow-up browser interaction and viewport/theme checks could not be performed. The responsive/theme and synthetic live media results in the initial Phase 6 record predate these changes and are not claimed as verification of the new conflict UI, project-load guards, or fingerprint flow.
+- VoiceOver/screen-reader validation remains unverified and requires a person.
+
+No commit, push, deployment, engine modification, schema migration, dependency installation, real user-data test, or Phase 7 work occurred.
+
 ## Remaining issues and acceptance status
 
 1. Complete a real VoiceOver/screen-reader pass for reading order, labels/states, live status announcements, and the import→edit→export task.
-2. The live same-session reopen produced one revision conflict (`expected 7, found 8`) that recovered via Retry. Code review found a per-hook in-flight save guard and a serialized server write queue with expected-revision checks. A controlled two-writer race on a separate disposable synthetic project produced one `200` at revision 2 and one `409 REVISION_CONFLICT` (`expected 1, found 2`), confirming normal optimistic-concurrency behavior. This does not identify which writer advanced the original project, so its source remains unresolved; no autosave behavior was changed without evidence. The final restart/reload/reopen and MP4 export did not conflict.
+2. The initial live same-session reopen produced one revision conflict (`expected 7, found 8`) that recovered via Retry. Code review found a per-hook in-flight save guard and a serialized server write queue with expected-revision checks. A controlled two-writer race on a separate disposable synthetic project produced one `200` at revision 2 and one `409 REVISION_CONFLICT` (`expected 1, found 2`), confirming normal optimistic-concurrency behavior. This does not identify which writer advanced the original project, so its source remains unresolved. The follow-up now blocks automatic saves after a conflict and offers explicit preservation choices; it mitigates silent overwrite risk but does not explain the historical writer. The original final restart/reload/reopen and MP4 export did not conflict.
 
-**Acceptance status: conditional, pending owner review.** P6-11 passed with controlled partial-response fault injection against the live translator; the model’s natural partial-failure behavior was not induced. P6-15 and P6-29 passed with synthetic media after fixing source-asset serialization. P6-28 remains partial pending real screen-reader testing. The revision-conflict investigation is still open. Do not treat Phase 6 as production-ready or begin Phase 7 without owner approval.
+**Acceptance status: conditional, pending owner review.** P6-11 passed with controlled partial-response fault injection against the live translator; the model’s natural partial-failure behavior was not induced. P6-15 and P6-29 passed with synthetic media after fixing source-asset serialization. P6-28 remains partial pending refreshed browser checks and real screen-reader testing. The historical revision-conflict writer remains unidentified, although the new policy preserves local edits and prevents silent conflict retries. Do not treat Phase 6 as production-ready or begin Phase 7 without owner approval.

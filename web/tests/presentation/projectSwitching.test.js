@@ -112,6 +112,37 @@ test('project switching does not activate a partial project when loading its det
   });
 });
 
+test('project opening fetches the latest snapshot instead of trusting stale card details', async () => {
+  await withViteSsr(async vite => {
+    const { openWorkspaceProject } = await vite.ssrLoadModule('/src/presentation/components/Studio.jsx');
+    const loadedSnapshots = [];
+    const refs = createProjectRefs(null);
+    refs.ttsRef.current.loadProject = snapshot => loadedSnapshots.push(snapshot);
+    const latest = {
+      ...targetProject,
+      revision: 5,
+      payload: { script: 'Latest remote edits' },
+    };
+
+    const opened = await openWorkspaceProject({
+      project: {
+        ...targetProject,
+        payload: { script: 'Stale project-card snapshot' },
+      },
+      repo: { getProject: async () => latest },
+      ttsRef: refs.ttsRef,
+      subtitlesRef: refs.subtitlesRef,
+      setActiveWorkspace: refs.setActiveWorkspace,
+      activateProject: refs.activateProject,
+    });
+
+    assert.equal(opened, true);
+    assert.deepEqual(loadedSnapshots, [latest]);
+    assert.deepEqual(refs.active, ['tts']);
+    assert.deepEqual(refs.activated, [['target-project', 'tts']]);
+  });
+});
+
 test('project switching waits for an in-flight save before replacing the editor', async () => {
   await withViteSsr(async vite => {
     const { openWorkspaceProject } = await vite.ssrLoadModule('/src/presentation/components/Studio.jsx');
@@ -362,7 +393,7 @@ test('new project confirmation is required for saved, unsaved, or recoverable wo
 
 test('subtitle source media is uploaded as a durable asset before starting a new project', async () => {
   await withViteSsr(async vite => {
-    const { uploadSubtitleSourceMedia } = await vite.ssrLoadModule('/src/presentation/hooks/useVideoSubtitles.js');
+    const { uploadSubtitleSourceMedia } = await vite.ssrLoadModule('/src/data/subtitleSourceMedia.js');
     let uploadRequest;
     const file = {
       name: 'scene.mp4',
