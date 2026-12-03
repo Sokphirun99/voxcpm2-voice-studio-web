@@ -17,6 +17,15 @@ function createForkSnapshot(snapshot) {
   return fork;
 }
 
+function readChangeVersion(autosave) {
+  const version = autosave?.getChangeVersion?.();
+  return Number.isFinite(version) ? version : null;
+}
+
+function didEditorChange(autosave, expectedVersion) {
+  return expectedVersion !== null && readChangeVersion(autosave) !== expectedVersion;
+}
+
 /**
  * Provides safe, explicit choices after autosave detects a remote revision conflict.
  *
@@ -54,12 +63,16 @@ export function useProjectConflictResolution({
   const saveLocalAsNewProject = useCallback(async () => {
     if (!autosave?.isConflict || !beginResolution()) return false;
     const previousProjectId = autosave.getProjectId?.() || autosave.projectId || null;
+    const editorVersion = readChangeVersion(autosave);
     try {
       const localSnapshot = buildSnapshot?.();
       if (!localSnapshot || typeof localSnapshot !== 'object') {
         throw new Error('Local project changes are unavailable to save as a new project.');
       }
       const prepared = await prepareSnapshotForNewProject?.(localSnapshot) ?? localSnapshot;
+      if (didEditorChange(autosave, editorVersion)) {
+        throw new Error('The editor changed while preparing the copy. Your latest edits remain in this editor; try saving the copy again.');
+      }
       const snapshot = createForkSnapshot(prepared);
       const create = projectRepository?.createProject;
       const save = projectRepository?.saveProject;
@@ -73,10 +86,20 @@ export function useProjectConflictResolution({
       if (!saved?.id) {
         throw new Error('Project storage did not confirm the new copy. Local changes remain in this editor.');
       }
+      if (didEditorChange(autosave, editorVersion)) {
+        throw new Error('The copy was saved, but the editor changed while storage was responding. Your latest edits remain here with the conflict still open.');
+      }
 
       clearProjectDraft({
         projectId: previousProjectId,
         workspace,
+        storage,
+        logger,
+      });
+      clearProjectDraft({
+        projectId: previousProjectId,
+        workspace,
+        conflict: true,
         storage,
         logger,
       });
@@ -110,8 +133,10 @@ export function useProjectConflictResolution({
       if (!projectId || typeof projectRepository?.getProject !== 'function') {
         throw new Error('The latest project revision is unavailable. Local changes remain in this editor.');
       }
-      const latest = await projectRepository.getProject(projectId);
-      if (!latest?.id || latest.id !== projectId) {
+      const latest = await projectRepository.getProject(projectId, { requireAuthoritative: true });
+      const latestRevision = Number(latest?.revision);
+      if (!latest?.id || latest.id !== projectId || latest.localOnly === true
+        || !Number.isSafeInteger(latestRevision) || latestRevision < 1) {
         throw new Error('The latest project revision could not be verified. Local changes remain in this editor.');
       }
 
@@ -124,18 +149,19 @@ export function useProjectConflictResolution({
           projectId,
           workspace,
           snapshot: createForkSnapshot(localSnapshot),
-          revision: latest.revision || autosave.revision || 1,
+          revision: latestRevision,
           timestamp: new Date().toISOString(),
           conflict: true,
         },
         storage,
         logger,
+        conflictSlot: 'latest',
       });
       if (!draft) {
         throw new Error('Local changes could not be stored for recovery. The latest project was not loaded.');
       }
 
-      autosave.resetProject?.(latest.id, latest.revision || 1);
+      autosave.resetProject?.(latest.id, latestRevision);
       onLoadLatest?.(latest);
       return true;
     } catch (error) {

@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createServer } from 'vite';
+import { createElement } from 'react';
+import { renderToString } from 'react-dom/server';
 
 const WEB_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 
@@ -426,6 +428,44 @@ test('subtitle source media is uploaded as a durable asset before starting a new
     assert.equal(sourceAsset.id, '44444444-4444-4444-8444-444444444444');
     assert.equal(sourceAsset.fileName, 'scene.mp4');
     assert.equal(sourceAsset.kind, 'video');
+  });
+});
+
+test('unchanged subtitle transitions flush without marking the project dirty', async () => {
+  await withViteSsr(async vite => {
+    const { useSubtitleSourceMediaPersistence } = await vite.ssrLoadModule('/src/presentation/hooks/useSubtitleSourceMediaPersistence.js');
+    const stateRef = { current: {
+      projectId: 'saved-project',
+      videoFile: null,
+      videoFileName: 'scene.mp4',
+      sourceAssetId: 'saved-asset',
+      sourceAsset: { id: 'saved-asset' },
+      segments: [],
+      exportHistory: [],
+    } };
+    let markDirtyCalls = 0;
+    let flushCalls = 0;
+    const autosaveRef = { current: {
+      markDirty: () => { markDirtyCalls += 1; },
+      flush: async () => { flushCalls += 1; return true; },
+    } };
+    let persistence;
+    function Harness() {
+      persistence = useSubtitleSourceMediaPersistence({
+        stateRef,
+        setState: update => { stateRef.current = typeof update === 'function' ? update(stateRef.current) : update; },
+        sourceMediaEpochRef: { current: 0 },
+        autosaveRef,
+        services: {},
+      });
+      return null;
+    }
+    renderToString(createElement(Harness));
+
+    assert.equal(await persistence.prepareMediaReplacement(), true);
+    assert.equal(await persistence.prepareForProjectTransition(), true);
+    assert.equal(markDirtyCalls, 0, 'a clean transition must not schedule a new save or revision');
+    assert.equal(flushCalls, 2, 'both safety gates still flush any independently pending edits');
   });
 });
 

@@ -5,6 +5,18 @@
 import { MAX_SCRIPT_LENGTH, countGraphemes } from './presets.js';
 import { ValidationError } from './errors.js';
 import { resolveBcp47LanguageTag } from './subtitleLanguages.js';
+import {
+  detectCueOverlaps,
+  isSegmentTranslationStale,
+  MIN_SPLIT_GAP_SEC,
+  roundToMs,
+} from './subtitleTiming.js';
+export {
+  detectCueOverlaps,
+  isSegmentTranslationStale,
+  MIN_SPLIT_GAP_SEC,
+  roundToMs,
+} from './subtitleTiming.js';
 export {
   DEFAULT_ENGLISH_TARGET,
   DEFAULT_KHMER_TARGET,
@@ -131,7 +143,6 @@ export function resolveModelReadinessHints(models, options = {}) {
 const AUDIO_ONLY_EXT_PATTERN = /\.(mp3|wav|m4a|aac|ogg|flac)$/i;
 const VIDEO_EXT_PATTERN = /\.(mp4|mov|m4v|webm|mkv|avi)$/i;
 const GRAPHEME_SEGMENTER = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
-export const MIN_SPLIT_GAP_SEC = 0.1;
 export const MIN_CUE_DURATION_SEC = 0.05;
 export const DEFAULT_TIMING_PRECISION = 1;
 export const PRECISE_TIMING_PRECISION = 3;
@@ -566,18 +577,6 @@ export function findActiveSegmentId(segments, currentTimeSeconds) {
   return match?.id || '';
 }
 
-/**
- * Rounds non-negative seconds to exact millisecond precision.
- * Inputs: seconds timestamp. Outputs: rounded seconds with <= 3 decimal places.
- * Side effects: none. Failure modes: returns 0 on non-finite input.
- * @param {number} seconds - Input timestamp in seconds.
- * @returns {number} Rounded seconds.
- */
-export function roundToMs(seconds) {
-  if (!Number.isFinite(seconds)) return 0;
-  return Math.round(seconds * 1000) / 1000;
-}
-
 function resolveTimestampPrecision(seconds, precision) {
   if (typeof precision === 'number' && Number.isFinite(precision)) {
     return Math.max(0, Math.min(PRECISE_TIMING_PRECISION, Math.floor(precision)));
@@ -656,21 +655,6 @@ export function assertValidCueInterval(params) {
   }
 }
 
-function buildOverlapDescriptor(a, b, indexA, indexB) {
-  const start = Math.max(roundToMs(a.start), roundToMs(b.start));
-  const end = Math.min(roundToMs(a.end), roundToMs(b.end));
-  if (end <= start) return null;
-  return {
-    cueAId: a.id,
-    cueBId: b.id,
-    indexA,
-    indexB,
-    overlapStart: start,
-    overlapEnd: end,
-    overlapDuration: roundToMs(end - start),
-  };
-}
-
 /**
  * Detects overlapping time intervals across cues in a segment list.
  * Inputs: timed segments array. Outputs: array of detected overlap records.
@@ -678,18 +662,6 @@ function buildOverlapDescriptor(a, b, indexA, indexB) {
  * @param {Array<object>} segments - Timed subtitle segments.
  * @returns {Array<object>} List of detected overlap descriptors.
  */
-export function detectCueOverlaps(segments) {
-  if (!Array.isArray(segments) || segments.length < 2) return [];
-  const overlaps = [];
-  for (let i = 0; i < segments.length; i++) {
-    for (let j = i + 1; j < segments.length; j++) {
-      const desc = buildOverlapDescriptor(segments[i], segments[j], i, j);
-      if (desc) overlaps.push(desc);
-    }
-  }
-  return overlaps;
-}
-
 /**
  * Finds any overlap involving the specified segment ID.
  * Inputs: segments array, segment ID. Outputs: overlap record or null.
@@ -949,18 +921,6 @@ export function deleteSubtitleSegment(segments, segId) {
  * @param {object|null|undefined} segment - Subtitle cue record.
  * @returns {boolean} True when translation is outdated.
  */
-export function isSegmentTranslationStale(segment) {
-  if (!segment || typeof segment !== 'object') return false;
-  const translated = typeof segment.translatedText === 'string' ? segment.translatedText.trim() : '';
-  if (!translated) return false;
-  if (segment.translationStale) return true;
-  if (typeof segment.translatedFromText === 'string') {
-    const source = typeof segment.text === 'string' ? segment.text.trim() : '';
-    return segment.translatedFromText.trim() !== source;
-  }
-  return false;
-}
-
 function stripTranslationSyncFields(segment) {
   if (!('translationStale' in segment) && !('translatedFromText' in segment)) return segment;
   const { translationStale: _stale, translatedFromText: _from, ...rest } = segment;

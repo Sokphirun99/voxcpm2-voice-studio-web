@@ -131,14 +131,17 @@ export function useSubtitleSourceMediaPersistence({
   }, [autosaveRef, services, setState, sourceMediaEpochRef, stateRef]);
 
   const prepareMediaReplacement = useCallback(async ({ allowMissingSource = false } = {}) => {
+    const sourceAssetIdBefore = stateRef.current.sourceAssetId;
     const persisted = await ensureSourceMediaPersisted({
       markDirty: false,
       requireAvailable: !allowMissingSource,
     });
     if (!persisted) return false;
-    autosaveRef.current?.markDirty?.();
+    if (stateRef.current.sourceAssetId !== sourceAssetIdBefore) {
+      autosaveRef.current?.markDirty?.();
+    }
     return autosaveRef.current?.flush?.() ?? true;
-  }, [autosaveRef, ensureSourceMediaPersisted]);
+  }, [autosaveRef, ensureSourceMediaPersisted, stateRef]);
 
   const preserveSourceMediaForNewProject = useCallback(async () => {
     const persisted = await ensureSourceMediaPersisted({ markDirty: false, requireAvailable: true });
@@ -156,9 +159,12 @@ export function useSubtitleSourceMediaPersistence({
       || current.exportHistory.length
     );
     if (!hasWork) return true;
+    const sourceAssetIdBefore = current.sourceAssetId;
     const persisted = await ensureSourceMediaPersisted({ markDirty: false, requireAvailable: true });
     if (!persisted) return false;
-    autosaveRef.current.markDirty();
+    if (stateRef.current.sourceAssetId !== sourceAssetIdBefore) {
+      autosaveRef.current.markDirty();
+    }
     return autosaveRef.current.flush();
   }, [autosaveRef, ensureSourceMediaPersisted, stateRef]);
 

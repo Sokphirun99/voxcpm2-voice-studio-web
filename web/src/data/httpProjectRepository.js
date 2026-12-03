@@ -353,6 +353,7 @@ async function getProjectFromRepo(ctx, id, options = {}) {
     if (data?.project) cacheProjectLocally(ctx, data.project);
     return data?.project ?? null;
   } catch (error) {
+    if (options.requireAuthoritative) throw error;
     return handleGetProjectFallback(ctx, id, error, options);
   }
 }

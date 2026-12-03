@@ -4,7 +4,7 @@
 
 import { MISMATCH_REMEDY_TYPES, detectDurationMismatches } from './durationMismatch.js';
 import { countGraphemes } from './presets.js';
-import { MIN_SPLIT_GAP_SEC, detectCueOverlaps, isSegmentTranslationStale, roundToMs } from './subtitles.js';
+import { MIN_SPLIT_GAP_SEC, detectCueOverlaps, isSegmentTranslationStale, roundToMs } from './subtitleTiming.js';
 import { inspectSegmentTerminology } from './terminology.js';
 
 export const VALIDATION_MIN_DURATION_SEC = 0.2;

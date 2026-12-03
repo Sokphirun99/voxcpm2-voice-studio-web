@@ -6,6 +6,7 @@ import { buildProjectDraft } from '../domain/projectRecovery.js';
 
 export const LAST_ACTIVE_PROJECT_KEY = 'voxcpm_last_active_project';
 export const PROJECT_DRAFT_KEY_PREFIX = 'voxcpm_project_draft_';
+export const PROJECT_CONFLICT_DRAFT_KEY_PREFIX = `${PROJECT_DRAFT_KEY_PREFIX}conflict_`;
 
 const fallbackMemoryStore = new Map();
 
@@ -149,6 +150,38 @@ export function buildDraftStorageKey(projectId, workspace = 'tts') {
   return `${PROJECT_DRAFT_KEY_PREFIX}${normWorkspace}_${normId}`;
 }
 
+function buildConflictDraftStorageKey(projectId, workspace = 'tts', slot = 'latest') {
+  const normWorkspace = workspace === 'subtitles' || workspace === 'subtitle' ? 'subtitles' : 'tts';
+  const normId = projectId ? String(projectId).trim() : 'new';
+  return `${PROJECT_CONFLICT_DRAFT_KEY_PREFIX}${slot}_${normWorkspace}_${normId}`;
+}
+
+function migrateLegacyConflictDraft(store, projectId, workspace, logger, { silent = false } = {}) {
+  const legacyKey = buildDraftStorageKey(projectId, workspace);
+  let raw;
+  try {
+    raw = store.getItem(legacyKey);
+    if (!raw) return true;
+    const parsed = JSON.parse(raw);
+    if (!parsed?.conflict) return true;
+    const targetKey = buildConflictDraftStorageKey(projectId, workspace, 'origin');
+    if (!store.getItem(targetKey)) {
+      store.setItem(targetKey, raw);
+      if (store.getItem(targetKey) !== raw) throw new Error('The preserved conflict copy could not be verified.');
+    }
+    store.removeItem(legacyKey);
+    return true;
+  } catch (error) {
+    if (!silent) {
+      logger?.error?.('projectRecoveryStorage.migrateLegacyConflictDraftFailed', error, {
+        projectId,
+        workspace,
+      });
+    }
+    return false;
+  }
+}
+
 /**
  * Saves an in-flight uncommitted draft snapshot to local storage.
  * Inputs: `{ draft, storage, logger }`.
@@ -158,13 +191,21 @@ export function buildDraftStorageKey(projectId, workspace = 'tts') {
  * @param {object} params - Draft save parameters.
  * @returns {object|null} Saved draft.
  */
-export function saveProjectDraft({ draft, storage: storageOpt, logger } = {}) {
+export function saveProjectDraft({ draft, storage: storageOpt, logger, conflictSlot = 'latest' } = {}) {
   if (!draft || typeof draft !== 'object') return null;
   const store = resolveStorage(storageOpt, logger);
   try {
     const validated = buildProjectDraft(draft);
-    const key = buildDraftStorageKey(validated.projectId, validated.workspace);
-    store.setItem(key, JSON.stringify(validated));
+    if (!validated.conflict && !migrateLegacyConflictDraft(store, validated.projectId, validated.workspace, logger)) {
+      return null;
+    }
+    const slot = conflictSlot === 'origin' ? 'origin' : 'latest';
+    const key = validated.conflict
+      ? buildConflictDraftStorageKey(validated.projectId, validated.workspace, slot)
+      : buildDraftStorageKey(validated.projectId, validated.workspace);
+    const serialized = JSON.stringify(validated);
+    store.setItem(key, serialized);
+    if (store.getItem(key) !== serialized) throw new Error('The project draft could not be verified after writing.');
     return validated;
   } catch (error) {
     logger?.error?.('projectRecoveryStorage.saveDraftFailed', error, {
@@ -186,15 +227,23 @@ export function saveProjectDraft({ draft, storage: storageOpt, logger } = {}) {
  */
 export function getProjectDraft({ projectId = null, workspace = 'tts', storage: storageOpt, logger } = {}) {
   const store = resolveStorage(storageOpt, logger);
-  const key = buildDraftStorageKey(projectId, workspace);
+  const keys = [
+    buildConflictDraftStorageKey(projectId, workspace, 'latest'),
+    buildConflictDraftStorageKey(projectId, workspace, 'origin'),
+    buildDraftStorageKey(projectId, workspace),
+  ];
   try {
-    const raw = store.getItem(key);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== 'object') return null;
-    return parsed;
+    migrateLegacyConflictDraft(store, projectId, workspace, logger, { silent: true });
+    for (const key of keys) {
+      const raw = store.getItem(key);
+      if (!raw) continue;
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== 'object') continue;
+      return parsed;
+    }
+    return null;
   } catch (error) {
-    logger?.error?.('projectRecoveryStorage.getDraftFailed', error, { key });
+    logger?.error?.('projectRecoveryStorage.getDraftFailed', error, { keys });
     return null;
   }
 }
@@ -268,14 +317,22 @@ export function listProjectDrafts({ storage: storageOpt, logger } = {}) {
  * @param {object} params - Query parameters.
  * @returns {boolean} True if removed.
  */
-export function clearProjectDraft({ projectId = null, workspace = 'tts', storage: storageOpt, logger } = {}) {
+export function clearProjectDraft({ projectId = null, workspace = 'tts', conflict = false, storage: storageOpt, logger } = {}) {
   const store = resolveStorage(storageOpt, logger);
-  const key = buildDraftStorageKey(projectId, workspace);
+  const ordinaryKey = buildDraftStorageKey(projectId, workspace);
   try {
-    store.removeItem(key);
+    if (conflict) {
+      store.removeItem(buildConflictDraftStorageKey(projectId, workspace, 'latest'));
+      store.removeItem(buildConflictDraftStorageKey(projectId, workspace, 'origin'));
+      const legacyRaw = store.getItem(ordinaryKey);
+      if (legacyRaw && JSON.parse(legacyRaw)?.conflict) store.removeItem(ordinaryKey);
+      return true;
+    }
+    if (!migrateLegacyConflictDraft(store, projectId, workspace, logger)) return false;
+    store.removeItem(ordinaryKey);
     return true;
   } catch (error) {
-    logger?.error?.('projectRecoveryStorage.clearDraftFailed', error, { key });
+    logger?.error?.('projectRecoveryStorage.clearDraftFailed', error, { key: ordinaryKey, conflict });
     return false;
   }
 }

@@ -4,7 +4,7 @@
 
 import { SynthesisError } from './errors.js';
 import { createSegmentTake } from './projects.js';
-import { assertMatchingWaveFormats, assertPcmFormat } from './audioAssembly.js';
+import { assertMatchingWaveFormats, assertPcmFormat } from './wavValidation.js';
 import {
   DURATION_MISMATCH_TOLERANCE_SEC,
   assertNoUnresolvedDurationMismatches,

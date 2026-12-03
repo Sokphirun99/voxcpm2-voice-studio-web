@@ -1009,10 +1009,6 @@ function useTextToSpeechWorkspace({ shared, hidden, actionsRef, externalScript: 
     setPlayingSegmentId(null);
     setPlayingTakeId(null);
   }, []);
-  useEffect(() => {
-    onTtsStateChange?.({ busy: synthesis.busy, hasScript, libraryOpen: libraryModal.open, projectId });
-  }, [synthesis.busy, hasScript, libraryModal.open, projectId, onTtsStateChange]);
-
   const handleRestoreDraft = useCallback(snapshot => {
     projectIdRef.current = snapshot?.id || '';
     autosave.resetProject(snapshot?.id || '', snapshot?.revision || 1);
@@ -1103,6 +1099,15 @@ function useTextToSpeechWorkspace({ shared, hidden, actionsRef, externalScript: 
     logger,
   });
   const autosaveWithConflictResolution = { ...autosave, ...conflictResolution };
+
+  useEffect(() => {
+    onTtsStateChange?.({
+      busy: synthesis.busy || conflictResolution.isResolvingConflict,
+      hasScript,
+      libraryOpen: libraryModal.open,
+      projectId,
+    });
+  }, [synthesis.busy, conflictResolution.isResolvingConflict, hasScript, libraryModal.open, projectId, onTtsStateChange]);
 
   if (actionsRef) {
     actionsRef.current = {
@@ -1289,6 +1294,7 @@ export function TextToSpeechWorkspace({ shared, notices, hidden = false, actions
         <DraftRecoveryBanner
           visible={ctrl.recovery.showDraftBanner}
           timestamp={ctrl.recovery.recoveredDraft?.timestamp}
+          conflict={Boolean(ctrl.recovery.recoveredDraft?.conflict)}
           onRestore={ctrl.recovery.restoreDraft}
           onDiscard={ctrl.recovery.discardDraft}
           workspace="tts"

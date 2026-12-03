@@ -1,8 +1,8 @@
 # Voice Studio web architecture
 
 **Scope:** `web/` browser application  
-**Status:** Current-state map and the bounded Phase 6 safety refactor, 2026-12-03  
-**Related records:** [ADR-0001: Resolve revision conflicts explicitly](ADR-0001-project-revision-conflicts.md), [ADR-0002: Identify source media by content](ADR-0002-source-media-identity.md)
+**Status:** Current-state map and Phase 06.2 safety follow-up, 2026-12-03
+**Related records:** [Architecture audit](ARCHITECTURE-AUDIT.md), [System architecture](SYSTEM-ARCHITECTURE.md), [Code quality standards](CODE-QUALITY-STANDARDS.md), [Refactoring report](REFACTORING-REPORT.md), [ADR-0001: Resolve revision conflicts explicitly](ADR-0001-project-revision-conflicts.md), [ADR-0002: Identify source media by content](ADR-0002-source-media-identity.md)
 
 This document describes the existing architecture and the narrow changes made for the Phase 6 safety follow-up. It is not a proposal to replace the current application structure. The source code and `docs/Voice-Studio-UX-V3-Phase-6-Acceptance.md` remain authoritative for behavior and test evidence.
 
@@ -39,7 +39,7 @@ The root workspace rules keep `engine/` as an untouched upstream clone. The Reac
 | Domain | Project and subtitle invariants, pure transformations, validation, and use cases | `web/src/domain/projects.js`, `projectRecovery.js`, `subtitles.js`, `useCases.js`, `ports.js` |
 | Data | Browser persistence, HTTP adapters, media utilities, and gateway protocol handling | `web/src/data/httpProjectRepository.js`, `httpAssetRepository.js`, `subtitleSourceMedia.js`, `projectRecoveryStorage.js`, `mediaSubtitleGateway.js` |
 
-Dependencies are injected through `StudioProvider`. `domain/ports.js` documents service contracts; `main.jsx` is the concrete wiring point. Tests generally exercise pure domain decisions without infrastructure, then exercise adapters and mounted workflows at their respective seams. The current lint script does not enforce a repository-wide import-boundary graph, so this is a documented dependency direction rather than a mechanically proven rule.
+Dependencies are injected through `StudioProvider`. `domain/ports.js` documents service contracts; `main.jsx` is the concrete wiring point. Tests generally exercise pure domain decisions without infrastructure, then exercise adapters and mounted workflows at their respective seams. `npm run check:architecture` resolves static relative JavaScript imports and re-exports under `src/`, checks allowed layer direction, and reports cycles. It does not resolve bare packages or aliases, inspect dynamic imports, or prove runtime-injected dependencies; treat it as a guardrail rather than a complete dependency proof. See the [audit](ARCHITECTURE-AUDIT.md) for the measured current graph and limits.
 
 ### Project and media lifecycle
 
@@ -89,7 +89,9 @@ The refactor follows the current component/controller/repository structure and e
 2. Source-media byte transfer and restoration are data utilities, while persistence lifecycle coordination is a focused presentation hook.
 3. Same/different/uncertain identity and selection-state decisions are pure domain policies with unit tests.
 4. Conflict resolution actions are shared presentation lifecycle logic, while each workspace retains its own snapshot builder and state application callback.
-5. The subtitle workflow continues to use its existing controller, project schema, repositories, services, and export path.
+5. Editing, async subtitle actions, source-media selection, and settings UI are split into focused modules, but `useVideoSubtitles` remains the only subtitle state owner.
+6. `Studio` delegates project transition operations to `projectTransitions.js`; route selection and screen composition remain in `Studio`.
+7. The subtitle workflow continues to use its existing project schema, repositories, services, and export path.
 
 No second subtitle controller, repository abstraction, project schema migration, or new dependency was introduced. Further decomposition should be driven by measured complexity or repeated responsibilities, with tests at the affected boundary before moving code.
 

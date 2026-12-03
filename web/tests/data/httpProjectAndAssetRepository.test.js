@@ -223,6 +223,31 @@ test('createHttpProjectRepository preserves subtitle source asset references dur
   assert.equal(reopened.sourceAssetId, assetId);
 });
 
+test('getProject can require an authoritative response and rejects an offline cached snapshot', async () => {
+  const id = '99999999-9999-4999-8999-999999999999';
+  const storage = createMemoryStorage();
+  const onlineRepo = createHttpProjectRepository({
+    fetchImpl: async () => new Response(JSON.stringify({
+      data: { project: { id, revision: 7, kind: 'tts', payload: { script: 'Remote latest' } } },
+      error: null,
+      meta: {},
+    }), { status: 200, headers: { 'Content-Type': 'application/json' } }),
+    storage,
+  });
+  const cached = await onlineRepo.getProject(id);
+  assert.equal(cached.revision, 7);
+
+  const offlineRepo = createHttpProjectRepository({
+    fetchImpl: async () => { throw new TypeError('offline'); },
+    storage,
+  });
+  assert.equal((await offlineRepo.getProject(id)).payload.script, 'Remote latest');
+  await assert.rejects(
+    () => offlineRepo.getProject(id, { requireAuthoritative: true }),
+    /offline|unavailable|storage/i
+  );
+});
+
 test('createHttpProjectRepository createProject uses POST /projects and enforces conflict handling', async () => {
   let postCalled = false;
   let postedBody = null;

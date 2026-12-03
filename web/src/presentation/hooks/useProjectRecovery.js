@@ -68,8 +68,8 @@ async function executeUploadedRelink(ctx, file, uploaded, isCurrent) {
   return savedProject;
 }
 
-function clearDraftAndNotify({ projectId, workspace, storageOpt, logger, setBanner, onNotify, msg }) {
-  clearProjectDraft({ projectId, workspace, storage: storageOpt, logger });
+function clearDraftAndNotify({ projectId, workspace, conflict = false, storageOpt, logger, setBanner, onNotify, msg }) {
+  clearProjectDraft({ projectId, workspace, conflict, storage: storageOpt, logger });
   setBanner(false);
   onNotify?.({ type: 'info', message: msg });
 }
@@ -112,11 +112,25 @@ function useDraftState({ projectId, workspace, storageOpt, logger, onRestoreDraf
   const restoreDraft = useCallback(() => {
     if (!recoveredDraft?.snapshot) return;
     onRestoreDraft?.(recoveredDraft.snapshot);
+    if (recoveredDraft.conflict) {
+      setShowDraftBanner(false);
+      onNotify?.({ type: 'info', message: 'Conflict edits were restored. The preserved copy remains available until you discard it.' });
+      return;
+    }
     clearDraftAndNotify({ projectId, workspace, storageOpt, logger, setBanner: setShowDraftBanner, onNotify, msg: 'Unsaved draft restored.' });
   }, [recoveredDraft, onRestoreDraft, projectId, workspace, storageOpt, logger, onNotify]);
   const discardDraft = useCallback(() => {
-    clearDraftAndNotify({ projectId, workspace, storageOpt, logger, setBanner: setShowDraftBanner, onNotify, msg: 'Unsaved draft discarded.' });
-  }, [projectId, workspace, storageOpt, logger, onNotify]);
+    clearDraftAndNotify({
+      projectId,
+      workspace,
+      conflict: Boolean(recoveredDraft?.conflict),
+      storageOpt,
+      logger,
+      setBanner: setShowDraftBanner,
+      onNotify,
+      msg: 'Unsaved draft discarded.',
+    });
+  }, [projectId, workspace, recoveredDraft, storageOpt, logger, onNotify]);
   const preserveDraftForNewProject = useCallback(async () => {
     if (!recoveredDraft?.snapshot) return true;
     const key = `${workspace}:${recoveredDraft.projectId || 'new'}:${recoveredDraft.timestamp || ''}`;
@@ -127,6 +141,7 @@ function useDraftState({ projectId, workspace, storageOpt, logger, onRestoreDraf
     clearProjectDraft({
       projectId: recoveredDraft.projectId || null,
       workspace: recoveredDraft.workspace || workspace,
+      conflict: Boolean(recoveredDraft.conflict),
       storage: storageOpt,
       logger,
     });

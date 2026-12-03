@@ -19,6 +19,7 @@ import {
   collectUniqueSpeakers,
   countTextMatchesInSegments,
   deleteSubtitleSegment,
+  detectCueOverlaps,
   findActiveSegmentId,
   formatEditableTimestamp,
   formatShortClock,
@@ -49,6 +50,25 @@ const SAMPLE_SEGMENTS = [
   { start: 3.4, end: 6.1, text: 'Our top story starts in Phnom Penh.', translatedText: 'ព័ត៌មានសំខាន់ចាប់ផ្តើមពីភ្នំពេញ។', speakerId: 'speaker-1' },
   { start: 6.5, end: 9.8, text: 'Thank you for having me tonight.', translatedText: 'អរគុណដែលបានអញ្ជើញខ្ញុំ។', speakerId: 'speaker-2' },
 ];
+
+test('detectCueOverlaps keeps deterministic input order for unsorted cues and excludes touching edges', () => {
+  const segments = [
+    { id: 'c0', start: 2, end: 4 },
+    { id: 'c1', start: 0, end: 3 },
+    { id: 'c2', start: 4, end: 5 },
+    { id: 'c3', start: 1, end: 2 },
+    { id: 'c4', start: 2.5, end: 3.5 },
+  ];
+
+  const overlaps = detectCueOverlaps(segments);
+  assert.deepEqual(overlaps.map(item => [item.indexA, item.indexB, item.cueAId, item.cueBId]), [
+    [0, 1, 'c0', 'c1'],
+    [0, 4, 'c0', 'c4'],
+    [1, 3, 'c1', 'c3'],
+    [1, 4, 'c1', 'c4'],
+  ]);
+  assert.deepEqual(overlaps.map(item => item.overlapDuration), [1, 1, 1, 0.5]);
+});
 
 test('timestamp and speaker helpers format cleanly and resolve custom names', () => {
   assert.equal(formatSubtitleTime(65.432, ','), '00:01:05,432');

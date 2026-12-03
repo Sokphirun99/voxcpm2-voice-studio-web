@@ -199,6 +199,30 @@ test('DraftRecoveryBanner renders accessible role="alert" with recovery prompt a
   }
 });
 
+test('DraftRecoveryBanner identifies preserved conflict copies before restore or discard', async () => {
+  const vite = await createViteInstance();
+  try {
+    const { DraftRecoveryBanner } = await vite.ssrLoadModule('/src/presentation/components/DraftRecoveryBanner.jsx');
+    const html = renderToStaticMarkup(
+      React.createElement(DraftRecoveryBanner, {
+        visible: true,
+        timestamp: '2026-11-21T15:30:00.000Z',
+        conflict: true,
+        onRestore: () => {},
+        onDiscard: () => {},
+        workspace: 'subtitles',
+      })
+    );
+
+    assert.ok(html.includes('Preserved conflict copy from'));
+    assert.ok(html.includes('Restore conflict copy'));
+    assert.ok(html.includes('Discard conflict copy'));
+    assert.ok(!html.includes('Unsaved draft recovered from'));
+  } finally {
+    await vite.close();
+  }
+});
+
 test('MissingAssetBanner renders accessible alert when referenced assets are missing', async () => {
   const vite = await createViteInstance();
   try {

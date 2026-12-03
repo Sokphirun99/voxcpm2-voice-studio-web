@@ -195,3 +195,47 @@ No commit, push, deployment, engine modification, schema migration, dependency i
 2. The initial live same-session reopen produced one revision conflict (`expected 7, found 8`) that recovered via Retry. Code review found a per-hook in-flight save guard and a serialized server write queue with expected-revision checks. A controlled two-writer race on a separate disposable synthetic project produced one `200` at revision 2 and one `409 REVISION_CONFLICT` (`expected 1, found 2`), confirming normal optimistic-concurrency behavior. This does not identify which writer advanced the original project, so its source remains unresolved. The follow-up now blocks automatic saves after a conflict and offers explicit preservation choices; it mitigates silent overwrite risk but does not explain the historical writer. The original final restart/reload/reopen and MP4 export did not conflict.
 
 **Acceptance status: conditional, pending owner review.** P6-11 passed with controlled partial-response fault injection against the live translator; the model’s natural partial-failure behavior was not induced. P6-15 and P6-29 passed with synthetic media after fixing source-asset serialization. P6-28 remains partial pending refreshed browser checks and real screen-reader testing. The historical revision-conflict writer remains unidentified, although the new policy preserves local edits and prevents silent conflict retries. Do not treat Phase 6 as production-ready or begin Phase 7 without owner approval.
+
+## Phase 06.2 — Final safety and architecture acceptance
+
+**Run date:** 2026-12-03
+**Checkout:** `stage-phirun` at reviewed baseline `eaa2e75`; changes remain uncommitted.
+
+This section updates the Phase 6 follow-up evidence above. The earlier post-follow-up note that browser/theme checks could not be repeated is historical for that run; the isolated browser scenarios below were completed for Phase 06.2. The real VoiceOver and real-model limitations remain open.
+
+### Safety and architecture outcomes
+
+- Conflict copies now use separate `conflict_origin` and `conflict_latest` storage slots. Ordinary autosaves and cleanup do not overwrite or delete them. A reload surfaces a conflict-specific “Preserved conflict copy” banner with explicit restore/discard labels.
+- “Load latest” requires a matching authoritative repository response with a valid server revision. Offline cached project data cannot satisfy that resolution.
+- Conflict actions keep editor changes recoverable through asynchronous waits. Save-as-new checks the editor change version; load-latest stores the local snapshot before applying the remote snapshot; storage failure keeps the editor active.
+- Clean source/project transitions no longer mark unchanged projects dirty merely because source media was checked or already persisted.
+- The subtitle controller remains authoritative. Editing, async operations, media selection, settings UI, and project transitions have focused boundaries. Unrelated TTS refactoring was deferred.
+- The two baseline static import cycles were removed. `npm run check:architecture` now checks relative static imports and allowed dependency direction.
+- Measured file/function lengths, complexity method, actual dependency edges, algorithm benchmarks, lifecycle risks, and remaining debt are documented in [ARCHITECTURE-AUDIT.md](architecture/ARCHITECTURE-AUDIT.md). See also [SYSTEM-ARCHITECTURE.md](architecture/SYSTEM-ARCHITECTURE.md), [CODE-QUALITY-STANDARDS.md](architecture/CODE-QUALITY-STANDARDS.md), and [REFACTORING-REPORT.md](architecture/REFACTORING-REPORT.md).
+
+### Final verification
+
+- JavaScript suite: **740 passed, 0 failed**.
+- Lint: **passed, 230 files checked**.
+- Architecture check: **passed, 128 source modules and 394 relative module edges; no static cycles or forbidden layer imports**.
+- Production build: **passed**. The existing Vite chunk-size advisory remains at 1,053.83 kB minified / 303.25 kB gzip versus the 500 kB advisory threshold.
+- Python media suite: **87 passed**, with one Starlette/httpx `TestClient` deprecation warning.
+- `git diff --check`: **passed** after implementation and documentation updates.
+
+### Isolated browser acceptance
+
+All project/media browser data was created in a temporary storage directory and isolated browser context. Existing user services on ports 8087 and 8810 were not changed.
+
+- Two-tab revision conflict: saved stale local edits as a new project, loaded the authoritative latest revision, then made and autosaved a later edit. The separate conflict copy remained intact across successful autosave and browser reload; the saved copy also reopened with its latest edit.
+- Same-name source replacement: synthetic 12-byte and 17-byte files both named `scene.mp4` produced different content fingerprints and asset IDs. The UI asked for source review and required transcript replacement confirmation.
+- Source-media persistence: both asset binaries were retrievable, the project referenced the newer asset, and reopening showed the restored source-media message.
+- Translation retry: isolated translator returned 503 first; existing subtitles remained. Retry returned fixed Khmer test translations.
+- Subtitle export created a Khmer UTF-8 `scene.srt` download and history entry. The MP4 burn-in mock created a `video/mp4` download blob and history entry; it was synthetic and not decoded as a playable output.
+- Light/dark subtitle editor layout was inspected at 1440×900 and geometry-checked at 390, 768, 1024, 1280, and 1440 px widths. No horizontal document overflow was found. Home still shows Create audio and Create subtitles.
+
+### Blocked verification and status
+
+- **Real VoiceOver testing: BLOCKED.** Browser accessibility snapshots are not a real screen-reader session, and no screen-reader speech/keyboard interaction was available in this run. Do not count it as passed.
+- Real model inference and playable MP4 quality were not part of the isolated browser test; its media responses were synthetic. Existing Python media tests passed separately.
+
+**Phase 06.2 implementation and requested automated/isolated acceptance: complete. Overall Phase 6 acceptance remains conditional on the real VoiceOver pass.** No commit, push, deployment, engine edit, data migration, or Phase 7 work occurred.

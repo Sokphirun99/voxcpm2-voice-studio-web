@@ -9,6 +9,7 @@
     "build": "vite build",
     "preview": "vite preview",
     "lint": "node scripts/lint.mjs",
+    "check:architecture": "node scripts/check-architecture.mjs",
     "eval:khmer-normalization": "node scripts/eval-khmer-normalization.mjs",
     "test": "node --test"
   },

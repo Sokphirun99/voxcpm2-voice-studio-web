@@ -12,6 +12,7 @@ import {
   getProjectDraft,
   clearProjectDraft,
   buildDraftStorageKey,
+  PROJECT_CONFLICT_DRAFT_KEY_PREFIX,
   listProjectDrafts,
   resolveStorage,
 } from '../../src/data/projectRecoveryStorage.js';
@@ -70,6 +71,60 @@ test('saveProjectDraft and getProjectDraft persist and clear in-flight drafts', 
 
   clearProjectDraft({ projectId: id, workspace: 'tts', storage });
   assert.equal(getProjectDraft({ projectId: id, workspace: 'tts', storage }), null);
+});
+
+test('ordinary autosaves and cleanup cannot overwrite or remove preserved conflict drafts', () => {
+  const storage = createMockStorage();
+  const id = '11111111-1111-4111-8111-111111111111';
+  const conflictOrigin = {
+    projectId: id,
+    workspace: 'tts',
+    snapshot: { script: 'Original conflicted edits' },
+    revision: 3,
+    conflict: true,
+  };
+
+  saveProjectDraft({ draft: conflictOrigin, conflictSlot: 'origin', storage });
+  saveProjectDraft({
+    draft: { projectId: id, workspace: 'tts', snapshot: { script: 'Later ordinary edit' }, revision: 4 },
+    storage,
+  });
+  clearProjectDraft({ projectId: id, workspace: 'tts', storage });
+
+  assert.equal(storage.getItem(`${PROJECT_CONFLICT_DRAFT_KEY_PREFIX}origin_tts_${id}`) !== null, true);
+  assert.deepEqual(getProjectDraft({ projectId: id, workspace: 'tts', storage }).snapshot, conflictOrigin.snapshot);
+
+  saveProjectDraft({
+    draft: { ...conflictOrigin, snapshot: { script: 'Latest conflict edits' }, timestamp: '2026-12-03T00:00:00.000Z' },
+    conflictSlot: 'latest',
+    storage,
+  });
+  clearProjectDraft({ projectId: id, workspace: 'tts', storage });
+  assert.equal(getProjectDraft({ projectId: id, workspace: 'tts', storage }).snapshot.script, 'Latest conflict edits');
+  assert.equal(clearProjectDraft({ projectId: id, workspace: 'tts', conflict: true, storage }), true);
+  assert.equal(getProjectDraft({ projectId: id, workspace: 'tts', storage }), null);
+});
+
+test('legacy conflict drafts are moved out of the ordinary autosave key before writes or clears', () => {
+  const storage = createMockStorage();
+  const id = '11111111-1111-4111-8111-111111111111';
+  const legacy = {
+    projectId: id,
+    workspace: 'tts',
+    snapshot: { script: 'Legacy conflict edits' },
+    revision: 2,
+    timestamp: '2026-12-02T00:00:00.000Z',
+    conflict: true,
+  };
+  storage.setItem(buildDraftStorageKey(id, 'tts'), JSON.stringify(legacy));
+
+  saveProjectDraft({
+    draft: { projectId: id, workspace: 'tts', snapshot: { script: 'New ordinary draft' }, revision: 3 },
+    storage,
+  });
+  assert.equal(getProjectDraft({ projectId: id, workspace: 'tts', storage }).snapshot.script, 'Legacy conflict edits');
+  clearProjectDraft({ projectId: id, workspace: 'tts', storage });
+  assert.equal(getProjectDraft({ projectId: id, workspace: 'tts', storage }).snapshot.script, 'Legacy conflict edits');
 });
 
 test('listProjectDrafts enumerates recoverable drafts without including unrelated storage entries', () => {
