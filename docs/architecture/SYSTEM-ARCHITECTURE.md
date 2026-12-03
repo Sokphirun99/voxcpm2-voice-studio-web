@@ -120,6 +120,27 @@ Conflict handling preserves both project versions; it does not semantically merg
 - `engine/` remains an untouched upstream clone.
 - A media service failure is recoverable: existing editor content is retained and the user can retry or continue with available export paths.
 
+## Phase 07 guided dubbing path
+
+Video dubbing remains a view inside the existing subtitle workspace and keeps the same subtitle project ID. The guide exposes import, dialogue review, language choice, speaker voices, narration, timing/mix, and export as state-derived stages. It does not create a dubbing controller, project type, or processing pipeline.
+
+| Concern | Owner | Persisted form / boundary |
+|---|---|---|
+| Cue text, translations, timing, IDs, speakers, source media, project revisions, export history | `useVideoSubtitles` and existing project/asset repositories | Existing subtitle project envelope and segment records |
+| Original/translated narration selection, speaker-to-voice map, mix and subtitle mode | `VideoSubtitleWorkspace` callbacks controlled by the subtitle controller | Existing `subtitleOptions` payload |
+| Per-cue voice override and generated take history | Subtitle segment records | Existing `voiceId` and `takes`/asset references |
+| Workflow readiness and voiceover planning | Pure `domain/dubbingWorkflow.js` and `domain/subtitleTts.js` functions | Derived values; no second store |
+| In-flight synthesis, transient clip URLs, previews, alignment and progress | `useSubtitleVoiceover` | Memory for playback; completed audio is stored through the existing asset/job repositories |
+| Speech synthesis | Existing synthesis use case and VoxCPM gateway | Existing engine API contract |
+| Media linking, MP4 mix/burn, SRT/VTT export | Existing media gateway and export modal | Existing local media service and project export history |
+| Playback time and active cue | Scoped Zustand playback store | Store lifetime is one mounted subtitle workspace |
+
+For each selected cue, the planner chooses reviewed source/translated text, resolves the cue override → speaker assignment → selected default, and includes language/voice inputs in the signature. The hook rechecks project, transcript epoch, media identity, dialogue, language, and synthesis identity after asynchronous boundaries before attaching an output. Completed assets remain available when a later cue fails or generation is cancelled.
+
+On project open, saved takes are hydrated from the asset repository before they can be previewed or reused. The hydrator watches the transient clip map as well as cue state so a project transition that clears old memory will trigger a fresh asset read even when the loaded cue array is referentially unchanged. This preserves persisted clips without making the playback store an owner of project content.
+
+Aligned WAV assembly remains in the existing domain audio assembly path. Dubbed MP4 creation remains in the existing local media service. Export history is updated only after the export returns successfully. Real local smoke evidence and format checks are recorded in the [Phase 07 acceptance record](../Voice-Studio-UX-V3-Phase-7-Acceptance.md).
+
 ## Related material
 
 - [Architecture overview](README.md)

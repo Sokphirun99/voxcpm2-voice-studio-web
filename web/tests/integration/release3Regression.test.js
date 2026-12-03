@@ -23,7 +23,7 @@ import { createHttpProjectRepository } from '../../src/data/httpProjectRepositor
 import { createHttpTerminologyRepository } from '../../src/data/httpTerminologyRepository.js';
 import { createVoiceAnchorUseCases, createVoiceLibraryUseCases } from '../../src/domain/useCases.js';
 import { JOB_STATUS } from '../../src/domain/productionJobs.js';
-import { assembleTimelineAlignedVoiceover } from '../../src/domain/subtitleTts.js';
+import { assembleTimelineAlignedVoiceover, buildSubtitleSpeechSignature } from '../../src/domain/subtitleTts.js';
 import { splitSubtitleSegment } from '../../src/domain/subtitles.js';
 import { validateSubtitleSegments } from '../../src/domain/subtitleValidation.js';
 import { inspectWavBuffer } from '../../src/domain/wavCodec.js';
@@ -548,7 +548,7 @@ test('R3-10 end-to-end Release 3 validation: Khmer/multilingual import, edit, al
       reloadTerminology = terminologyCtrl.reload;
       voiceCtrl = useSubtitleVoiceover({
         segments: subtitleCtrl.state.segments,
-        useTranslation: subtitleCtrl.useTranslation,
+        useTranslation: subtitleCtrl.state.options.dubbingSpeechMode === 'translated',
         videoFile: subtitleCtrl.state.videoFile,
         videoFileName: subtitleCtrl.state.videoFileName,
         jobId: subtitleCtrl.state.jobId,
@@ -559,8 +559,13 @@ test('R3-10 end-to-end Release 3 validation: Khmer/multilingual import, edit, al
         transcriptEpoch: subtitleCtrl.transcriptEpoch,
         terminology: terminologyCtrl.effectiveTerms,
         pronunciationSignature: terminologyCtrl.pronunciationSignature,
-        speechLanguage: subtitleCtrl.state.options.sourceLanguage,
-        audioLanguage: subtitleCtrl.state.options.sourceLanguage,
+        speechLanguage: subtitleCtrl.state.options.dubbingSpeechMode === 'translated'
+          ? (subtitleCtrl.state.translatedLanguage || subtitleCtrl.state.options.targetLanguage)
+          : subtitleCtrl.state.options.sourceLanguage,
+        audioLanguage: subtitleCtrl.state.options.dubbingSpeechMode === 'translated'
+          ? (subtitleCtrl.state.translatedLanguage || subtitleCtrl.state.options.targetLanguage)
+          : subtitleCtrl.state.options.sourceLanguage,
+        speakerVoiceMap: subtitleCtrl.state.options.speakerVoiceMap,
         subtitleContext: {
           speakerNames: subtitleCtrl.state.speakerNames,
           includeSpeaker: subtitleCtrl.effectiveIncludeSpeaker,
@@ -706,6 +711,7 @@ test('R3-10 end-to-end Release 3 validation: Khmer/multilingual import, edit, al
     await act(async () => {
       subtitleCtrl.updateOption('sourceLanguage', 'km');
       subtitleCtrl.updateOption('targetLanguage', 'eng_Latn');
+      subtitleCtrl.updateOption('dubbingSpeechMode', 'original');
       subtitleCtrl.updateOption('detectSpeakers', true);
       await subtitleCtrl.selectVideoFile(new File(['khmer'], 'khmer-lesson.mp4', { type: 'video/mp4' }));
     });
@@ -770,6 +776,7 @@ test('R3-10 end-to-end Release 3 validation: Khmer/multilingual import, edit, al
       voiceCtrl.setDubSubtitleMode('soft');
       voiceCtrl.updateDubMixSetting('duckVolume', 0.2);
       voiceCtrl.setPauseGapMs(500);
+      voiceCtrl.selectSegments(['km-1', 'km-2']);
     });
     await act(async () => { await voiceCtrl.exportDubbedVideo({ throwOnError: true }); });
     assert.equal(dubCalls.length, 1);
@@ -787,14 +794,21 @@ test('R3-10 end-to-end Release 3 validation: Khmer/multilingual import, edit, al
     assert.ok(projectId);
 
     // Criterion 6: Batch job persistence, restart recovery & retry without re-synthesizing completed frames
+    const voiceSignature = text => buildSubtitleSpeechSignature({
+      text,
+      characterId: voiceCtrl.selectedVoiceId,
+      languageTag: 'km',
+    });
+    const retryText = subtitleCtrl.state.segments[2].text;
     const { job: crashedJob } = await repos.jobRepository.enqueueJob({
       type: 'subtitle_voiceover',
       title: 'Recovery check',
       projectId,
+      metadata: { speechLanguage: 'km' },
       items: [
         { itemId: 'km-1', segmentId: 'km-1', label: 'Cue 1', status: 'completed', outputAssetId: subtitleCtrl.state.segments[0].takes[0].audioAssetId },
-        { itemId: 'km-2', segmentId: 'km-2', label: 'Cue 2', status: 'pending', outputAssetId: null, metadata: { text: subtitleCtrl.state.segments[1].text, voiceId: voiceCtrl.selectedVoiceId } },
-        { itemId: 'km-3', segmentId: 'km-3', label: 'Cue 3', status: 'pending', outputAssetId: null, metadata: { text: subtitleCtrl.state.segments[2].translatedText, voiceId: voiceCtrl.selectedVoiceId } },
+        { itemId: 'km-2', segmentId: 'km-2', label: 'Cue 2', status: 'pending', outputAssetId: null, inputSignature: voiceSignature(subtitleCtrl.state.segments[1].text), metadata: { text: subtitleCtrl.state.segments[1].text, voiceId: voiceCtrl.selectedVoiceId, signature: voiceSignature(subtitleCtrl.state.segments[1].text) } },
+        { itemId: 'km-3', segmentId: 'km-3', label: 'Cue 3', status: 'pending', outputAssetId: null, inputSignature: voiceSignature(retryText), metadata: { text: retryText, voiceId: voiceCtrl.selectedVoiceId, signature: voiceSignature(retryText) } },
       ],
     });
     await repos.jobRepository.updateJob(crashedJob.id, { action: 'prepare', workerSessionId: 'old-worker' });
@@ -877,10 +891,12 @@ test('R3-10 end-to-end Release 3 validation: Khmer/multilingual import, edit, al
       const saved = await subtitleCtrl.flushProjectSave();
       assert.ok(saved?.id || subtitleCtrl.projectId, 'final export history and source association must be saved before teardown');
     });
+    assert.equal(subtitleCtrl.state.sourceMediaStatus?.state, 'ready', 'the relinked source must be durably attached before teardown');
+    assert.equal(subtitleCtrl.autosave.isDirty, false, 'the reopened project must be clean before teardown');
   } finally {
     if (root) await act(async () => { root.unmount(); });
     await vite.close();
     dom.restore();
-    await rm(dataDir, { recursive: true, force: true });
+    await rm(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });

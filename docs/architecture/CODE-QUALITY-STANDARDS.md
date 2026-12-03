@@ -53,6 +53,16 @@ The audit reports physical function span, a branch-count cyclomatic metric, and 
 - For timing rules, preserve millisecond precision, cue order, edge-touch semantics, overlap policy, and stable output ordering. Add regression tests for each behavioral change.
 - Avoid caching mutable state without clear invalidation and ownership.
 
+## Dubbing-specific rules
+
+- Keep subtitle cues and project persistence under the existing `useVideoSubtitles` controller. A new panel or workflow step is not a reason to add another project store.
+- Resolve narration text only from the explicitly selected original or reviewed translation. Resolve voice by cue override, then saved speaker mapping, then the selected default; fail visibly if the selected profile is unavailable.
+- Include language, text, voice/profile, anchor, and pronunciation inputs in take identity. Reuse only a matching take. Preserve completed assets on cancellation or partial failure, and retry only the missing, failed, stale, or explicitly selected scope.
+- Recheck project, source media, transcript epoch, and dialogue identity after asynchronous synthesis, upload, hydration, and export work. Hydration must rerun after an in-memory clip reset even when project cue references are unchanged.
+- Never silently truncate speech or overwrite reviewed dialogue. Timing mismatches must retain an actionable remedy and gate final aligned/dubbed exports where required by the existing contract.
+- Keep WAV alignment in existing domain assembly and MP4 work in the existing media gateway/job path. Add a second pipeline only after a measured and documented contract gap.
+- Test pure planning and validation rules at the domain seam, async stale-result behavior at the owning hook, and project persistence/reopen in mounted integration tests. Use real FFmpeg/FFprobe media evidence for claims about playable exports.
+
 ## Tests, checks, and acceptance evidence
 
 - Every confirmed data-loss, stale-response, contract, or regression issue needs a targeted regression test at its owning seam.

@@ -941,6 +941,7 @@ export const SubtitleSegmentRow = memo(function SubtitleSegmentRow({
   return (
     <article
       ref={rowRef}
+      id={`subtitle-segment-${segment.id}`}
       className={rowClass}
       data-segment-id={segment.id}
       data-active={isActive ? 'true' : undefined}

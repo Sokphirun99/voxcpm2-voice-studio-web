@@ -2432,6 +2432,78 @@ a {
   background: var(--editor);
 }
 
+.subtitle-dubbing-handoff .subtitle-workflow-steps {
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+}
+
+.subtitle-dub-speaker-assignments {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--window);
+}
+
+.subtitle-dub-speaker-heading,
+.subtitle-dub-speaker-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-width: 0;
+}
+
+.subtitle-dub-speaker-heading h3,
+.subtitle-dub-speaker-heading p,
+.subtitle-dub-speaker-note {
+  margin: 0;
+}
+
+.subtitle-dub-speaker-heading h3 {
+  font-size: 13px;
+}
+
+.subtitle-dub-speaker-heading p,
+.subtitle-dub-speaker-note,
+.subtitle-dub-speaker-name small {
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.subtitle-dub-speaker-list {
+  display: grid;
+  gap: 6px;
+}
+
+.subtitle-dub-speaker-row {
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--control);
+}
+
+.subtitle-dub-speaker-name {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.subtitle-dub-speaker-name strong {
+  overflow-wrap: anywhere;
+  font-size: 12px;
+}
+
+.subtitle-dub-speaker-select {
+  width: min(100%, 360px);
+}
+
+.subtitle-dub-speaker-select select {
+  width: 100%;
+}
+
 .subtitle-primary-workflow .subtitle-workflow-steps {
   grid-template-columns: repeat(5, minmax(0, 1fr));
 }
@@ -4188,6 +4260,26 @@ a {
 
   .subtitle-workflow-guide {
     padding-inline: 14px;
+  }
+
+  .subtitle-dubbing-handoff .subtitle-workflow-steps {
+    grid-template-columns: repeat(7, minmax(116px, 1fr));
+    overflow-x: auto;
+    padding-bottom: 3px;
+  }
+
+  .subtitle-workflow-current {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+
+  .subtitle-dub-speaker-row {
+    align-items: stretch;
+    flex-direction: column;
+  }
+
+  .subtitle-dub-speaker-select {
+    width: 100%;
   }
 }
 

@@ -15,6 +15,7 @@ import {
   resolveSpeakerLabel,
   validateSubtitleSegments,
 } from '../../domain/subtitles.js';
+import { buildSubtitleSpeakerAssignments } from '../../domain/subtitleTts.js';
 import {
 } from '../../domain/subtitleStylePresets.js';
 import {
@@ -697,10 +698,14 @@ export function VideoSubtitleWorkspace({
   const [dubbingGuideOpen, setDubbingGuideOpen] = useState(false);
   const replacementConfirmRef = useRef(null);
   const ctrl = useVideoSubtitles({ onNotify, onUnlockSound, hidden, effectiveTermsRef, autoRestoreLatest });
+  const { state, health, speakers } = ctrl;
   const effectiveSourceLanguage = (ctrl.state.detectedLanguage && ctrl.state.detectedLanguage !== 'auto')
     ? ctrl.state.detectedLanguage
     : ctrl.state.options.sourceLanguage;
   const effectiveTargetLanguage = ctrl.state.translatedLanguage || ctrl.state.options.targetLanguage;
+  const dubbingSpeechMode = state.options.dubbingSpeechMode
+    || (ctrl.useTranslation ? 'translated' : 'original');
+  const dubbingUsesTranslation = dubbingSpeechMode === 'translated';
   const terminologyCtrl = useTerminology({
     globalController: globalTerminology,
     terminologyRepository: services?.terminologyRepository,
@@ -709,17 +714,16 @@ export function VideoSubtitleWorkspace({
     onChangeProjectTerminology: ctrl.setProjectTerminology,
     sourceLanguage: effectiveSourceLanguage,
     targetLanguage: effectiveTargetLanguage,
-    speechLanguage: ctrl.useTranslation ? effectiveTargetLanguage : effectiveSourceLanguage,
+    speechLanguage: dubbingUsesTranslation ? effectiveTargetLanguage : effectiveSourceLanguage,
     onNotify,
     logger: services?.logger,
   });
   effectiveTermsRef.current = terminologyCtrl.effectiveTerms;
-  const { state, health, speakers } = ctrl;
   const activeProjectId = ctrl.projectId || state.projectId || '';
   const activeProjectIdRef = useRef(activeProjectId);
   activeProjectIdRef.current = activeProjectId;
   const activeProjectTitle = ctrl.projectTitle || state.projectTitle || state.videoFile?.name || '';
-  const activeSpeechLanguage = ctrl.useTranslation
+  const activeSpeechLanguage = dubbingUsesTranslation
     ? (state.translatedLanguage || state.options.targetLanguage)
     : (state.detectedLanguage || state.options.sourceLanguage);
   const cleanSourceLang = effectiveSourceLanguage && effectiveSourceLanguage !== 'auto' ? effectiveSourceLanguage : '';
@@ -748,11 +752,13 @@ export function VideoSubtitleWorkspace({
   const onChangeDubSubtitleMode = React.useCallback(next => handleUpdateOption('dubSubtitleMode', next), [handleUpdateOption]);
   const onChangeDubMixSettings = React.useCallback(next => handleUpdateOption('dubMixSettings', next), [handleUpdateOption]);
   const onChangeVoiceId = React.useCallback(next => handleUpdateOption('voiceId', next), [handleUpdateOption]);
+  const onChangeDubbingSpeechMode = React.useCallback(next => handleUpdateOption('dubbingSpeechMode', next), [handleUpdateOption]);
   const onChangePauseGapMs = React.useCallback(next => handleUpdateOption('voiceoverPauseMs', next), [handleUpdateOption]);
   const onChangeSpillApprovals = React.useCallback(next => handleUpdateOption('spillApprovals', next), [handleUpdateOption]);
   const voice = useSubtitleVoiceover({
     segments: state.segments,
-    useTranslation: ctrl.useTranslation,
+    useTranslation: dubbingUsesTranslation,
+    speakerVoiceMap: state.options.speakerVoiceMap,
     videoFile: state.videoFile,
     videoFileName: state.videoFileName,
     jobId: state.jobId,
@@ -1179,8 +1185,8 @@ export function VideoSubtitleWorkspace({
     }
   };
   const eligibleVoiceSegments = useMemo(() => state.segments.filter(segment => Boolean(
-    (ctrl.useTranslation ? segment.translatedText : segment.text)?.trim()
-  )), [state.segments, ctrl.useTranslation]);
+    (dubbingUsesTranslation ? segment.translatedText : segment.text)?.trim()
+  )), [state.segments, dubbingUsesTranslation]);
   const readyVoiceCount = useMemo(() => eligibleVoiceSegments.filter(segment => (
     Boolean(voice.segmentClips[segment.id]?.blob) && !voice.isClipStale(segment)
   )).length, [eligibleVoiceSegments, voice.segmentClips, voice.isClipStale]);
@@ -1192,13 +1198,44 @@ export function VideoSubtitleWorkspace({
     () => state.segments.filter(isSegmentTranslationStale).length,
     [state.segments]
   );
+  const speakerAssignments = useMemo(() => buildSubtitleSpeakerAssignments({
+    segments: state.segments,
+    speakers,
+    speakerNames: state.speakerNames,
+    speakerVoiceMap: state.options.speakerVoiceMap,
+    characters: voice.characters,
+    fallbackVoiceId: voice.selectedVoiceId,
+  }), [state.segments, speakers, state.speakerNames, state.options.speakerVoiceMap, voice.characters, voice.selectedVoiceId]);
+  const unassignedSpeakerCount = speakerAssignments.filter(speaker => !speaker.assigned).length;
+  const missingExportScopeCount = voice.dubAudioMode === VIDEO_AUDIO_MODES.ORIGINAL
+    ? 0
+    : voice.missingDubNarrationCount;
+  const selectedEligibleVoiceCount = voice.selectedIds.filter(id => eligibleVoiceSegments.some(segment => segment.id === id)).length;
+  const onChangeSpeakerVoice = React.useCallback((speakerId, voiceId) => {
+    const nextMap = { ...(state.options.speakerVoiceMap || {}) };
+    if (voiceId) nextMap[speakerId] = voiceId;
+    else delete nextMap[speakerId];
+    handleUpdateOption('speakerVoiceMap', nextMap);
+  }, [handleUpdateOption, state.options.speakerVoiceMap]);
+  const onUseSelectedVoiceForAll = React.useCallback(() => {
+    if (!voice.selectedVoiceId) return;
+    handleUpdateOption('speakerVoiceMap', Object.fromEntries(speakers.map(speaker => [speaker, voice.selectedVoiceId])));
+  }, [handleUpdateOption, speakers, voice.selectedVoiceId]);
   const navigateDubbingStep = stepId => {
     const targetId = stepId === 'media'
       ? 'subtitle-video-input'
       : stepId === 'transcript'
       ? (state.segments.length ? 'subtitle-cue-list' : (state.videoFile ? 'subtitle-extract-btn' : 'subtitle-video-input'))
+      : stepId === 'language'
+        ? 'subtitle-dub-speech-mode'
+        : stepId === 'voices'
+          ? `subtitle-dub-voice-${speakerAssignments[0]?.id || ''}`
       : stepId === 'narration'
         ? 'subtitle-generate-voice-btn'
+        : stepId === 'timing'
+          ? (voice.exportDurationMismatches?.items?.[0]?.segmentId
+            ? `subtitle-segment-${voice.exportDurationMismatches.items[0].segmentId}`
+            : 'subtitle-fix-safe-mismatches-btn')
         : (voice.combinedClip?.url ? 'subtitle-voice-output' : 'subtitle-export-project-btn');
     const target = document.getElementById(targetId);
     target?.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
@@ -1409,10 +1446,19 @@ export function VideoSubtitleWorkspace({
             isAudioOnly={Boolean(state.isAudioOnly)}
             hasMediaJob={Boolean(state.jobId)}
             segmentCount={state.segments.length}
+            speechMode={dubbingSpeechMode}
+            missingTranslationCount={state.segments.filter(segment => segment.text?.trim() && !segment.translatedText?.trim()).length}
+            staleTranslationCount={staleTranslationCount}
+            speakerAssignments={speakerAssignments}
+            characters={voice.characters}
+            anchors={voice.anchors}
+            selectedVoiceId={voice.selectedVoiceId}
+            unassignedSpeakerCount={unassignedSpeakerCount}
             eligibleVoiceCount={eligibleVoiceSegments.length}
             readyVoiceCount={readyVoiceCount}
-            selectedCount={voice.selectedCount}
-            hasTranslation={state.hasTranslation}
+            selectedCount={selectedEligibleVoiceCount}
+            missingExportScopeCount={missingExportScopeCount}
+            exportScope={voice.dubNarrationScope?.scope || 'all'}
             canTranslate={ctrl.canTranslate}
             targetLanguageLabel={ctrl.targetLanguageMeta?.shortLabel || 'the selected language'}
             hasExportedDub={(ctrl.exportHistory || []).some(item => item.presetId === EXPORT_PRESET_IDS.VIDEO_DUBBED_MP4)}
@@ -1420,15 +1466,21 @@ export function VideoSubtitleWorkspace({
             unresolvedMismatchCount={voice.exportDurationMismatches?.unresolvedCount || 0}
             audioMode={voice.dubAudioMode}
             voiceBusy={voice.voiceBusy}
+            busy={busy}
             batchProgress={voice.batchProgress}
+            onSpeechModeChange={onChangeDubbingSpeechMode}
+            onSpeakerVoiceChange={onChangeSpeakerVoice}
+            onUseSelectedVoiceForAll={onUseSelectedVoiceForAll}
             onReviewCues={() => navigateDubbingStep('transcript')}
             onReviewNarration={() => navigateDubbingStep('narration')}
-            onSelectAll={voice.toggleSelectAll}
+            onSelectAll={() => voice.selectSegments(eligibleVoiceSegments.map(segment => segment.id))}
             onGenerateNarration={() => void voice.generateSelectedVoices()}
             onTranslate={() => requestTranslation()}
             onLinkVideo={() => void ctrl.extractSubtitles()}
-            onReviewTiming={() => navigateDubbingStep('export')}
+            onReviewTiming={() => navigateDubbingStep('timing')}
             onOpenExport={() => setExportProjectOpen(true)}
+            onImportMedia={() => document.getElementById('subtitle-video-input')?.click()}
+            onImportCaptions={() => document.getElementById('subtitle-import-file-btn')?.click()}
             onNavigate={navigateDubbingStep}
           />
         </div>

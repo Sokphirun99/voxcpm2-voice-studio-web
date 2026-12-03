@@ -1313,10 +1313,10 @@ test('VideoSubtitleWorkspace polls while offline, clears offline state on action
     });
     assert.ok(dom.container.querySelector('.subtitle-dubbing-handoff'), 'dubbing remains available through the same-project handoff');
     assert.equal(dom.container.querySelector('#subtitle-workflow-action')?.textContent, 'Select all cues');
-    assert.match(dom.container.querySelector('.subtitle-workflow-steps')?.textContent || '', /Transcribe & reviewDone/);
-    assert.match(dom.container.querySelector('.subtitle-workflow-steps')?.textContent || '', /Generate narrationCurrent/);
+    assert.match(dom.container.querySelector('.subtitle-workflow-steps')?.textContent || '', /DialogueDone/);
+    assert.match(dom.container.querySelector('.subtitle-workflow-steps')?.textContent || '', /NarrationCurrent/);
     await act(async () => { dom.container.querySelector('#subtitle-workflow-action').click(); });
-    assert.equal(dom.container.querySelector('#subtitle-workflow-action')?.textContent, 'Generate narration');
+    assert.equal(dom.container.querySelector('#subtitle-workflow-action')?.textContent, 'Generate missing narration');
 
     // 2. Programmatic track.mode === 'showing', debounced VTT updates without replacing <track>, and immediate clear on empty
     const trackEl = dom.container.querySelector('track');
@@ -4450,6 +4450,7 @@ test('mounted VideoSubtitleWorkspace allows Undoing deletion of the last cue, sk
     const wavBytes1 = new Uint8Array(await createValidTestWavBlob(500).arrayBuffer());
     const wavBytes2 = new Uint8Array(await createValidTestWavBlob(700).arrayBuffer());
     let resolveAsset1 = null;
+    let activeTakeFetchCount = 0;
     const savedProject = {
       id: 'proj-takes-reload',
       kind: 'subtitle',
@@ -4485,7 +4486,10 @@ test('mounted VideoSubtitleWorkspace allows Undoing deletion of the last cue, sk
       },
       assetRepository: {
         getAssetBinary: id => {
-          if (id === asset2) return Promise.resolve({ id, bytes: wavBytes2, mimeType: 'audio/wav' });
+          if (id === asset2) {
+            activeTakeFetchCount += 1;
+            return Promise.resolve({ id, bytes: wavBytes2, mimeType: 'audio/wav' });
+          }
           if (id === asset1) return new Promise(resolve => { resolveAsset1 = () => resolve({ id, bytes: wavBytes1, mimeType: 'audio/wav' }); });
           return Promise.resolve(null);
         },
@@ -4507,6 +4511,16 @@ test('mounted VideoSubtitleWorkspace allows Undoing deletion of the last cue, sk
 
     // Active Take 2 hydrated immediately on project load
     assert.ok(dom.container.querySelector('.subtitle-cue-audio-controls'), 'Active Take 2 must hydrate on load');
+    assert.equal(activeTakeFetchCount, 1);
+
+    // Reopening the same project can clear preview state while retaining the exact segment array.
+    // Hydration must rerun after that clear instead of treating the previous in-memory clip as current.
+    await act(async () => {
+      actionsRef.current.loadProject(savedProject);
+      await new Promise(r => setTimeout(r, 30));
+    });
+    assert.ok(dom.container.querySelector('.subtitle-cue-audio-controls'), 'Reopening must hydrate the persisted active take again');
+    assert.equal(activeTakeFetchCount, 2, 'The active persisted asset must be fetched after project-transition cleanup');
 
     // Inner button Enter keydown on Take 1 play button must NOT switch active take
     const playTake1Btn = dom.container.querySelectorAll('.segment-take-play-btn')[0];

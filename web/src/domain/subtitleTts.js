@@ -12,7 +12,7 @@ import {
   isSpillApprovalValid,
 } from './durationMismatch.js';
 import { DEFAULT_STEPS, STYLE_MODES } from './presets.js';
-import { pickSegmentText } from './subtitles.js';
+import { pickSegmentText, resolveSpeakerLabel } from './subtitles.js';
 import {
   applyBoundaryMicroFades,
   buildWaveHeader,
@@ -118,16 +118,18 @@ export function resolveSubtitleSpeechText(segment, useTranslation = false) {
 
 /**
  * Computes a stable cache/staleness signature for a generated subtitle voice clip.
- * Inputs: `{ text, characterId, anchorTag, pronunciationTag }`.
+ * Inputs: `{ text, characterId, anchorTag, pronunciationTag, languageTag }`.
  * Outputs: canonical signature string.
  * Side effects: none.
  * Failure modes: coerces missing fields safely to empty strings.
- * @param {{ text?: string, characterId?: string, anchorTag?: string, pronunciationTag?: string }} [spec] - Signature inputs.
+ * @param {{ text?: string, characterId?: string, anchorTag?: string, pronunciationTag?: string, languageTag?: string }} [spec] - Signature inputs.
  * @returns {string} Signature string.
  */
-export function buildSubtitleSpeechSignature({ text = '', characterId = '', anchorTag = '', pronunciationTag = '' } = {}) {
-  const base = `${characterId}\0${anchorTag}\0${String(text).trim()}`;
-  return pronunciationTag ? `${base}\0${pronunciationTag}` : base;
+export function buildSubtitleSpeechSignature({ text = '', characterId = '', anchorTag = '', pronunciationTag = '', languageTag = '' } = {}) {
+  let signature = `${characterId}\0${anchorTag}\0${String(text).trim()}`;
+  if (pronunciationTag) signature += `\0${pronunciationTag}`;
+  if (languageTag) signature += `\0${languageTag}`;
+  return signature;
 }
 
 /**
@@ -145,6 +147,198 @@ export function selectOrderedSegments(segments, selectedIds) {
   const lookup = selectedIds instanceof Set ? selectedIds : new Set(selectedIds);
   if (!lookup.size) return [];
   return segments.filter(seg => Boolean(seg?.id && lookup.has(seg.id)));
+}
+
+/**
+ * Resolves MP4 narration scope using the existing export contract: when at
+ * least one selected eligible cue has audio, export selected eligible cues;
+ * otherwise export all eligible cues with available audio.
+ */
+export function resolveSubtitleDubNarrationScope({
+  segments = [],
+  selectedIds = [],
+  segmentClips = {},
+  useTranslation = false,
+} = {}) {
+  const eligibleSegments = (segments || []).filter(segment => Boolean(resolveSubtitleSpeechText(segment, useTranslation)));
+  const selectedSegments = selectOrderedSegments(eligibleSegments, selectedIds);
+  const hasSelectedAudio = selectedSegments.some(segment => Boolean(segmentClips?.[segment.id]?.blob));
+  return {
+    scope: hasSelectedAudio ? 'selected' : 'all',
+    segments: hasSelectedAudio ? selectedSegments : eligibleSegments,
+    eligibleSegments,
+  };
+}
+
+/**
+ * Resolves the synthesis voice for one cue. An explicit cue voice that differs
+ * from its active take is a per-cue override; otherwise a speaker mapping can
+ * supersede the voice recorded by an older take. The selected voice is the
+ * fallback for cues without either assignment.
+ *
+ * @param {object} segment - Subtitle cue.
+ * @param {{speakerVoiceMap?: object, fallbackVoiceId?: string}} [options] - Voice assignment context.
+ * @returns {string} Resolved voice profile ID, or an empty string when none is available.
+ */
+export function resolveSubtitleVoiceId(segment, { speakerVoiceMap = {}, fallbackVoiceId = '' } = {}) {
+  if (!segment || typeof segment !== 'object') return String(fallbackVoiceId || '').trim();
+  const cueVoiceId = typeof segment.voiceId === 'string' ? segment.voiceId.trim() : '';
+  const currentTake = extractActiveSubtitleTakeSpec(segment);
+  const cueOverride = cueVoiceId && currentTake?.characterId && cueVoiceId !== currentTake.characterId
+    ? cueVoiceId
+    : '';
+  if (cueOverride) return cueOverride;
+  const speakerId = typeof segment.speakerId === 'string' ? segment.speakerId.trim() : '';
+  const mappedVoiceId = speakerId && typeof speakerVoiceMap?.[speakerId] === 'string'
+    ? speakerVoiceMap[speakerId].trim()
+    : '';
+  return mappedVoiceId || cueVoiceId || String(fallbackVoiceId || '').trim();
+}
+
+export function normalizeSpeakerVoiceMap(rawMap) {
+  if (!rawMap || typeof rawMap !== 'object' || Array.isArray(rawMap)) return {};
+  const result = Object.create(null);
+  for (const [rawSpeakerId, rawVoiceId] of Object.entries(rawMap)) {
+    const speakerId = rawSpeakerId.trim();
+    const voiceId = typeof rawVoiceId === 'string' ? rawVoiceId.trim() : '';
+    if (speakerId && voiceId) result[speakerId] = voiceId;
+  }
+  return result;
+}
+
+export function buildSubtitleSpeakerAssignments({
+  segments = [],
+  speakers = [],
+  speakerNames = {},
+  speakerVoiceMap = {},
+  characters = [],
+  fallbackVoiceId = '',
+} = {}) {
+  const availableVoiceIds = new Set((characters || []).map(character => character?.id).filter(Boolean));
+  return (speakers || []).map(speakerId => {
+    const cueSegments = (segments || []).filter(segment => segment?.speakerId === speakerId);
+    const resolvedIds = cueSegments.map(segment => resolveSubtitleVoiceId(segment, { speakerVoiceMap, fallbackVoiceId }));
+    const uniqueIds = [...new Set(resolvedIds.filter(Boolean))];
+    const mapVoiceId = typeof speakerVoiceMap?.[speakerId] === 'string' ? speakerVoiceMap[speakerId] : '';
+    const voiceId = mapVoiceId || (uniqueIds.length === 1 ? uniqueIds[0] : '');
+    const hasExplicitAssignment = Boolean(mapVoiceId) || cueSegments.every(segment => Boolean(segment?.voiceId));
+    const overrideCount = cueSegments.filter(segment => {
+      const cueVoiceId = typeof segment?.voiceId === 'string' ? segment.voiceId.trim() : '';
+      const activeTake = extractActiveSubtitleTakeSpec(segment);
+      return Boolean(cueVoiceId && (!activeTake?.characterId || cueVoiceId !== activeTake.characterId));
+    }).length;
+    return {
+      id: speakerId,
+      name: speakerNames?.[speakerId]?.trim() || resolveSpeakerLabel(speakerId, speakerNames),
+      cueCount: cueSegments.length,
+      voiceId,
+      overrideCount,
+      assigned: cueSegments.length > 0 && hasExplicitAssignment && resolvedIds.every(id => availableVoiceIds.has(id)),
+    };
+  });
+}
+
+/**
+ * Builds one deterministic, ordered plan for subtitle voiceover generation and
+ * tracked-job persistence. Current clips are marked reusable only when both
+ * their input signature and in-memory audio bytes match.
+ *
+ * @param {object} spec - Cue selection, language, voice, signatures, and clip state.
+ * @returns {{targets: object[], items: object[], artifacts: object[], missingTextIds: string[]}}
+ */
+export function buildSubtitleVoiceoverPlan({
+  segments = [],
+  selectedIds = [],
+  useTranslation = false,
+  speakerVoiceMap = {},
+  fallbackVoiceId = '',
+  anchorTagsByVoiceId = {},
+  pronunciationSignature = '',
+  speechLanguage = '',
+  existingClips = {},
+} = {}) {
+  const targets = [];
+  const items = [];
+  const artifacts = [];
+  const missingTextIds = [];
+  for (const seg of selectOrderedSegments(segments, selectedIds)) {
+    const text = resolveSubtitleSpeechText(seg, useTranslation);
+    if (!text) {
+      missingTextIds.push(seg.id);
+      continue;
+    }
+    const voiceId = resolveSubtitleVoiceId(seg, { speakerVoiceMap, fallbackVoiceId });
+    const anchorTag = String(anchorTagsByVoiceId?.[voiceId] || '');
+    const signature = buildSubtitleSpeechSignature({
+      text,
+      characterId: voiceId,
+      anchorTag,
+      pronunciationTag: pronunciationSignature,
+      languageTag: speechLanguage,
+    });
+    const existing = existingClips?.[seg.id];
+    const isCurrent = Boolean(existing?.signature === signature && existing?.blob);
+    const assetId = isCurrent ? (existing.audioAssetId || null) : null;
+    const target = { seg, text, voiceId, anchorTag, signature, isCurrent };
+    targets.push(target);
+    items.push({
+      itemId: seg.id,
+      segmentId: seg.id,
+      label: `Frame #${targets.length}`,
+      status: isCurrent ? 'completed' : 'pending',
+      inputSignature: signature,
+      outputAssetId: assetId,
+      metadata: { text, voiceId, signature, speakerId: seg.speakerId || null },
+    });
+    if (isCurrent && assetId) {
+      artifacts.push({
+        itemId: seg.id,
+        segmentId: seg.id,
+        assetId,
+        kind: 'audio',
+        fileName: `frame-${String(targets.length).padStart(2, '0')}.wav`,
+        mimeType: 'audio/wav',
+        durationSeconds: existing.durationSeconds ?? null,
+        signature,
+      });
+    }
+  }
+  return { targets, items, artifacts, missingTextIds };
+}
+
+/**
+ * Confirms a pending narration target still describes the current cue and
+ * synthesis context after an asynchronous engine or storage operation.
+ */
+export function isSubtitleVoiceoverTargetCurrent({
+  target,
+  segment,
+  current = {},
+} = {}) {
+  if (!target || !segment || segment.id !== target.segmentId || segment.id !== target.seg?.id) return false;
+  const expected = target.context || {};
+  if (expected.projectId !== current.projectId
+    || expected.transcriptEpoch !== current.transcriptEpoch
+    || expected.videoFile !== current.videoFile
+    || expected.useTranslation !== current.useTranslation
+    || expected.speechLanguage !== current.speechLanguage
+    || expected.pronunciationSignature !== current.pronunciationSignature) return false;
+  const text = resolveSubtitleSpeechText(segment, current.useTranslation);
+  if (!text || text !== target.text) return false;
+  const voiceId = resolveSubtitleVoiceId(segment, {
+    speakerVoiceMap: current.speakerVoiceMap,
+    fallbackVoiceId: current.fallbackVoiceId,
+  });
+  if (voiceId !== target.voiceId) return false;
+  const anchorTag = String(current.anchorTagsByVoiceId?.[voiceId] || '');
+  const signature = buildSubtitleSpeechSignature({
+    text,
+    characterId: voiceId,
+    anchorTag,
+    pronunciationTag: current.pronunciationSignature,
+    languageTag: current.speechLanguage,
+  });
+  return signature === target.signature;
 }
 
 /**

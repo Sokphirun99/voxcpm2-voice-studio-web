@@ -8,10 +8,12 @@ import {
   SUBTITLE_VOICEOVER_PAUSE_MS,
   assembleTimelineAlignedVoiceover,
   attachSubtitleClipTake,
+  buildSubtitleVoiceoverPlan,
   buildCombinedVoiceoverBlob,
   buildDubDownloadFilename,
   buildDubExportClips,
   buildSubtitleSpeechSignature,
+  buildSubtitleSpeakerAssignments,
   buildSubtitleSynthesisCommand,
   buildTimeAlignedDubDownloadFilename,
   buildVoiceoverDownloadFilename,
@@ -21,8 +23,12 @@ import {
   extractSubtitleTakeSpec,
   formatSubtitleVoiceoverGapLabel,
   isKhmerScriptText,
+  isSubtitleVoiceoverTargetCurrent,
   normalizeDubAudioMode,
+  normalizeSpeakerVoiceMap,
   normalizeSubtitleVoiceoverGapMs,
+  resolveSubtitleVoiceId,
+  resolveSubtitleDubNarrationScope,
   resolveSubtitleSpeechText,
   selectOrderedSegments,
   selectSubtitleSegmentTake,
@@ -67,6 +73,10 @@ test('subtitleTts resolves active speech text, Khmer auto-formatting, signatures
   const sigA = buildSubtitleSpeechSignature({ text: 'Hello', characterId: 'char-nisa', anchorTag: '' });
   const sigB = buildSubtitleSpeechSignature({ text: 'Hello', characterId: 'char-sovath', anchorTag: '' });
   assert.notEqual(sigA, sigB);
+  assert.notEqual(
+    buildSubtitleSpeechSignature({ text: 'Hello', characterId: 'char-nisa', languageTag: 'en' }),
+    buildSubtitleSpeechSignature({ text: 'Hello', characterId: 'char-nisa', languageTag: 'km' })
+  );
 
   const ordered = selectOrderedSegments(
     [{ id: 'seg-1' }, { id: 'seg-2' }, { id: 'seg-3' }],
@@ -91,6 +101,113 @@ test('subtitleTts resolves active speech text, Khmer auto-formatting, signatures
 
   assert.equal(buildVoiceoverDownloadFilename({ name: 'clip.mp4' }, '-frame-01'), 'clip-frame-01.wav');
   assert.equal(buildVoiceoverDownloadFilename(null, '-voiceover'), 'subtitle-voiceover.wav');
+});
+
+test('subtitle voice planning uses explicit language, per-cue overrides, speaker maps, and current-take reuse', () => {
+  const currentTakeCue = {
+    id: 'cue-a', speakerId: 'speaker-a', text: 'សួស្តី', translatedText: 'Hello', voiceId: 'char-old',
+    takes: [{ id: 'take-a', audioAssetId: 'asset-a', isSelected: true, settings: { voiceId: 'char-old' } }],
+  };
+  const overrideCue = {
+    id: 'cue-b', speakerId: 'speaker-b', text: 'Goodbye', translatedText: 'លាហើយ', voiceId: 'char-override',
+    takes: [{ id: 'take-b', audioAssetId: 'asset-b', isSelected: true, settings: { voiceId: 'char-old' } }],
+  };
+  const missingCue = { id: 'cue-c', speakerId: 'speaker-a', text: 'Later', translatedText: '' };
+  const speakerVoiceMap = { 'speaker-a': 'char-khmer', 'speaker-b': 'char-english' };
+  assert.equal(resolveSubtitleVoiceId(currentTakeCue, { speakerVoiceMap, fallbackVoiceId: 'char-default' }), 'char-khmer');
+  assert.equal(resolveSubtitleVoiceId(overrideCue, { speakerVoiceMap, fallbackVoiceId: 'char-default' }), 'char-override');
+  assert.equal(resolveSubtitleVoiceId({ id: 'cue-d', speakerId: 'speaker-c' }, { speakerVoiceMap, fallbackVoiceId: 'char-default' }), 'char-default');
+
+  const anchorTagsByVoiceId = { 'char-khmer': 'anchor-k', 'char-override': 'anchor-o' };
+  const currentSignature = buildSubtitleSpeechSignature({
+    text: 'Hello', characterId: 'char-khmer', anchorTag: 'anchor-k', pronunciationTag: 'pron-1',
+    languageTag: 'en',
+  });
+  const plan = buildSubtitleVoiceoverPlan({
+    segments: [currentTakeCue, overrideCue, missingCue],
+    selectedIds: ['cue-c', 'cue-b', 'cue-a'],
+    useTranslation: true,
+    speakerVoiceMap,
+    fallbackVoiceId: 'char-default',
+    anchorTagsByVoiceId,
+    pronunciationSignature: 'pron-1',
+    speechLanguage: 'en',
+    existingClips: { 'cue-a': { signature: currentSignature, blob: new Blob(['wav']), audioAssetId: 'asset-current', durationSeconds: 1.2 } },
+  });
+
+  assert.deepEqual(plan.targets.map(target => [target.seg.id, target.text, target.voiceId]), [
+    ['cue-a', 'Hello', 'char-khmer'],
+    ['cue-b', 'លាហើយ', 'char-override'],
+  ]);
+  assert.deepEqual(plan.missingTextIds, ['cue-c']);
+  assert.equal(plan.targets[0].isCurrent, true);
+  assert.equal(plan.items[0].status, 'completed');
+  assert.equal(plan.items[0].outputAssetId, 'asset-current');
+  assert.equal(plan.items[1].status, 'pending');
+  assert.equal(plan.items[1].metadata.speakerId, 'speaker-b');
+  assert.equal(plan.artifacts.length, 1);
+  const guardedTarget = {
+    ...plan.targets[0],
+    segmentId: 'cue-a',
+    context: {
+      projectId: 'project-1', transcriptEpoch: 4, videoFile: null, useTranslation: true,
+      speechLanguage: 'en', pronunciationSignature: 'pron-1',
+    },
+  };
+  const currentContext = {
+    projectId: 'project-1', transcriptEpoch: 4, videoFile: null, useTranslation: true,
+    speechLanguage: 'en', pronunciationSignature: 'pron-1', speakerVoiceMap,
+    fallbackVoiceId: 'char-default', anchorTagsByVoiceId,
+  };
+  assert.equal(isSubtitleVoiceoverTargetCurrent({ target: guardedTarget, segment: currentTakeCue, current: currentContext }), true);
+  assert.equal(isSubtitleVoiceoverTargetCurrent({ target: guardedTarget, segment: { ...currentTakeCue, translatedText: 'Edited' }, current: currentContext }), false);
+  assert.equal(isSubtitleVoiceoverTargetCurrent({ target: guardedTarget, segment: currentTakeCue, current: { ...currentContext, projectId: 'project-2' } }), false);
+  assert.equal(isSubtitleVoiceoverTargetCurrent({ target: guardedTarget, segment: currentTakeCue, current: { ...currentContext, transcriptEpoch: 5 } }), false);
+  assert.equal(isSubtitleVoiceoverTargetCurrent({ target: guardedTarget, segment: currentTakeCue, current: { ...currentContext, videoFile: { name: 'replacement.mp4' } } }), false);
+});
+
+test('speaker assignments normalize safely and report unmapped, unavailable, and cue-overridden voices', () => {
+  assert.deepEqual({ ...normalizeSpeakerVoiceMap({ ' speaker-a ': ' voice-a ', ' ': 'voice-b', bad: 0 }) }, {
+    'speaker-a': 'voice-a',
+  });
+  const assignments = buildSubtitleSpeakerAssignments({
+    segments: [
+      { id: 'a1', speakerId: 'speaker-a', voiceId: 'voice-a', takes: [{ id: 'take-a', audioAssetId: 'asset-a', isSelected: true, settings: { voiceId: 'voice-a' } }] },
+      { id: 'a2', speakerId: 'speaker-a', voiceId: 'cue-override', takes: [{ id: 'take-b', audioAssetId: 'asset-b', isSelected: true, settings: { voiceId: 'voice-a' } }] },
+      { id: 'b1', speakerId: 'speaker-2' },
+    ],
+    speakers: ['speaker-a', 'speaker-2'],
+    speakerNames: { 'speaker-a': 'Host' },
+    speakerVoiceMap: { 'speaker-a': 'voice-a' },
+    characters: [{ id: 'voice-a' }, { id: 'voice-default' }],
+    fallbackVoiceId: 'voice-default',
+  });
+  assert.deepEqual(assignments.map(row => ({ id: row.id, name: row.name, cueCount: row.cueCount, voiceId: row.voiceId, overrideCount: row.overrideCount, assigned: row.assigned })), [
+    { id: 'speaker-a', name: 'Host', cueCount: 2, voiceId: 'voice-a', overrideCount: 1, assigned: false },
+    { id: 'speaker-2', name: 'Speaker 2', cueCount: 1, voiceId: 'voice-default', overrideCount: 0, assigned: false },
+  ]);
+});
+
+test('MP4 narration scope preserves selected-cue exports and otherwise requires all dialogue cues', () => {
+  const segments = [
+    { id: 'cue-1', text: 'One' },
+    { id: 'cue-2', text: 'Two' },
+    { id: 'cue-3', text: 'Three' },
+  ];
+  const selected = resolveSubtitleDubNarrationScope({
+    segments,
+    selectedIds: ['cue-1', 'cue-3'],
+    segmentClips: { 'cue-1': { blob: new Blob(['wav']) }, 'cue-3': { blob: new Blob(['wav']) } },
+  });
+  assert.equal(selected.scope, 'selected');
+  assert.deepEqual(selected.segments.map(segment => segment.id), ['cue-1', 'cue-3']);
+  const fallback = resolveSubtitleDubNarrationScope({
+    segments,
+    selectedIds: ['cue-2'],
+    segmentClips: { 'cue-1': { blob: new Blob(['wav']) } },
+  });
+  assert.equal(fallback.scope, 'all');
+  assert.deepEqual(fallback.segments.map(segment => segment.id), ['cue-1', 'cue-2', 'cue-3']);
 });
 
 test('buildCombinedVoiceoverBlob handles empty, single, and exact multi-frame PCM WAV durations across all gap presets', async () => {

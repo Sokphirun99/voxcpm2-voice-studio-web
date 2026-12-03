@@ -39,6 +39,7 @@ import {
   buildCombinedVoiceoverBlob,
   buildDubDownloadFilename,
   buildDubExportClips,
+  buildSubtitleVoiceoverPlan,
   buildSubtitleSpeechSignature,
   buildSubtitleSynthesisCommand,
   buildTimeAlignedDubDownloadFilename,
@@ -46,7 +47,11 @@ import {
   extractActiveSubtitleTakeSpec,
   extractSubtitleTakeSpec,
   normalizeSubtitleVoiceoverGapMs,
+  normalizeSpeakerVoiceMap,
   resolveSubtitleSpeechText,
+  resolveSubtitleVoiceId,
+  resolveSubtitleDubNarrationScope,
+  isSubtitleVoiceoverTargetCurrent,
   selectOrderedSegments,
 } from '../../domain/subtitleTts.js';
 import { BUILT_IN_VOICES, DEFAULT_CHARACTER_ID, findCharacterById } from '../../domain/voiceLibrary.js';
@@ -143,7 +148,40 @@ function isCancellationError(err) {
   return err instanceof SynthesisCancelledError || err?.name === 'SynthesisCancelledError' || err?.name === 'AbortError';
 }
 
+class StaleSubtitleInputError extends Error {
+  constructor() {
+    super('The project or dialogue changed during narration. The generated result was not attached; generate again.');
+    this.name = 'StaleSubtitleInputError';
+    this.code = 'STALE_SUBTITLE_INPUT';
+  }
+}
+
+function buildVoiceoverTargets({ plan, characters, anchors, context }) {
+  const targets = plan.targets.map(target => {
+    const character = characters.find(item => item?.id === target.voiceId) || null;
+    const anchor = target.voiceId ? anchors?.[target.voiceId] || null : null;
+    return {
+      ...target,
+      segmentId: target.seg.id,
+      character,
+      anchor,
+      context,
+    };
+  });
+  return { ...plan, targets };
+}
+
+function isVoiceoverTargetCurrent(target, generationContextRef) {
+  const current = generationContextRef.current;
+  const segment = current.segmentsById?.get(target.segmentId);
+  return isSubtitleVoiceoverTargetCurrent({ target, segment, current });
+}
+
 function handleVoiceError({ err, generatedCount, logger, onStatus, onNotify, onEngineFailure }) {
+  if (err instanceof StaleSubtitleInputError || err?.code === 'STALE_SUBTITLE_INPUT') {
+    onStatus?.({ message: err.message, error: false });
+    return;
+  }
   if (isCancellationError(err)) {
     const note = generatedCount > 0
       ? `Voice generation cancelled (${generatedCount} frame${generatedCount === 1 ? '' : 's'} kept).`
@@ -443,8 +481,13 @@ function useVoiceSelectionState(segments) {
     setSelectedIds(prev => (prev.length === allIds.length && allIds.length > 0 ? [] : allIds));
   }, [segments]);
 
+  const selectSegments = useCallback(ids => {
+    const validIds = new Set((segments || []).map(seg => seg.id));
+    setSelectedIds([...new Set(ids || [])].filter(id => validIds.has(id)));
+  }, [segments]);
+
   const clearSelection = useCallback(() => setSelectedIds([]), []);
-  return { selectedIds, toggleSelectSegment, toggleSelectAll, clearSelection };
+  return { selectedIds, toggleSelectSegment, toggleSelectAll, selectSegments, clearSelection };
 }
 
 async function synthesizeOneFrame({ synthesizeSpeech, text, character, anchor, cachedUpload, seed, terminology, speechLanguage, signal, onReferenceUploaded }) {
@@ -460,10 +503,12 @@ async function synthesizeOneFrame({ synthesizeSpeech, text, character, anchor, c
   return synthesizeSpeech.execute({ ...command, signal, onReferenceUploaded });
 }
 
-async function persistGeneratedSubtitleFrame({ assetRepository, recording, segId, text, character, signature, durationSeconds, projectId, onAttachSegmentTake, logger }) {
+async function persistGeneratedSubtitleFrame({ assetRepository, recording, segId, text, character, signature, durationSeconds, projectId, onAttachSegmentTake, logger, isCurrent }) {
+  if (!isCurrent?.()) throw new StaleSubtitleInputError();
   const { outputAssetId } = await uploadSubtitleFrameAsset({
     assetRepository, recording, segId, idx: 0, projectId, logger,
   });
+  if (!isCurrent?.()) throw new StaleSubtitleInputError();
   if (outputAssetId) {
     onAttachSegmentTake?.(segId, {
       takeId: recording?.id || null,
@@ -480,11 +525,13 @@ async function persistGeneratedSubtitleFrame({ assetRepository, recording, segId
 }
 
 async function resolveSynthesizedClipRecord(ctx) {
-  const { res, seg, text, activeCharacter, signature, assetRepository, projectId, onAttachSegmentTake, logger } = ctx;
+  const { res, seg, text, activeCharacter, signature, assetRepository, projectId, onAttachSegmentTake, logger, isCurrent } = ctx;
+  if (!isCurrent?.()) throw new StaleSubtitleInputError();
   const durationSeconds = await resolveRecordingDuration(res.recording);
+  if (!isCurrent?.()) throw new StaleSubtitleInputError();
   const outputAssetId = await persistGeneratedSubtitleFrame({
     assetRepository, recording: res.recording, segId: seg.id, text, character: activeCharacter,
-    signature, durationSeconds, projectId, onAttachSegmentTake, logger,
+    signature, durationSeconds, projectId, onAttachSegmentTake, logger, isCurrent,
   });
   const record = buildClipRecord({
     recording: res.recording, text, character: activeCharacter, signature, durationSeconds,
@@ -494,12 +541,46 @@ async function resolveSynthesizedClipRecord(ctx) {
 
 function useVoiceSynthesisActions(ctx) {
   const {
-    synthesizeSpeech, logger, segments, selectedIds, useTranslation, activeCharacter, activeAnchor,
-    anchorTag, lockedSeeds, segmentClipsRef, cachedUploadsRef, abortRef,
+    synthesizeSpeech, logger, segments, segmentsRef, selectedIds,
+    characters, anchors, generationContextRef,
+    lockedSeeds, segmentClipsRef, cachedUploadsRef, abortRef,
     terminology, pronunciationSignature, speechLanguage,
     assetRepository, projectId, onAttachSegmentTake,
     setBusy, setGeneratingSegmentId, setBatchProgress, storeClip, onStatus, onNotify, onUnlockSound, onEngineFailure,
   } = ctx;
+
+  const planTargets = useCallback(ids => {
+    const current = generationContextRef.current;
+    const plan = buildSubtitleVoiceoverPlan({
+      segments: segmentsRef.current || segments,
+      selectedIds: ids,
+      useTranslation: current.useTranslation,
+      speakerVoiceMap: current.speakerVoiceMap,
+      fallbackVoiceId: current.fallbackVoiceId,
+      anchorTagsByVoiceId: current.anchorTagsByVoiceId,
+      pronunciationSignature: current.pronunciationSignature,
+      speechLanguage: current.speechLanguage,
+      existingClips: segmentClipsRef.current,
+    });
+    const targetContext = {
+      projectId: current.projectId,
+      transcriptEpoch: current.transcriptEpoch,
+      videoFile: current.videoFile,
+      useTranslation: current.useTranslation,
+      speechLanguage: current.speechLanguage,
+      pronunciationSignature: current.pronunciationSignature,
+    };
+    return buildVoiceoverTargets({ plan, characters, anchors, context: targetContext });
+  }, [segments, segmentsRef, generationContextRef, segmentClipsRef, characters, anchors]);
+
+  const rejectUnavailableVoices = useCallback(targets => {
+    const unavailable = targets.find(target => !target.character);
+    if (!unavailable) return false;
+    const message = `The voice profile “${unavailable.voiceId}” is unavailable. Reassign ${unavailable.seg.speakerId || 'this cue'} before generating narration.`;
+    onStatus?.({ message, error: true });
+    onNotify?.({ kind: 'error', title: 'Voice profile unavailable', message });
+    return true;
+  }, [onStatus, onNotify]);
 
   const cancelVoiceGeneration = useCallback(() => { abortRef.current?.abort(); }, [abortRef]);
 
@@ -525,97 +606,110 @@ function useVoiceSynthesisActions(ctx) {
   }, [abortRef, synthesizeSpeech, onUnlockSound, setBusy, setGeneratingSegmentId, setBatchProgress, logger, onStatus, onNotify, onEngineFailure]);
 
   const generateSegmentVoice = useCallback(async segment => {
-    const text = resolveSubtitleSpeechText(segment, useTranslation);
-    if (!text) {
+    const plan = planTargets([segment?.id]);
+    if (!plan.targets.length) {
       const msg = 'Add subtitle text to this frame before generating voice.';
       onStatus?.({ message: msg, error: true });
       onNotify?.({ kind: 'error', title: 'Empty subtitle frame', message: msg });
       return;
     }
+    const target = plan.targets[0];
+    if (rejectUnavailableVoices([target])) return;
+    const { seg, text, character, anchor, signature, anchorTag } = target;
     await runVoiceJob({
-      initialSegId: segment.id,
-      initialMsg: `Generating voice (${activeCharacter.name})…`,
+      initialSegId: seg.id,
+      initialMsg: `Generating voice (${character.name})…`,
       execute: async signal => {
         const res = await synthesizeOneFrame({
-          synthesizeSpeech, text, character: activeCharacter, anchor: activeAnchor,
-          cachedUpload: cachedUploadsRef.current[activeCharacter.id] || null,
-          seed: lockedSeeds?.[activeCharacter.id] ?? '',
+          synthesizeSpeech, text, character, anchor,
+          cachedUpload: cachedUploadsRef.current[character.id] || null,
+          seed: lockedSeeds?.[character.id] ?? '',
           terminology, speechLanguage, signal,
-          onReferenceUploaded: fileData => { cachedUploadsRef.current[activeCharacter.id] = fileData; },
+          onReferenceUploaded: fileData => { cachedUploadsRef.current[character.id] = fileData; },
         });
-        const signature = buildSubtitleSpeechSignature({
-          text, characterId: activeCharacter.id, anchorTag, pronunciationTag: pronunciationSignature,
-        });
+        if (signal.aborted) throw new SynthesisCancelledError();
+        const isCurrent = () => isVoiceoverTargetCurrent(target, generationContextRef);
+        if (!isCurrent()) throw new StaleSubtitleInputError();
         const clipRecord = await resolveSynthesizedClipRecord({
-          res, seg: segment, text, activeCharacter, signature, assetRepository, projectId, onAttachSegmentTake, logger,
+          res, seg, text, activeCharacter: character, signature, assetRepository, projectId,
+          onAttachSegmentTake, logger, isCurrent,
         });
-        storeClip(segment.id, clipRecord);
-        const doneMsg = `Voice ready for frame (${activeCharacter.name}).`;
+        if (!isCurrent()) throw new StaleSubtitleInputError();
+        storeClip(seg.id, clipRecord);
+        const doneMsg = `Voice ready for frame (${character.name}).`;
         onStatus?.({ message: doneMsg, error: false });
         onNotify?.({ kind: 'success', title: 'Subtitle voice ready', message: doneMsg });
         return 1;
       },
     });
-  }, [useTranslation, activeCharacter, activeAnchor, anchorTag, lockedSeeds, terminology, pronunciationSignature, speechLanguage, cachedUploadsRef, synthesizeSpeech, runVoiceJob, storeClip, assetRepository, projectId, onAttachSegmentTake, logger, onStatus, onNotify]);
+  }, [planTargets, rejectUnavailableVoices, lockedSeeds, terminology, speechLanguage, cachedUploadsRef, synthesizeSpeech, runVoiceJob, generationContextRef, storeClip, assetRepository, projectId, onAttachSegmentTake, logger, onStatus, onNotify]);
 
   const generateSelectedVoices = useCallback(async () => {
-    const targets = selectOrderedSegments(segments, selectedIds)
-      .map(seg => ({ seg, text: resolveSubtitleSpeechText(seg, useTranslation) }))
-      .filter(item => Boolean(item.text));
+    const plan = planTargets(selectedIds);
+    const targets = plan.targets;
     if (!targets.length) {
       const msg = 'Select at least one non-empty subtitle frame first.';
       onStatus?.({ message: msg, error: true });
       onNotify?.({ kind: 'error', title: 'No frames selected', message: msg });
       return;
     }
+    if (rejectUnavailableVoices(targets)) return;
     await runVoiceJob({
       initialSegId: targets[0].seg.id,
-      initialMsg: `Generating voice 1 of ${targets.length} (${activeCharacter.name})…`,
+      initialMsg: `Generating voice 1 of ${targets.length}…`,
       execute: async signal => {
         let done = 0;
-        let sessionAnchor = activeAnchor;
-        let sessionUpload = cachedUploadsRef.current[activeCharacter.id] || null;
+        const sessions = new Map();
         for (let i = 0; i < targets.length; i++) {
           if (signal.aborted) throw new SynthesisCancelledError();
-          const { seg, text } = targets[i];
-          const signature = buildSubtitleSpeechSignature({
-            text, characterId: activeCharacter.id, anchorTag, pronunciationTag: pronunciationSignature,
-          });
-          if (segmentClipsRef.current[seg.id]?.signature === signature) {
+          const target = targets[i];
+          const { seg, text, character, anchor, anchorTag, signature } = target;
+          const isCurrent = () => isVoiceoverTargetCurrent(target, generationContextRef);
+          if (!isCurrent()) throw new StaleSubtitleInputError();
+          if (target.isCurrent && segmentClipsRef.current[seg.id]?.signature === signature) {
             done += 1;
             continue;
           }
+          let session = sessions.get(character.id);
+          if (!session) {
+            session = { anchor, upload: cachedUploadsRef.current[character.id] || null };
+            sessions.set(character.id, session);
+          }
           setGeneratingSegmentId(seg.id);
           setBatchProgress({ completed: i, total: targets.length, currentSegmentId: seg.id });
-          onStatus?.({ message: `Generating voice ${i + 1} of ${targets.length} (${activeCharacter.name})…`, error: false });
+          onStatus?.({ message: `Generating voice ${i + 1} of ${targets.length} (${character.name})…`, error: false });
           const res = await synthesizeOneFrame({
-            synthesizeSpeech, text, character: activeCharacter, anchor: sessionAnchor,
-            cachedUpload: sessionUpload, seed: lockedSeeds?.[activeCharacter.id] ?? '',
+            synthesizeSpeech, text, character, anchor: session.anchor,
+            cachedUpload: session.upload, seed: lockedSeeds?.[character.id] ?? '',
             terminology, speechLanguage, signal,
             onReferenceUploaded: fileData => {
-              sessionUpload = fileData;
-              if (activeAnchor) cachedUploadsRef.current[activeCharacter.id] = fileData;
+              session.upload = fileData;
+              if (anchor) cachedUploadsRef.current[character.id] = fileData;
             },
           });
-          if (!sessionAnchor && res.recording?.anchorBlob) {
-            sessionAnchor = { characterId: activeCharacter.id, blob: res.recording.anchorBlob, exactClone: false };
-            sessionUpload = res.uploadedFileData || sessionUpload;
+          if (signal.aborted) throw new SynthesisCancelledError();
+          if (!isCurrent()) throw new StaleSubtitleInputError();
+          if (!session.anchor && res.recording?.anchorBlob) {
+            session.anchor = { characterId: character.id, blob: res.recording.anchorBlob, exactClone: false };
+            session.upload = res.uploadedFileData || session.upload;
           }
           const clipRecord = await resolveSynthesizedClipRecord({
-            res, seg, text, activeCharacter, signature, assetRepository, projectId, onAttachSegmentTake, logger,
+            res, seg, text, activeCharacter: character, signature, assetRepository, projectId,
+            onAttachSegmentTake, logger, isCurrent,
           });
+          if (!isCurrent()) throw new StaleSubtitleInputError();
           storeClip(seg.id, clipRecord);
           done += 1;
         }
-        const summary = `Voice ready for ${targets.length} selected ${targets.length === 1 ? 'frame' : 'frames'} (${activeCharacter.name}).`;
+        const summary = `Voice ready for ${targets.length} selected ${targets.length === 1 ? 'frame' : 'frames'}.`;
         onStatus?.({ message: summary, error: false });
         onNotify?.({ kind: 'success', title: 'Selected voiceover ready', message: summary });
         return done;
       },
     });
-  }, [segments, selectedIds, useTranslation, activeCharacter, activeAnchor, anchorTag, lockedSeeds, terminology, pronunciationSignature, speechLanguage, segmentClipsRef, cachedUploadsRef, synthesizeSpeech, runVoiceJob, setGeneratingSegmentId, setBatchProgress, storeClip, assetRepository, projectId, onAttachSegmentTake, logger, onStatus, onNotify]);
+  }, [planTargets, selectedIds, rejectUnavailableVoices, lockedSeeds, terminology, speechLanguage, segmentClipsRef, cachedUploadsRef, synthesizeSpeech, runVoiceJob, setGeneratingSegmentId, setBatchProgress, generationContextRef, storeClip, assetRepository, projectId, onAttachSegmentTake, logger, onStatus, onNotify]);
 
-  return { generateSegmentVoice, generateSelectedVoices, cancelVoiceGeneration };
+  return { generateSegmentVoice, generateSelectedVoices, cancelVoiceGeneration, planTargets, rejectUnavailableVoices };
 }
 
 function blockIfDurationMismatched({ exportMismatchReport, onStatus, onNotify, throwOnError = false }) {
@@ -802,11 +896,40 @@ function prepareValidatedDubExportRequest(ctx, overrides) {
     const rawSrcLang = String(overrides?.sourceAudioLanguage ?? overrides?.audioLanguage ?? ctx.sourceLanguage ?? '').trim();
     return { mode, subMode, mix, subtitles, clips: [], cleanLang: rawSrcLang && rawSrcLang !== 'auto' ? rawSrcLang : '' };
   }
-  if (ctx.exportMismatchReport?.hasUnresolved) assertNoUnresolvedDurationMismatches(ctx.exportMismatchReport);
-  const clips = buildDubExportClips(ctx.segments, ctx.selectedIds, ctx.segmentClips, {
+  const narrationScope = resolveSubtitleDubNarrationScope({
+    segments: ctx.segments,
+    selectedIds: ctx.selectedIds,
+    segmentClips: ctx.segmentClips,
+    useTranslation: ctx.speechUseTranslation,
+  });
+  const scopedSegments = narrationScope.segments;
+  const missingSegments = scopedSegments.filter(segment => (
+    !ctx.segmentClips?.[segment.id]?.blob || ctx.isClipStale?.(segment)
+  ));
+  if (missingSegments.length) {
+    throw new ValidationError(
+      `Generate current narration for all ${missingSegments.length} remaining cue${missingSegments.length === 1 ? '' : 's'} in the ${narrationScope.scope === 'selected' ? 'selected' : 'all-dialogue'} export scope.`,
+      'clips',
+      'MISSING_FULL_VIDEO_NARRATION'
+    );
+  }
+  const scopedIds = new Set(scopedSegments.map(segment => segment.id));
+  const scopedMismatchReport = detectDurationMismatches({
+    segments: ctx.segments,
+    segmentClips: ctx.segmentClips,
+    mediaDuration: ctx.mediaDuration,
+    spillApprovals: ctx.spillApprovals,
+    isClipStale: ctx.isClipStale,
+    selectedIds: scopedIds,
+    targetOnly: true,
+  });
+  if (scopedMismatchReport.hasUnresolved) assertNoUnresolvedDurationMismatches(scopedMismatchReport);
+  const clips = buildDubExportClips(ctx.segments, scopedIds, ctx.segmentClips, {
     spillApprovals: ctx.spillApprovals, mediaDuration: ctx.mediaDuration,
   });
-  if (!clips.length) throw new ValidationError('No valid voice clips match the subtitle timeline.', 'clips', 'NO_DUB_CLIPS');
+  if (!clips.length || clips.length !== scopedSegments.length) {
+    throw new ValidationError('Every cue in the selected narration scope needs a current voice clip before video export.', 'clips', 'NO_DUB_CLIPS');
+  }
   const rawLang = String(overrides?.audioLanguage ?? ctx.audioLanguage ?? '').trim();
   return { mode, subMode, mix, subtitles, clips, cleanLang: rawLang && rawLang !== 'auto' ? rawLang : '' };
 }
@@ -892,31 +1015,6 @@ function useDubExportAction(ctx) {
  * @param {object} config - Hook configuration.
  * @returns {object} Subtitle voiceover controller.
  */
-function buildSubtitleJobItems({ targets, activeCharacter, anchorTag, pronunciationSignature, existingClips }) {
-  const items = [];
-  const artifacts = [];
-  for (let i = 0; i < targets.length; i += 1) {
-    const { seg, text } = targets[i];
-    const sig = buildSubtitleSpeechSignature({ text, characterId: activeCharacter.id, anchorTag, pronunciationTag: pronunciationSignature });
-    const existing = existingClips?.[seg.id];
-    const isReady = Boolean(existing?.signature === sig && existing?.blob);
-    const assetId = isReady ? (existing.audioAssetId || null) : null;
-    items.push({
-      itemId: seg.id,
-      segmentId: seg.id,
-      label: `Frame #${i + 1}`,
-      status: isReady ? 'completed' : 'pending',
-      inputSignature: sig,
-      outputAssetId: assetId,
-      metadata: { text, voiceId: activeCharacter.id, signature: sig },
-    });
-    if (isReady && assetId) {
-      artifacts.push({ itemId: seg.id, segmentId: seg.id, assetId, kind: 'audio', fileName: `frame-${String(i + 1).padStart(2, '0')}.wav`, mimeType: 'audio/wav', durationSeconds: existing.durationSeconds ?? null, signature: sig });
-    }
-  }
-  return { items, artifacts };
-}
-
 const RATE_LIMIT_RETRY_DELAY_MS = 500;
 
 function isRateLimitedError(err) {
@@ -1060,6 +1158,8 @@ function createTrackedSubtitleSpec({ targets, projectTitle, videoFile, projectId
     metadata: {
       sourceWorkspace: 'subtitles',
       voiceId: activeCharacter.id,
+      voiceIds: [...new Set(targets.map(target => target.voiceId))],
+      voiceAssignments: Object.fromEntries(targets.map(target => [target.seg.id, target.voiceId])),
       seed: lockedSeeds?.[activeCharacter.id] ?? '',
       terminology,
       speechLanguage,
@@ -1067,108 +1167,144 @@ function createTrackedSubtitleSpec({ targets, projectTitle, videoFile, projectId
   };
 }
 
-async function processTrackedSubtitleTarget(ctx) {
-  const { target, idx, total, trackedJobId, workerSessionId, signal, session } = ctx;
-  const { seg, text } = target;
-  const sig = buildSubtitleSpeechSignature({
-    text, characterId: ctx.activeCharacter.id, anchorTag: ctx.anchorTag, pronunciationTag: ctx.pronunciationSignature,
+async function recordTrackedSubtitleItem(ctx, target, { outputAssetId, artifact, takeId = null, durationSeconds = null, seed = null } = {}) {
+  if (!ctx.trackedJobId) return true;
+  const { seg, signature } = target;
+  const updated = (await withRateLimitRetry(() => ctx.jobRepository.updateJob(ctx.trackedJobId, {
+    action: 'item_complete',
+    itemId: seg.id,
+    outputAssetId,
+    takeId,
+    durationSeconds,
+    seed,
+    artifact: artifact ? { ...artifact, durationSeconds, signature } : undefined,
+  })).catch(err => {
+    ctx.logger?.warn?.('useSubtitleVoiceover.itemComplete', err?.message || 'Could not record completed frame', {
+      trackedJobId: ctx.trackedJobId,
+      segId: seg.id,
+    });
+    return null;
+  }))?.job;
+  if (updated) syncTrackedJobUi(ctx.productionJobs, updated);
+  return Boolean(updated);
+}
+
+function attachTrackedSubtitleTake(ctx, target, { recording, outputAssetId, durationSeconds, clip, store = false } = {}) {
+  const { seg, text, character, signature } = target;
+  if (clip && store) ctx.storeClip(seg.id, { ...clip, ...(outputAssetId ? { audioAssetId: outputAssetId } : {}) });
+  if (!outputAssetId) return;
+  ctx.onAttachSegmentTake?.(seg.id, {
+    takeId: recording?.id || null,
+    audioAssetId: outputAssetId,
+    text,
+    characterId: character.id,
+    characterName: character.name,
+    signature,
+    durationSeconds,
+    seed: recording?.seed ?? null,
   });
-  const existing = ctx.segmentClipsRef.current[seg.id];
-  if (existing?.signature === sig && existing?.blob) {
-    ctx.setBatchProgress({ completed: idx + 1, total, currentSegmentId: seg.id });
-    if (trackedJobId && !existing.audioAssetId) {
-      const { outputAssetId, artifact } = await uploadSubtitleFrameAsset({
-        assetRepository: ctx.assetRepository,
-        recording: { blob: existing.blob, id: existing.takeId || null },
-        segId: seg.id,
-        idx,
-        projectId: ctx.projectId,
-        logger: ctx.logger,
-      });
-      if (outputAssetId) {
-        ctx.storeClip(seg.id, { ...existing, audioAssetId: outputAssetId });
-        ctx.onAttachSegmentTake?.(seg.id, {
-          takeId: existing.takeId || null,
-          audioAssetId: outputAssetId,
-          text,
-          characterId: ctx.activeCharacter.id,
-          characterName: ctx.activeCharacter.name,
-          signature: sig,
-          durationSeconds: existing.durationSeconds ?? null,
-          seed: existing.seed ?? null,
-        });
-      }
-      const updated = (await withRateLimitRetry(() => ctx.jobRepository.updateJob(trackedJobId, {
-        action: 'item_complete',
-        itemId: seg.id,
-        outputAssetId,
-        durationSeconds: existing.durationSeconds ?? null,
-        artifact: artifact ? { ...artifact, durationSeconds: existing.durationSeconds ?? null, signature: sig } : undefined,
-      })).catch(err => {
-        ctx.logger?.debug?.('useSubtitleVoiceover.syncCachedItem', err?.message || 'Could not update cached item', { trackedJobId, segId: seg.id });
-        return null;
-      }))?.job;
-      if (updated) syncTrackedJobUi(ctx.productionJobs, updated);
-      return (!ctx.assetRepository?.uploadAsset || Boolean(outputAssetId)) && Boolean(updated);
-    }
-    return true;
-  }
+}
+
+async function persistCachedTrackedSubtitleTarget(ctx, target, existing) {
+  const { idx, trackedJobId, assetRepository, projectId, logger } = ctx;
+  const { seg } = target;
+  if (!trackedJobId || existing.audioAssetId) return true;
+  const { outputAssetId, artifact } = await uploadSubtitleFrameAsset({
+    assetRepository,
+    recording: { blob: existing.blob, id: existing.takeId || null },
+    segId: seg.id,
+    idx,
+    projectId,
+    logger,
+  });
+  if (!ctx.isCurrent()) throw new StaleSubtitleInputError();
+  attachTrackedSubtitleTake(ctx, target, {
+    recording: { id: existing.takeId || null, seed: existing.seed ?? null },
+    outputAssetId,
+    durationSeconds: existing.durationSeconds ?? null,
+    clip: existing,
+    store: Boolean(outputAssetId),
+  });
+  const jobUpdated = await recordTrackedSubtitleItem(ctx, target, {
+    outputAssetId,
+    artifact,
+    takeId: existing.takeId || null,
+    durationSeconds: existing.durationSeconds ?? null,
+    seed: existing.seed ?? null,
+  });
+  return (!assetRepository?.uploadAsset || Boolean(outputAssetId)) && jobUpdated;
+}
+
+async function synthesizeTrackedSubtitleTarget(ctx, target) {
+  const { idx, total, trackedJobId, workerSessionId, signal, session } = ctx;
+  const { seg, text, character, anchor, signature } = target;
   ctx.setGeneratingSegmentId(seg.id);
   ctx.setBatchProgress({ completed: idx, total, currentSegmentId: seg.id });
-  ctx.onStatus?.({ message: `Generating voice ${idx + 1} of ${total} (${ctx.activeCharacter.name})…`, error: false });
+  ctx.onStatus?.({ message: `Generating voice ${idx + 1} of ${total} (${character.name})…`, error: false });
   if (trackedJobId) {
-    await withRateLimitRetry(() => ctx.jobRepository.updateJob(trackedJobId, { action: 'item_start', itemId: seg.id, workerSessionId })).catch(err => {
+    await withRateLimitRetry(() => ctx.jobRepository.updateJob(trackedJobId, {
+      action: 'item_start', itemId: seg.id, workerSessionId,
+    })).catch(err => {
       ctx.logger?.debug?.('useSubtitleVoiceover.itemStart', err?.message || 'Could not mark item running', { trackedJobId, segId: seg.id });
     });
   }
+  if (!ctx.isCurrent()) throw new StaleSubtitleInputError();
+  const voiceSession = session.get(character.id) || { anchor, upload: ctx.cachedUploadsRef.current[character.id] || null };
+  session.set(character.id, voiceSession);
   const res = await synthesizeOneFrame({
-    synthesizeSpeech: ctx.synthesizeSpeech, text, character: ctx.activeCharacter, anchor: session.anchor,
-    cachedUpload: session.upload, seed: ctx.seed, terminology: ctx.terminology, speechLanguage: ctx.speechLanguage, signal,
+    synthesizeSpeech: ctx.synthesizeSpeech,
+    text,
+    character,
+    anchor: voiceSession.anchor,
+    cachedUpload: voiceSession.upload,
+    seed: ctx.lockedSeeds?.[character.id] ?? '',
+    terminology: ctx.terminology,
+    speechLanguage: ctx.speechLanguage,
+    signal,
     onReferenceUploaded: fileData => {
-      session.upload = fileData;
-      if (ctx.activeAnchor) ctx.cachedUploadsRef.current[ctx.activeCharacter.id] = fileData;
+      voiceSession.upload = fileData;
+      if (anchor) ctx.cachedUploadsRef.current[character.id] = fileData;
     },
   });
-  if (!session.anchor && res.recording?.anchorBlob) {
-    session.anchor = { characterId: ctx.activeCharacter.id, blob: res.recording.anchorBlob, exactClone: false };
-    session.upload = res.uploadedFileData || session.upload;
-  }
   if (signal?.aborted) throw new SynthesisCancelledError();
+  if (!ctx.isCurrent()) throw new StaleSubtitleInputError();
+  if (!voiceSession.anchor && res.recording?.anchorBlob) {
+    voiceSession.anchor = { characterId: character.id, blob: res.recording.anchorBlob, exactClone: false };
+    voiceSession.upload = res.uploadedFileData || voiceSession.upload;
+  }
   const durationSeconds = await resolveRecordingDuration(res.recording);
+  if (!ctx.isCurrent()) throw new StaleSubtitleInputError();
   const { outputAssetId, artifact } = await uploadSubtitleFrameAsset({
-    assetRepository: ctx.assetRepository, recording: res.recording, segId: seg.id, idx, projectId: ctx.projectId, logger: ctx.logger,
+    assetRepository: ctx.assetRepository,
+    recording: res.recording,
+    segId: seg.id,
+    idx,
+    projectId: ctx.projectId,
+    logger: ctx.logger,
   });
-  ctx.storeClip(seg.id, {
-    ...buildClipRecord({ recording: res.recording, text, character: ctx.activeCharacter, signature: sig, durationSeconds }),
-    ...(outputAssetId ? { audioAssetId: outputAssetId } : {}),
+  if (!ctx.isCurrent()) throw new StaleSubtitleInputError();
+  const clip = buildClipRecord({ recording: res.recording, text, character, signature, durationSeconds });
+  attachTrackedSubtitleTake(ctx, target, { recording: res.recording, outputAssetId, durationSeconds, clip, store: true });
+  const jobUpdated = await recordTrackedSubtitleItem(ctx, target, {
+    outputAssetId,
+    artifact,
+    takeId: res.recording?.id || null,
+    durationSeconds,
+    seed: res.recording?.seed ?? null,
   });
-  if (outputAssetId) {
-    ctx.onAttachSegmentTake?.(seg.id, {
-      takeId: res.recording?.id || null,
-      audioAssetId: outputAssetId,
-      text,
-      characterId: ctx.activeCharacter.id,
-      characterName: ctx.activeCharacter.name,
-      signature: sig,
-      durationSeconds,
-      seed: res.recording?.seed ?? null,
-    });
-  }
-  let jobUpdated = !trackedJobId;
-  if (trackedJobId) {
-    const updated = (await withRateLimitRetry(() => ctx.jobRepository.updateJob(trackedJobId, {
-      action: 'item_complete', itemId: seg.id, outputAssetId, takeId: res.recording?.id || null, durationSeconds, seed: res.recording?.seed ?? null,
-      artifact: artifact ? { ...artifact, durationSeconds, signature: sig } : undefined,
-    })).catch(err => {
-      ctx.logger?.warn?.('useSubtitleVoiceover.itemComplete', err?.message || 'Could not record completed frame', { trackedJobId, segId: seg.id });
-      return null;
-    }))?.job;
-    if (updated) {
-      syncTrackedJobUi(ctx.productionJobs, updated);
-      jobUpdated = true;
-    }
-  }
   return (!ctx.assetRepository?.uploadAsset || Boolean(outputAssetId)) && jobUpdated;
+}
+
+async function processTrackedSubtitleTarget(ctx) {
+  const { target, idx, total } = ctx;
+  const existing = ctx.segmentClipsRef.current[target.seg.id];
+  const targetContext = { ...ctx, isCurrent: () => isVoiceoverTargetCurrent(target, ctx.generationContextRef) };
+  if (!targetContext.isCurrent()) throw new StaleSubtitleInputError();
+  if (target.isCurrent && existing?.signature === target.signature && existing?.blob) {
+    ctx.setBatchProgress({ completed: idx + 1, total, currentSegmentId: target.seg.id });
+    return persistCachedTrackedSubtitleTarget(targetContext, target, existing);
+  }
+  return synthesizeTrackedSubtitleTarget(targetContext, target);
 }
 
 async function fetchOptionalPreTrimClip(assetRepository, spec, logger) {
@@ -1233,7 +1369,7 @@ function hydrateSingleSegmentTake(ctx, seg, spec) {
 }
 
 function useHydratePersistedSubtitleTakes(opts) {
-  const { segments, hydrationEpochRef, segmentsRef, segmentClipsRef, takeClipCacheRef, assetRepository, characters, anchorTag, pronunciationSignature, generatingSegmentId, mountedRef, storeHydratedClip, logger } = opts;
+  const { segments, segmentClips, hydrationEpochRef, segmentsRef, segmentClipsRef, takeClipCacheRef, assetRepository, characters, anchorTag, pronunciationSignature, generatingSegmentId, mountedRef, storeHydratedClip, logger } = opts;
   const inFlightRef = useRef(new Set());
   useEffect(() => {
     if (!Array.isArray(segments) || segments.length === 0) return;
@@ -1241,11 +1377,11 @@ function useHydratePersistedSubtitleTakes(opts) {
     for (const seg of segments) {
       const spec = extractActiveSubtitleTakeSpec(seg);
       if (!spec?.audioAssetId || generatingSegmentId === seg.id) continue;
-      if (segmentClipsRef.current[seg.id]?.audioAssetId === spec.audioAssetId) continue;
+      if (segmentClips?.[seg.id]?.audioAssetId === spec.audioAssetId) continue;
       if (!takeClipCacheRef?.current?.has(spec.audioAssetId) && !assetRepository?.getAssetBinary) continue;
       hydrateSingleSegmentTake(ctx, seg, spec);
     }
-  }, [segments, hydrationEpochRef, segmentsRef, segmentClipsRef, takeClipCacheRef, assetRepository, characters, anchorTag, pronunciationSignature, generatingSegmentId, mountedRef, storeHydratedClip, logger]);
+  }, [segments, segmentClips, hydrationEpochRef, segmentsRef, segmentClipsRef, takeClipCacheRef, assetRepository, characters, anchorTag, pronunciationSignature, generatingSegmentId, mountedRef, storeHydratedClip, logger]);
 }
 
 export function useSubtitleVoiceover({
@@ -1275,6 +1411,7 @@ export function useSubtitleVoiceover({
   onChangeDubMixSettings = null,
   selectedVoiceIdProp = undefined,
   onChangeSelectedVoiceId = null,
+  speakerVoiceMap = {},
   pauseGapMsProp = undefined,
   onChangePauseGapMs = null,
   spillApprovalsProp = undefined,
@@ -1306,6 +1443,7 @@ export function useSubtitleVoiceover({
   );
   const anchors = voiceCatalog?.anchors || {};
   const lockedSeeds = voiceCatalog?.lockedSeeds || {};
+  const normalizedSpeakerVoiceMap = useMemo(() => normalizeSpeakerVoiceMap(speakerVoiceMap), [speakerVoiceMap]);
   const [selectedVoiceIdState, setSelectedVoiceIdState] = useState(
     () => voiceCatalog?.defaultCharacterId || DEFAULT_CHARACTER_ID
   );
@@ -1313,6 +1451,9 @@ export function useSubtitleVoiceover({
   const activeCharacter = useMemo(() => findCharacterById(characters, selectedVoiceId), [characters, selectedVoiceId]);
   const activeAnchor = anchors[activeCharacter.id] || null;
   const anchorTag = buildAnchorTag(activeAnchor);
+  const anchorTagsByVoiceId = useMemo(() => Object.fromEntries(
+    characters.map(character => [character.id, buildAnchorTag(anchors[character.id] || null)])
+  ), [characters, anchors]);
   const effectiveTotalDuration = totalDuration || mediaDuration || 0;
 
   const [segmentClips, setSegmentClips] = useState({});
@@ -1388,6 +1529,20 @@ export function useSubtitleVoiceover({
   segmentClipsRef.current = segmentClips;
   const segmentsRef = useRef(segments);
   segmentsRef.current = segments;
+  const segmentsById = useMemo(() => new Map((segments || []).map(segment => [segment.id, segment])), [segments]);
+  const generationContextRef = useRef(null);
+  generationContextRef.current = {
+    projectId,
+    transcriptEpoch,
+    videoFile,
+    useTranslation: Boolean(useTranslation),
+    speechLanguage,
+    pronunciationSignature,
+    speakerVoiceMap: normalizedSpeakerVoiceMap,
+    fallbackVoiceId: activeCharacter.id,
+    anchorTagsByVoiceId,
+    segmentsById,
+  };
   const clipUrlsRef = useRef(new Map());
   const takeClipCacheRef = useRef(new Map());
   const hydrationEpochRef = useRef(0);
@@ -1396,7 +1551,7 @@ export function useSubtitleVoiceover({
   const mountedRef = useRef(true);
   const userCancelledRef = useRef(false);
 
-  const { selectedIds, toggleSelectSegment, toggleSelectAll, clearSelection } = useVoiceSelectionState(segments);
+  const { selectedIds, toggleSelectSegment, toggleSelectAll, selectSegments, clearSelection } = useVoiceSelectionState(segments);
   const { togglePlaySegment, togglePlaySegmentTake, stopPlayback, cancelPendingTakePlayback } = useClipPlayback({
     segmentsRef,
     segmentClips,
@@ -1541,7 +1696,7 @@ export function useSubtitleVoiceover({
   }, [transcriptEpoch, clearInMemoryVoiceover]);
 
   useHydratePersistedSubtitleTakes({
-    segments, hydrationEpochRef, segmentsRef, segmentClipsRef, takeClipCacheRef, assetRepository, characters, anchorTag,
+    segments, segmentClips, hydrationEpochRef, segmentsRef, segmentClipsRef, takeClipCacheRef, assetRepository, characters, anchorTag,
     pronunciationSignature, generatingSegmentId, mountedRef, storeHydratedClip, logger,
   });
 
@@ -1584,14 +1739,20 @@ export function useSubtitleVoiceover({
     const clip = segmentClips[segment?.id];
     if (!clip) return false;
     const text = resolveSubtitleSpeechText(segment, useTranslation);
+    const voiceId = resolveSubtitleVoiceId(segment, {
+      speakerVoiceMap: normalizedSpeakerVoiceMap,
+      fallbackVoiceId: activeCharacter.id,
+    });
+    const resolvedAnchorTag = anchorTagsByVoiceId[voiceId] || '';
     const expected = buildSubtitleSpeechSignature({
       text,
-      characterId: activeCharacter.id,
-      anchorTag,
+      characterId: voiceId,
+      anchorTag: resolvedAnchorTag,
       pronunciationTag: pronunciationSignature,
+      languageTag: speechLanguage,
     });
-    return clip.signature !== expected;
-  }, [segmentClips, useTranslation, activeCharacter.id, anchorTag, pronunciationSignature]);
+    return !characters.some(character => character.id === voiceId) || clip.signature !== expected;
+  }, [segmentClips, useTranslation, activeCharacter.id, normalizedSpeakerVoiceMap, anchorTagsByVoiceId, pronunciationSignature, speechLanguage, characters]);
 
   const allDurationMismatches = useMemo(() => detectDurationMismatches({
     segments,
@@ -1611,6 +1772,22 @@ export function useSubtitleVoiceover({
     targetOnly: true,
   }), [segments, segmentClips, effectiveTotalDuration, spillApprovals, isClipStale, selectedIds]);
 
+  const dubNarrationScope = useMemo(() => resolveSubtitleDubNarrationScope({
+    segments, selectedIds, segmentClips, useTranslation,
+  }), [segments, selectedIds, segmentClips, useTranslation]);
+  const dubMismatchReport = useMemo(() => detectDurationMismatches({
+    segments,
+    segmentClips,
+    mediaDuration: effectiveTotalDuration,
+    spillApprovals,
+    isClipStale,
+    selectedIds: dubNarrationScope.segments.map(segment => segment.id),
+    targetOnly: true,
+  }), [segments, segmentClips, effectiveTotalDuration, spillApprovals, isClipStale, dubNarrationScope]);
+  const missingDubNarrationCount = dubNarrationScope.segments.filter(segment => (
+    !segmentClips[segment.id]?.blob || isClipStale(segment)
+  )).length;
+
   const remedies = useMismatchControls({
     segments,
     segmentClipsRef,
@@ -1626,8 +1803,9 @@ export function useSubtitleVoiceover({
   });
 
   const synthesis = useVoiceSynthesisActions({
-    synthesizeSpeech, logger, segments, selectedIds, useTranslation, activeCharacter, activeAnchor,
-    anchorTag, lockedSeeds, segmentClipsRef, cachedUploadsRef, abortRef,
+    synthesizeSpeech, logger, segments, segmentsRef, selectedIds, useTranslation, activeCharacter,
+    speakerVoiceMap: normalizedSpeakerVoiceMap, characters, anchors, anchorTagsByVoiceId, generationContextRef,
+    lockedSeeds, segmentClipsRef, cachedUploadsRef, abortRef,
     terminology, pronunciationSignature, speechLanguage,
     assetRepository, projectId, onAttachSegmentTake,
     setBusy: setVoiceBusy, setGeneratingSegmentId, setBatchProgress, storeClip,
@@ -1637,14 +1815,16 @@ export function useSubtitleVoiceover({
   const dubActionCtx = useMemo(() => ({
     mediaSubtitleGateway, logger, jobId, isAudioOnly, hasAudioStream, burnInSupported,
     videoFile: effectiveNameSource, mediaDuration: effectiveTotalDuration,
-    segments, selectedIds, segmentClips, spillApprovals, exportMismatchReport,
+    segments, selectedIds, segmentClips, spillApprovals, exportMismatchReport, allDurationMismatches,
+    speechUseTranslation: Boolean(useTranslation), isClipStale,
     dubAudioMode, dubSubtitleMode, dubMixSettings, subtitleContext,
     sourceLanguage, audioLanguage: audioLanguage || speechLanguage,
     abortRef, dubBusy, voiceBusy, setDubBusy, onStatus, onNotify, onUnlockSound, onMediaJobExpired, onExportRecorded,
   }), [
     mediaSubtitleGateway, logger, jobId, isAudioOnly, hasAudioStream, burnInSupported,
     effectiveNameSource, effectiveTotalDuration, segments, selectedIds, segmentClips,
-    spillApprovals, exportMismatchReport, dubAudioMode, dubSubtitleMode, dubMixSettings,
+    spillApprovals, exportMismatchReport, allDurationMismatches, Boolean(useTranslation), isClipStale,
+    dubAudioMode, dubSubtitleMode, dubMixSettings,
     subtitleContext, sourceLanguage, audioLanguage, speechLanguage, abortRef,
     dubBusy, voiceBusy, setDubBusy, onStatus, onNotify, onUnlockSound, onMediaJobExpired, onExportRecorded,
   ]);
@@ -1655,7 +1835,7 @@ export function useSubtitleVoiceover({
     if (!jobId || isAudioOnly || !mediaSubtitleGateway?.exportDubbedVideo) return false;
     if (dubAudioMode !== VIDEO_AUDIO_MODES.REPLACE && hasAudioStream === false) return false;
     if (dubAudioMode !== VIDEO_AUDIO_MODES.ORIGINAL) {
-      if (!combinedClip?.count || exportMismatchReport.hasUnresolved) return false;
+      if (!dubNarrationScope.segments.length || missingDubNarrationCount > 0 || dubMismatchReport.hasUnresolved) return false;
     }
     if (dubSubtitleMode !== VIDEO_SUBTITLE_MODES.NONE) {
       if (dubSubtitleMode === VIDEO_SUBTITLE_MODES.BURNED && burnInSupported === false) return false;
@@ -1669,8 +1849,8 @@ export function useSubtitleVoiceover({
     return true;
   }, [
     jobId, isAudioOnly, mediaSubtitleGateway, dubAudioMode, hasAudioStream,
-    combinedClip?.count, exportMismatchReport.hasUnresolved, dubSubtitleMode,
-    burnInSupported, subtitleContext, segments,
+    dubNarrationScope, missingDubNarrationCount, dubMismatchReport.hasUnresolved, dubSubtitleMode,
+    burnInSupported, subtitleContext, segments, segmentClips, useTranslation, isClipStale,
   ]);
 
   const downloadSegmentVoice = useCallback((segment, index) => {
@@ -1743,10 +1923,10 @@ export function useSubtitleVoiceover({
   }, [alignedClip, isAlignmentSettled, segments, selectedIds, segmentClips, effectiveTotalDuration, audioMaster, spillApprovals, logger, effectiveNameSource, audioLanguage, speechLanguage, exportMismatchReport, onStatus, onNotify, onExportRecorded]);
 
   const generateSelectedVoicesTracked = useCallback(async () => {
-    const targets = selectOrderedSegments(segments, selectedIds)
-      .map(seg => ({ seg, text: resolveSubtitleSpeechText(seg, useTranslation) }))
-      .filter(item => Boolean(item.text));
+    const plan = synthesis.planTargets(selectedIds);
+    const targets = plan.targets;
     if (!targets.length) return synthesis.generateSelectedVoices();
+    if (synthesis.rejectUnavailableVoices(targets)) return;
     if (abortRef.current || !synthesizeSpeech?.execute) return;
     const controller = new AbortController();
     abortRef.current = controller;
@@ -1755,9 +1935,7 @@ export function useSubtitleVoiceover({
     setVoiceBusy(true);
     setGeneratingSegmentId(targets[0].seg.id);
     setBatchProgress({ completed: 0, total: targets.length, currentSegmentId: targets[0].seg.id });
-    const { items, artifacts } = buildSubtitleJobItems({
-      targets, activeCharacter, anchorTag, pronunciationSignature, existingClips: segmentClipsRef.current,
-    });
+    const { items, artifacts } = plan;
     const workerSessionId = productionJobs?.workerSessionId || 'subtitle-fg';
     let trackedJobId = null;
     let heartbeat;
@@ -1776,16 +1954,16 @@ export function useSubtitleVoiceover({
           controller.abort();
         });
       }
-      const session = { anchor: activeAnchor, upload: cachedUploadsRef.current[activeCharacter.id] || null };
+      const session = new Map();
       let allPersisted = true;
       for (let i = 0; i < targets.length; i += 1) {
         await assertSubtitleJobNotCancelled({ jobRepository, jobId: trackedJobId, signal: controller.signal, logger });
         const persisted = await processTrackedSubtitleTarget({
           target: targets[i], idx: i, total: targets.length, trackedJobId, workerSessionId,
-          signal: controller.signal, session, activeCharacter, anchorTag, pronunciationSignature,
+          signal: controller.signal, session, generationContextRef, lockedSeeds,
           segmentClipsRef, setBatchProgress, setGeneratingSegmentId, onStatus, jobRepository,
           synthesizeSpeech, seed: lockedSeeds?.[activeCharacter.id] ?? '', terminology, speechLanguage,
-          activeAnchor, cachedUploadsRef, assetRepository, projectId, storeClip, onAttachSegmentTake, productionJobs, logger,
+          cachedUploadsRef, assetRepository, projectId, storeClip, onAttachSegmentTake, productionJobs, logger,
         });
         if (!persisted) allPersisted = false;
       }
@@ -1807,6 +1985,18 @@ export function useSubtitleVoiceover({
       onStatus?.({ message: summary, error: false });
       onNotify?.({ kind: 'success', title: 'Selected voiceover ready', message: summary });
     } catch (err) {
+      if (err instanceof StaleSubtitleInputError || err?.code === 'STALE_SUBTITLE_INPUT') {
+        await finalizeTrackedSubtitleJob({
+          jobRepository,
+          jobId: trackedJobId,
+          outcome: 'interrupted',
+          reason: 'The project or dialogue changed during narration. Start a new generation for the current dialogue.',
+          productionJobs,
+          logger,
+        });
+        if (mountedRef.current) onStatus?.({ message: err.message, error: false });
+        return;
+      }
       if (isCancellationError(err) || controller.signal.aborted) {
         const outcome = !mountedRef.current && !userCancelledRef.current ? 'interrupted' : 'cancelled';
         await finalizeTrackedSubtitleJob({ jobRepository, jobId: trackedJobId, outcome, productionJobs, logger });
@@ -1837,7 +2027,7 @@ export function useSubtitleVoiceover({
     segmentClipsRef, productionJobs, jobRepository, assetRepository, logger, projectTitle, projectId,
     videoFile, lockedSeeds, terminology, speechLanguage, abortRef, onUnlockSound, setVoiceBusy,
     setGeneratingSegmentId, setBatchProgress, activeAnchor, cachedUploadsRef, onStatus, synthesizeSpeech,
-    storeClip, onAttachSegmentTake, onNotify, onEngineFailure,
+    storeClip, onAttachSegmentTake, onNotify, onEngineFailure, generationContextRef,
   ]);
 
   const cancelVoiceGeneration = useCallback(() => {
@@ -1847,41 +2037,50 @@ export function useSubtitleVoiceover({
 
   const hydrateClipsFromJob = useCallback(async job => {
     if (!job || job.type !== 'subtitle_voiceover' || !assetRepository?.getAssetBinary) return 0;
-    const activeIds = new Set((segmentsRef.current || []).map(seg => seg.id));
-    if (activeIds.size === 0) return 0;
+    if (!generationContextRef.current.segmentsById?.size) return 0;
     const artifactByItem = new Map((job.artifacts || []).map(art => [art.itemId || art.segmentId, art]));
     let hydrated = 0;
     for (const item of job.items || []) {
       const segId = item?.segmentId || item?.itemId;
       const assetId = item?.outputAssetId || artifactByItem.get(segId)?.assetId || null;
-      if (item?.status !== 'completed' || !segId || !assetId || !activeIds.has(segId)) continue;
-      const existing = segmentClipsRef.current[segId];
+      if (item?.status !== 'completed' || !segId || !assetId) continue;
+      const plan = synthesis.planTargets([segId]);
+      const target = plan.targets[0];
+      if (!target?.character) continue;
+      const recordedVoiceId = item.metadata?.voiceId
+        || job.metadata?.voiceAssignments?.[segId]
+        || job.metadata?.voiceId
+        || '';
+      const recordedText = item.metadata?.text;
       const sig = item.inputSignature || item.metadata?.signature || artifactByItem.get(segId)?.signature || '';
-      if (existing?.blob && (existing.audioAssetId === assetId || (sig && existing.signature === sig))) {
+      if ((recordedVoiceId && recordedVoiceId !== target.voiceId)
+        || (typeof recordedText === 'string' && recordedText !== target.text)
+        || (sig && sig !== target.signature)
+        || !isVoiceoverTargetCurrent(target, generationContextRef)) continue;
+      const existing = segmentClipsRef.current[segId];
+      if (existing?.blob && existing.signature === target.signature) {
+        if (!isVoiceoverTargetCurrent(target, generationContextRef)) continue;
         onAttachSegmentTake?.(segId, {
           takeId: item.takeId || null, audioAssetId: assetId, text: existing.text || item.metadata?.text || '',
-          characterId: existing.characterId || item.metadata?.voiceId || job.metadata?.voiceId || activeCharacter.id,
-          characterName: existing.characterName || '', signature: sig || existing.signature || '',
+          characterId: existing.characterId || target.voiceId,
+          characterName: existing.characterName || target.character.name, signature: target.signature,
           durationSeconds: existing.durationSeconds ?? item.durationSeconds ?? null, seed: existing.seed ?? item.seed ?? null,
         });
         continue;
       }
       try {
         const fetched = await assetRepository.getAssetBinary(assetId);
-        if (!mountedRef.current || !fetched?.bytes) continue;
+        if (!mountedRef.current || !fetched?.bytes || !isVoiceoverTargetCurrent(target, generationContextRef)) continue;
         const blob = new Blob([fetched.bytes], { type: fetched.mimeType || 'audio/wav' });
-        const voiceId = item.metadata?.voiceId || job.metadata?.voiceId || activeCharacter.id;
-        const character = findCharacterById(characters, voiceId);
-        const text = item.metadata?.text || '';
         const durationSeconds = await resolveRecordingDuration({ blob, audioDurationSeconds: item.durationSeconds });
-        const effectiveSig = sig || buildSubtitleSpeechSignature({ text, characterId: character.id, anchorTag, pronunciationTag: pronunciationSignature });
+        if (!mountedRef.current || !isVoiceoverTargetCurrent(target, generationContextRef)) continue;
         storeHydratedClip(segId, {
-          ...buildClipRecord({ recording: { blob, seed: item.seed ?? null, audioDurationSeconds: durationSeconds }, text, character, signature: effectiveSig, durationSeconds }),
+          ...buildClipRecord({ recording: { blob, seed: item.seed ?? null, audioDurationSeconds: durationSeconds }, text: target.text, character: target.character, signature: target.signature, durationSeconds }),
           audioAssetId: assetId,
         });
         onAttachSegmentTake?.(segId, {
-          takeId: item.takeId || null, audioAssetId: assetId, text, characterId: character.id,
-          characterName: character.name, signature: effectiveSig, durationSeconds, seed: item.seed ?? null,
+          takeId: item.takeId || null, audioAssetId: assetId, text: target.text, characterId: target.character.id,
+          characterName: target.character.name, signature: target.signature, durationSeconds, seed: item.seed ?? null,
         });
         hydrated += 1;
       } catch (err) {
@@ -1889,7 +2088,7 @@ export function useSubtitleVoiceover({
       }
     }
     return hydrated;
-  }, [assetRepository, characters, activeCharacter.id, anchorTag, pronunciationSignature, storeClip, logger]);
+  }, [assetRepository, synthesis, generationContextRef, storeHydratedClip, onAttachSegmentTake, logger]);
 
   return {
     characters,
@@ -1915,6 +2114,7 @@ export function useSubtitleVoiceover({
     allSelected: segments.length > 0 && selectedIds.length === segments.length,
     toggleSelectSegment,
     toggleSelectAll,
+    selectSegments,
     clearSelection,
     segmentClips,
     spillApprovals,
@@ -1928,6 +2128,8 @@ export function useSubtitleVoiceover({
     generatingSegmentId,
     batchProgress,
     isClipStale,
+    missingDubNarrationCount,
+    dubNarrationScope,
     togglePlaySegment,
     togglePlaySegmentTake,
     stopPlayback,

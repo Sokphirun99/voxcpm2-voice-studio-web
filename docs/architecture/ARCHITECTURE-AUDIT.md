@@ -6,6 +6,8 @@
 
 This audit records measured structure, dependency direction, state ownership, asynchronous risks, and algorithm review. It supplements the architecture overview and the two accepted ADRs; it does not replace them.
 
+**Snapshot note:** The tables before the addenda are the historical Phase 06.2 and Zustand-pilot measurements. The Phase 07 addendum at the end is the latest measurement for the current tree.
+
 ## Measurement method
 
 The source metric pass parsed `.js`, `.jsx`, and `.mjs` files with `@babel/parser` 7.26.7 on Node 26.12.1. At Phase 06.2, the parser was resolved from the machine-level Node modules and was not added to `web/package.json` or its lockfile. The one-off report script was not committed, so these are reproducible only by applying the method below with the same parser version.
@@ -168,3 +170,66 @@ Related records: [system architecture](SYSTEM-ARCHITECTURE.md), [quality standar
 ## Post-acceptance addendum: Zustand playback pilot
 
 The scoped Zustand pilot adds `presentation/subtitles/subtitlePlaybackStore.js` and pins `zustand` 5.1.0 in the web package manifest and lockfile. The store is created per mounted subtitle workspace and owns `currentTime` and `activeSegmentId`; project content, autosave, conflict recovery, and durable assets retain their existing owners. `npm run check:architecture` now reports 129 source modules and 395 relative module edges with no detected static cycles or forbidden layer imports. The Phase 06.2 file/function and complexity tables above remain the measured snapshot from before this pilot. The 740-test JavaScript suite, lint, architecture check, and production build passed after the integration.
+
+## Phase 07 addendum: guided dubbing and recovery lifecycle
+
+**Measured:** 2026-12-04, using the same AST metric script and rules above, Node 22.23.4, and machine-installed `@babel/parser` 7.26.7. The metric script is a one-off tool under `/tmp`, not a project dependency. Counts cover `.js`, `.jsx`, and `.mjs` files under `web/src/`.
+
+### Source-wide and target-file before/after
+
+| Measure | Phase 07 baseline (`6ffbb94`) | Current tree | Change |
+|---|---:|---:|---:|
+| Source modules | 129 | 131 | +2 |
+| Physical source lines | 41,550 | 42,240 | +690 |
+| Callable AST nodes | 3,560 | 3,636 | +76 |
+| Functions with cyclomatic complexity ≥20 | 37 | 36 | -1 |
+| Functions with cognitive proxy ≥15 | 109 | 113 | +4 |
+
+| Target | File lines | Callable nodes | Longest callable (lines; CC / proxy) | Highest CC callable |
+|---|---:|---:|---|---|
+| `useSubtitleVoiceover.js` | 1,947 → 2,149 | 204 → 228 | `useSubtitleVoiceover` 697 → 763; 14/13 → 14/13 | anonymous callback 45; 48/51 → 54; 51/59 |
+| `DubbingWorkflowGuide.jsx` | 280 → 298 | 9 → 17 | component 136 → 183; 7/6 → 18/17 | `resolveStepContent` 27/42 was replaced by smaller rules; current maximum is the component at 18/17 |
+| `VideoSubtitleWorkspace.jsx` | 1,529 → 1,581 | 143 → 156 | component 857 → 908; 57/56 → 61/60 | component: 57/56 → 61/60 |
+| `subtitleTts.js` | 681 → 875 | 66 → 81 | `buildSubtitleVoiceoverPlan` is new at 59; 12/15 | `isSubtitleVoiceoverTargetCurrent` 30; 16/15 |
+| `useVideoSubtitles.js` | 1,384 → 1,393 | 131 → 131 | hook 1,039 → 1,039; 13/12 unchanged | largest request callback 34/35 unchanged |
+
+The new `domain/dubbingWorkflow.js` is 127 lines; `deriveDubbingWorkflow` is 52 lines at 3/2 and `resolveReadiness` is 23 lines at 9/8. The new `DubbingSpeakerAssignments.jsx` is 70 lines; its component is 64 lines at 4/3. The guide moved state-derived readiness into pure domain rules, but the workspace and voiceover hook grew. Their large render/orchestration responsibilities remain explicit debt rather than being split mechanically.
+
+### Dependency direction, ownership, and duplicate logic
+
+The current `npm run check:architecture` pass inspected 131 source modules and 398 relative static import/re-export edges. It found no static cycles and no forbidden layer imports. Importer → dependency edge counts are: root → presentation 3; root → data 19; root → domain 1; presentation → presentation 145; presentation → domain 97; presentation → data 14; domain → domain 86; data → data 9; and data → domain 24. The checker does not resolve dynamic imports, bare packages, aliases, runtime injection, CSS, or modules outside `web/src/`.
+
+`useVideoSubtitles` remains the only subtitle/project-content controller. The dubbing guide and speaker assignments are controlled presentation components; `dubbingSpeechMode`, `speakerVoiceMap`, mix settings, and cue take records use the existing project options/segment schema. `useSubtitleVoiceover` owns transient synthesis, clip hydration, playback, and export coordination. Zustand remains limited to playback time and active cue. Existing synthesis use cases, asset/job repositories, and media gateway continue to perform infrastructure work; no second controller or pipeline was added.
+
+The new pure planning rules resolve cue text and voice deterministically, calculate language-sensitive signatures, and identify reusable current clips. Request guards compare the active project, transcript epoch, media-file identity, dialogue, language, voice, and synthesis inputs before a generated result can be attached. A mounted regression found and fixed a transition race: when a project load cleared in-memory clips while retaining the same segment array, the persisted-take hydrator could observe the old clip map and skip its only fetch. Hydration now observes the clip-map state and retries after cleanup; the regression reopens the same project and asserts the saved asset is fetched again.
+
+Business rules for workflow readiness, speaker assignment, speech selection, current-take reuse, timing validation, and export mode remain in domain modules. No parallel synthesis or export implementation was introduced. The static scan and regression suites show no new cyclic imports; runtime-injected service edges are outside the static graph.
+
+### Algorithm and computation measurements
+
+The one-off synthetic voiceover-planning benchmark used 7 warm-ups and the median of 31 runs. It compares the prior planning loop with the Phase 07 planner, which performs additional language, voice-map, signature, and reuse work; it is not an equivalent-work speedup claim.
+
+| Cue count / selected count | Prior loop median | Phase 07 planner median |
+|---|---:|---:|
+| 1,000 / 500 | 0.0825 ms | 0.2896 ms |
+| 10,000 / 5,000 | 0.9779 ms | 1.5358 ms |
+
+The keyed-lookup benchmark used 5 warm-ups and the median of 15 runs, with `Map` construction included. It measured four repeated lookups per selected cue.
+
+| Cues / repeated lookups | Repeated `Array.find` | Build/use `Map` |
+|---|---:|---:|
+| 1,000 / 800 | 2.4562 ms | 0.1296 ms |
+| 5,000 / 4,000 | 26.3567 ms | 0.2295 ms |
+
+The same run measured speaker-assignment construction at 0.1941 ms / 0.8908 ms for 1,000 / 5,000 cues. A final-cue active-time lookup remained linear at 0.0148 ms / 0.0224 ms. Input-order behavior for unsorted or overlapping cues is preserved; no binary-search interval index was added. These are local Node helper microbenchmarks, not browser, memory, device, end-to-end, or user-perceived latency measurements.
+
+Repeated media-health, diagnostics, and local-service polling remain bounded by the existing active-view and visibility rules documented above. The Phase 07 smoke used live local services but was not a network profiler run; request volume on long projects was not measured.
+
+### Remaining Phase 07 debt
+
+- `VideoSubtitleWorkspace` now measures 1,581 lines with a 908-line callable at CC 61 / cognitive proxy 60. Further work should reduce responsibility at a measured state boundary while keeping `useVideoSubtitles` authoritative.
+- `useSubtitleVoiceover` now measures 2,149 lines. Its main hook is 763 lines; one anonymous callback reaches CC 51 / cognitive proxy 59. Generation planning, hydration, playback, and export remain distinguishable inside the hook, but their asynchronous lifecycle is still difficult to audit.
+- The new planner costs more absolute work than the old loop because it does more. The repeated keyed lookup is substantially faster in the synthetic benchmark, but no large-cue browser profile was run.
+- `DubbingWorkflowGuide` grew 18 lines and 8 callable nodes to provide explicit workflow and speaker controls. Its prior largest rule was 83 lines at 27/42; current highest is 183 lines at 18/17.
+- Existing large-bundle advisory remains; Phase 07 added no dependency or bundle-splitting change.
+- VoiceOver and long-media browser memory/render profiling remain unverified; the acceptance record marks them blocked or partial.

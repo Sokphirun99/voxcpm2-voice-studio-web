@@ -53,6 +53,7 @@ import {
 import {
   SUBTITLE_VOICEOVER_PAUSE_MS,
   normalizeSpillApprovalsMap,
+  normalizeSpeakerVoiceMap,
   normalizeSubtitleVoiceoverGapMs,
 } from '../../domain/subtitleTts.js';
 import { assertFeatureOfflineReady } from '../../domain/offlineReadiness.js';
@@ -102,6 +103,8 @@ const DEFAULT_OPTIONS = Object.freeze({
   dubSubtitleMode: DEFAULT_DUB_SUBTITLE_MODE,
   dubMixSettings: DEFAULT_DUB_MIX_SETTINGS,
   voiceId: '',
+  dubbingSpeechMode: '',
+  speakerVoiceMap: Object.freeze({}),
   voiceoverPauseMs: SUBTITLE_VOICEOVER_PAUSE_MS,
   spillApprovals: Object.freeze({}),
 });
@@ -115,6 +118,12 @@ function normalizeRestoredSubtitleOptions(rawOpts, baseOpts) {
     dubSubtitleMode: normalizeVideoSubtitleMode(src.dubSubtitleMode, baseOpts.dubSubtitleMode),
     dubMixSettings: normalizeDubMixSettings(src.dubMixSettings ?? baseOpts.dubMixSettings),
     voiceId: typeof src.voiceId === 'string' ? src.voiceId : baseOpts.voiceId,
+    dubbingSpeechMode: src.dubbingSpeechMode === 'original' || src.dubbingSpeechMode === 'translated'
+      ? src.dubbingSpeechMode
+      : baseOpts.dubbingSpeechMode,
+    speakerVoiceMap: src.speakerVoiceMap !== undefined
+      ? normalizeSpeakerVoiceMap(src.speakerVoiceMap)
+      : baseOpts.speakerVoiceMap,
     voiceoverPauseMs: src.voiceoverPauseMs !== undefined
       ? normalizeSubtitleVoiceoverGapMs(src.voiceoverPauseMs)
       : baseOpts.voiceoverPauseMs,

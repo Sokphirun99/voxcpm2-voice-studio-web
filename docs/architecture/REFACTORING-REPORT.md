@@ -92,4 +92,45 @@ These checks used a separate temporary storage directory, isolated browser conte
 
 ## Phase status
 
-**Phase 06.2 safety implementation and requested automated/isolated acceptance: complete. Overall Phase 6 acceptance: conditional until the blocked real VoiceOver pass is completed.** No Phase 7 work has started.
+**Historical Phase 06.2 result:** safety implementation and requested automated/isolated acceptance were complete; overall Phase 6 acceptance remained conditional on the blocked real VoiceOver pass. The Phase 7 result is recorded below.
+
+## Phase 07 refactoring and acceptance report
+
+**Date:** 2026-12-04 · **Branch:** `stage-phirun` · **Baseline:** `6ffbb94`
+
+### Result
+
+Phase 07 adds a guided seven-stage dubbing path inside the existing subtitle workspace. `useVideoSubtitles` remains the sole project/cue controller, Zustand remains limited to playback state, and dubbing settings reuse the existing subtitle project payload. Pure workflow and narration-planning rules live in the domain; focused presentation components display workflow and speaker assignment; synthesis, asset storage, jobs, media export, and history continue through existing services.
+
+Voiceover planning now applies explicit original/translated dialogue, per-cue voice overrides, speaker maps, language-sensitive take signatures, and current-take reuse. Asynchronous results are rechecked against project, media, transcript epoch, dialogue, and synthesis identity. A browser transition regression found that clearing transient clip state could race persisted-take hydration when the loaded segment array was unchanged. The hydrator now observes clip-map state and re-fetches the saved active take after cleanup. The integration regression and real browser reopen both pass.
+
+### Measured before/after
+
+| Measure | Baseline | Current |
+|---|---:|---:|
+| Source modules / lines | 129 / 41,550 | 131 / 42,240 |
+| Callable nodes | 3,560 | 3,636 |
+| Functions CC ≥20 | 37 | 36 |
+| Functions cognitive proxy ≥15 | 109 | 113 |
+| `useSubtitleVoiceover.js` lines | 1,947 | 2,149 |
+| `DubbingWorkflowGuide.jsx` lines | 280 | 298 |
+| `VideoSubtitleWorkspace.jsx` lines | 1,529 | 1,581 |
+| `subtitleTts.js` lines | 681 | 875 |
+| `useVideoSubtitles.js` lines | 1,384 | 1,393 |
+| Static relative edges / cycles | 395 / 0 | 398 / 0 |
+
+The local CC and cognitive proxy formulas are documented in the [architecture audit](ARCHITECTURE-AUDIT.md). The guide's largest decision callable fell from 27/42 to 18/17 as stage logic moved into pure rules. `VideoSubtitleWorkspace` increased from 57/56 to 61/60 for its main callable, and voiceover orchestration grew by 202 lines with async guards and planning. These are measured increases, not claimed reductions; the largest functions remain debt.
+
+The performance samples show the richer Phase 07 planner at 0.2896 ms for 1,000 cues and 1.5358 ms for 10,000 cues, compared with the prior loop's 0.0825 ms and 0.9779 ms. It does more work, so this is not a speedup. A repeated-ID Map join measured 0.1296 ms vs. 2.4562 ms at 1,000 cues and 0.2295 ms vs. 26.3567 ms at 5,000 cues, including map construction. These are helper microbenchmarks, not browser/device claims.
+
+### Real local media smoke
+
+A disposable 5-second synthetic color/tone video and two-cue English/Khmer SRT ran through the reachable local engine and media service. The app generated two durable voice assets with built-in Nisa, linked the saved video to a media job without replacing reviewed cues, and exported an aligned WAV and dubbed MP4. FFprobe reported a 5.000-second mono PCM 16-bit/48 kHz WAV and a 5.000-second H.264 640×360 plus AAC 48 kHz stereo MP4. FFmpeg decoded both outputs without errors. The WAV contains audio in the cue windows and silence between/outside them. Voice quality was not subjectively rated.
+
+Responsive geometry was checked at 1024, 1280, 1440, and 1920 CSS pixels in light and dark themes with no horizontal overflow. Real VoiceOver remains blocked because the available browser surface cannot operate a VoiceOver session. Long-media memory/render profiling and the combined generation/export plus revision-conflict race remain partial; details are in the [Phase 07 acceptance matrix](../Voice-Studio-UX-V3-Phase-7-Acceptance.md).
+
+### Verification and scope
+
+The final acceptance record contains actual JavaScript/Python suite, lint, architecture, build, and diff-check results; the 37-scenario matrix; the modified-file inventory; and all remaining limitations. `npm run check:architecture` reports 131 source modules and 398 relative edges with no static cycles or forbidden layer imports. The Vite >500 kB chunk advisory remains.
+
+No Phase 07 dependencies, controllers, processing pipelines, migrations, or upstream engine changes were added. Exactly two Home creation workflows remain. No commit, push, deployment, or Phase 08 work was performed.

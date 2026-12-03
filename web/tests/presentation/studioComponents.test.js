@@ -1202,11 +1202,24 @@ test('buildExtractSummary pluralizes segment count cleanly and resolveTranslatio
       onGenerateNarration() {},
       onTranslate() {},
     }));
-    assert.ok(narrationHtml.includes('Step 3: Generate narration (Current)'));
+    assert.ok(narrationHtml.includes('Step 5: Narration (Current)'));
     assert.ok(narrationHtml.includes('id="subtitle-workflow-action"'));
     assert.ok(narrationHtml.includes('Generate narration'));
-    assert.ok(narrationHtml.includes('id="subtitle-workflow-secondary-action"'));
-    assert.ok(narrationHtml.includes('Translate to Khmer'));
+
+    const translationHtml = renderToStaticMarkup(React.createElement(DubbingWorkflowGuide, {
+      hasVideo: true,
+      hasMediaJob: true,
+      segmentCount: 2,
+      speechMode: 'translated',
+      missingTranslationCount: 2,
+      eligibleVoiceCount: 2,
+      canTranslate: true,
+      targetLanguageLabel: 'Khmer',
+      onTranslate() {},
+    }));
+    assert.ok(translationHtml.includes('Step 3: Language (Current)'));
+    assert.ok(translationHtml.includes('Translate or retry Khmer'));
+    assert.ok(translationHtml.includes('Translate missing cues'));
 
     const exportHtml = renderToStaticMarkup(React.createElement(DubbingWorkflowGuide, {
       hasVideo: true,
@@ -1218,7 +1231,7 @@ test('buildExtractSummary pluralizes segment count cleanly and resolveTranslatio
       canExport: true,
       onOpenExport() {},
     }));
-    assert.ok(exportHtml.includes('Step 4: Preview &amp; export (Current)'));
+    assert.ok(exportHtml.includes('Step 7: Preview &amp; export (Current)'));
     assert.ok(exportHtml.includes('Preview &amp; export'));
   });
 });

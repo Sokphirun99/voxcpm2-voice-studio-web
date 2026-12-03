@@ -29,7 +29,24 @@ export function useSubtitleSourceMediaPersistence({
     requireAvailable = false,
   } = {}) => {
     const current = stateRef.current;
-    if (current.sourceAssetId || !current.videoFile) {
+    if (current.sourceAssetId) {
+      if (current.videoFile && current.sourceMediaStatus?.state !== 'ready') {
+        const sourceName = current.sourceAsset?.fileName || current.videoFileName || current.videoFile.name || 'source media';
+        const sourceMediaStatus = {
+          state: 'ready',
+          message: `Source media is durably stored: ${sourceName}.`,
+        };
+        const updated = { ...current, sourceMediaStatus };
+        stateRef.current = updated;
+        setState(prev => (
+          prev.sourceAssetId === current.sourceAssetId && prev.videoFile === current.videoFile
+            ? { ...prev, sourceMediaStatus }
+            : prev
+        ));
+      }
+      return true;
+    }
+    if (!current.videoFile) {
       if (requireAvailable && current.videoFileName && !current.sourceAssetId && !current.videoFile) {
         const message = 'The saved source file is unavailable and has no durable asset. Re-link it before replacing or resetting this project.';
         setState(prev => ({

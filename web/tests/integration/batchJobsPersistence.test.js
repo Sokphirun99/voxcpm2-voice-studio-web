@@ -630,3 +630,178 @@ test('SubtitleVoiceover tracked job marks interrupted on unmount, preserves comp
     await rm(dataDir, { recursive: true, force: true });
   }
 });
+
+test('subtitle narration uses reviewed language text and the saved voice mapped to each speaker', async () => {
+  const dom = createMountedDomShim();
+  const vite = await createServer({
+    root: WEB_ROOT,
+    server: { middlewareMode: true, hmr: false, ws: false, watch: null },
+    appType: 'custom',
+    optimizeDeps: { noDiscovery: true },
+  });
+  try {
+    const { act } = await import('react');
+    const { createRoot } = await import('react-dom/client');
+    const { StudioProvider } = await vite.ssrLoadModule('/src/presentation/StudioContext.jsx');
+    const { useSubtitleVoiceover } = await vite.ssrLoadModule('/src/presentation/hooks/useSubtitleVoiceover.js');
+    const commands = [];
+    const wavBlob = new Blob([makeWavBytes()], { type: 'audio/wav' });
+    const services = {
+      logger: { debug() {}, warn() {}, error() {} },
+      synthesizeSpeech: {
+        async execute(command) {
+          commands.push({ script: command.script, characterId: command.character.id, sourceLanguage: command.sourceLanguage });
+          return { recording: { blob: wavBlob, audioDurationSeconds: 0.1 } };
+        },
+      },
+    };
+    const segments = [
+      { id: 'cue-km-1', speakerId: 'speaker-1', start: 0, end: 2, text: 'សួស្តី', translatedText: 'Hello' },
+      { id: 'cue-km-2', speakerId: 'speaker-2', start: 2, end: 4, text: 'សូមស្វាគមន៍', translatedText: 'Welcome' },
+    ];
+    let voiceCtrl;
+    function Harness() {
+      voiceCtrl = useSubtitleVoiceover({
+        segments,
+        useTranslation: true,
+        speechLanguage: 'en',
+        speakerVoiceMap: { 'speaker-1': 'char-nisa', 'speaker-2': 'char-sovath' },
+      });
+      return null;
+    }
+    const root = createRoot(dom.container);
+    try {
+      await act(async () => root.render(React.createElement(StudioProvider, { services }, React.createElement(Harness))));
+      await act(async () => voiceCtrl.toggleSelectAll());
+      await act(async () => voiceCtrl.generateSelectedVoices());
+      assert.deepEqual(commands, [
+        { script: 'Hello', characterId: 'char-nisa', sourceLanguage: 'en' },
+        { script: 'Welcome', characterId: 'char-sovath', sourceLanguage: 'en' },
+      ]);
+      assert.equal(Boolean(voiceCtrl.segmentClips['cue-km-1']?.blob), true);
+      assert.equal(Boolean(voiceCtrl.segmentClips['cue-km-2']?.blob), true);
+    } finally {
+      await act(async () => root.unmount());
+    }
+  } finally {
+    await vite.close();
+    dom.restore();
+  }
+});
+
+test('subtitle narration blocks unavailable speaker voices without substituting the selected default', async () => {
+  const dom = createMountedDomShim();
+  const vite = await createServer({
+    root: WEB_ROOT,
+    server: { middlewareMode: true, hmr: false, ws: false, watch: null },
+    appType: 'custom',
+    optimizeDeps: { noDiscovery: true },
+  });
+  try {
+    const { act } = await import('react');
+    const { createRoot } = await import('react-dom/client');
+    const { StudioProvider } = await vite.ssrLoadModule('/src/presentation/StudioContext.jsx');
+    const { useSubtitleVoiceover } = await vite.ssrLoadModule('/src/presentation/hooks/useSubtitleVoiceover.js');
+    const commands = [];
+    const statuses = [];
+    const notifications = [];
+    const services = {
+      logger: { debug() {}, warn() {}, error() {} },
+      synthesizeSpeech: {
+        async execute(command) {
+          commands.push(command);
+          return { recording: { blob: new Blob([makeWavBytes()], { type: 'audio/wav' }), audioDurationSeconds: 0.1 } };
+        },
+      },
+    };
+    const segments = [{ id: 'cue-missing-voice', speakerId: 'speaker-unknown', start: 0, end: 2, text: 'Reviewed line.' }];
+    let voiceCtrl;
+    function Harness() {
+      voiceCtrl = useSubtitleVoiceover({
+        segments,
+        speakerVoiceMap: { 'speaker-unknown': 'voice-not-in-catalog' },
+        onStatus: status => statuses.push(status),
+        onNotify: notification => notifications.push(notification),
+      });
+      return null;
+    }
+    const root = createRoot(dom.container);
+    try {
+      await act(async () => root.render(React.createElement(StudioProvider, { services }, React.createElement(Harness))));
+      await act(async () => voiceCtrl.toggleSelectAll());
+      await act(async () => voiceCtrl.generateSelectedVoices());
+      assert.deepEqual(commands, [], 'Unavailable voice IDs must not fall back to the toolbar-selected character');
+      assert.equal(voiceCtrl.segmentClips['cue-missing-voice'], undefined);
+      assert.match(statuses.at(-1)?.message || '', /voice profile .* is unavailable/i);
+      assert.equal(notifications.at(-1)?.title, 'Voice profile unavailable');
+    } finally {
+      await act(async () => root.unmount());
+    }
+  } finally {
+    await vite.close();
+    dom.restore();
+  }
+});
+
+test('subtitle narration discards a delayed result after the target dialogue changes', async () => {
+  const dom = createMountedDomShim();
+  const vite = await createServer({
+    root: WEB_ROOT,
+    server: { middlewareMode: true, hmr: false, ws: false, watch: null },
+    appType: 'custom',
+    optimizeDeps: { noDiscovery: true },
+  });
+  try {
+    const { act } = await import('react');
+    const { createRoot } = await import('react-dom/client');
+    const { StudioProvider } = await vite.ssrLoadModule('/src/presentation/StudioContext.jsx');
+    const { useSubtitleVoiceover } = await vite.ssrLoadModule('/src/presentation/hooks/useSubtitleVoiceover.js');
+    let resolveSynthesis;
+    let markStarted;
+    const started = new Promise(resolve => { markStarted = resolve; });
+    const uploads = [];
+    const attached = [];
+    const wavBlob = new Blob([makeWavBytes()], { type: 'audio/wav' });
+    const services = {
+      assetRepository: {
+        async uploadAsset() { uploads.push('uploaded'); return { asset: { id: 'stale-asset' } }; },
+      },
+      logger: { debug() {}, warn() {}, error() {} },
+      synthesizeSpeech: {
+        execute() {
+          markStarted();
+          return new Promise(resolve => { resolveSynthesis = resolve; });
+        },
+      },
+    };
+    const initialSegments = [{ id: 'cue-stale', speakerId: 'speaker-1', start: 0, end: 2, text: 'Reviewed line' }];
+    let currentSegments = initialSegments;
+    let voiceCtrl;
+    function Harness() {
+      voiceCtrl = useSubtitleVoiceover({
+        segments: currentSegments,
+        projectId: PROJ_ID,
+        onAttachSegmentTake: (...args) => attached.push(args),
+      });
+      return null;
+    }
+    const root = createRoot(dom.container);
+    let generation;
+    try {
+      await act(async () => root.render(React.createElement(StudioProvider, { services }, React.createElement(Harness))));
+      await act(async () => { generation = voiceCtrl.generateSegmentVoice(initialSegments[0]); await started; });
+      currentSegments = [{ ...initialSegments[0], text: 'New reviewed line' }];
+      await act(async () => root.render(React.createElement(StudioProvider, { services }, React.createElement(Harness))));
+      resolveSynthesis({ recording: { id: 'take-stale', blob: wavBlob, audioDurationSeconds: 0.1 } });
+      await act(async () => generation);
+      assert.equal(voiceCtrl.segmentClips['cue-stale'], undefined);
+      assert.deepEqual(uploads, []);
+      assert.deepEqual(attached, []);
+    } finally {
+      await act(async () => root.unmount());
+    }
+  } finally {
+    await vite.close();
+    dom.restore();
+  }
+});
