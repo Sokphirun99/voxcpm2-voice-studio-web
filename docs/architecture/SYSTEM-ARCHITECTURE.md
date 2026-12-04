@@ -56,13 +56,15 @@ flowchart TD
 | TTS editor state, voice profile selection, takes | Existing TTS workspace hooks/components | Project repository and audio asset repository |
 | Subtitle cues, translations, speaker labels, timing, source `File`/URL, options, export history | `useVideoSubtitles` | In-memory authoritative state; saved project via `projectRepository`; source bytes via `assetRepository` |
 | Subtitle playhead time and active cue | Zustand playback store owned by `useVideoSubtitles` | One in-memory store per mounted subtitle workspace. Playback position resets when loading a project, clearing the workspace, or replacing source media. |
+| Subtitle narration plans, transient takes, hydration, preview/playback, and aligned WAV | `useSubtitleVoiceover` | In-memory hook lifecycle; project takes and audio bytes persist through the existing project/asset repositories |
+| Dubbed MP4 request, cancellation, and stale-result guard | `useSubtitleDubExport`, coordinated by `useSubtitleVoiceover` | One request per export action through the existing media gateway; history is written only after a current successful response |
 | Subtitle editing history | Subtitle editing hook and pure history helpers | In-memory undo/redo; included in project state where applicable |
 | Ordinary crash/autosave draft | `useProjectAutosave` / `projectRecoveryStorage` | Browser local storage; cleared after a successful ordinary save |
 | Preserved unresolved conflict versions | `projectRecoveryStorage` conflict slots | Separate browser local-storage keys; ordinary saves/clears do not delete them |
 | Project records and durable media/audio assets | HTTP repositories | Local storage API and its configured persistent volume |
 | Cached generated audio | Audio repository | Browser IndexedDB plus existing asset/repository path |
 
-The subtitle settings form and rows are controlled by the subtitle owner. Focused hooks accept refs, setters, gateways, and persistence callbacks; they do not start duplicate state stores. A single project revision from the repository is the concurrency authority.
+The subtitle settings form and rows are controlled by the subtitle owner. Focused hooks accept refs, setters, gateways, and persistence callbacks; they do not start duplicate state stores. MP4 export captures an immutable request and stable project/settings identity, then checks cancellation, revision-conflict state, and current editor identity again after the media response. A single project revision from the repository is the concurrency authority.
 
 ## Project open, autosave, and conflict lifecycle
 

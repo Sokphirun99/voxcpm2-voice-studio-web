@@ -3,6 +3,7 @@
  */
 
 import React, { memo, useEffect, useRef, useState } from 'react';
+import { SubtitleCueVoiceAssignment } from './SubtitleCueVoiceAssignment.jsx';
 import { Blocks } from 'loading-dev';
 import { formatTime } from '../../domain/audioValidation.js';
 import { formatVerifyReasonLabel } from '../../domain/speechVerification.js';
@@ -886,6 +887,8 @@ export const SubtitleSegmentRow = memo(function SubtitleSegmentRow({
   onTogglePlayTake = null,
   onDeleteTake = null,
   onAssignVoice = null,
+  voiceCharacters = [],
+  onChangeCueVoice = null,
   onApplyTerminologySpelling = null,
   onApplyTerminologyTranslation = null,
 }) {
@@ -1015,6 +1018,12 @@ export const SubtitleSegmentRow = memo(function SubtitleSegmentRow({
         onRemoveVoice={onRemoveVoice ? () => onRemoveVoice(segment.id) : null}
         onRevokeSpill={onRevokeSpill ? () => onRevokeSpill(segment.id) : null}
         onUndoTrimVoice={onUndoTrimVoice ? () => onUndoTrimVoice(segment.id) : null}
+      />
+      <SubtitleCueVoiceAssignment
+        segment={segment}
+        characters={voiceCharacters}
+        disabled={busy || voiceDisabled}
+        onChange={voiceId => onChangeCueVoice?.(segment.id, { voiceOverrideId: voiceId })}
       />
       <SubtitleTakesTray
         segment={segment}

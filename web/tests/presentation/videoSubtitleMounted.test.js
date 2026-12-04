@@ -2377,6 +2377,19 @@ test('mounted Studio supports per-frame and multi-selected subtitle Text-to-Spee
     assert.ok(Math.abs(durationAt1000ms - (0.14 + 1.0 + 0.14)) < 0.001, `Expected 1.28s at 1000ms gap, got ${durationAt1000ms}`);
 
     // 4c. Dubbed MP4 export controls inside consolidated ExportProjectModal: select Mute original mode, export <stem>-dubbed.mp4, and surface error inside modal on failure
+    const dubbingHandoff = dom.container.querySelector('.subtitle-workflow-dub-handoff');
+    assert.ok(dubbingHandoff, 'The subtitle workflow should expose the in-workspace dubbing handoff');
+    await act(async () => { dubbingHandoff.click(); });
+    const selectedNarrationScope = dom.container.querySelectorAll('input').find(input => (
+      input.name === 'subtitle-dub-narration-scope' && input.value === 'selected'
+    ));
+    assert.ok(selectedNarrationScope, 'Selected-cue MP4 export must be an explicit user choice');
+    await act(async () => {
+      selectedNarrationScope.click();
+      await new Promise(r => setTimeout(r, 10));
+    });
+    assert.equal(selectedNarrationScope.checked, true);
+
     await act(async () => { updatedOutput.querySelector('#subtitle-voice-export-btn').click(); });
     const dubDialog = subPanel.querySelector('#export-project-dialog');
     const dubModeSelect = dubDialog.querySelector('#export-dub-audio-mode');
@@ -3678,8 +3691,8 @@ test('mounted subtitle import translates cues and generates per-frame voice with
             recording: {
               id: 'imported-frame-take',
               seed: 42,
-              characterId: 'char-nisa',
-              characterName: 'Nisa',
+              characterId: request.character.id,
+              characterName: request.character.name,
               transcript: request.script,
               blob: new Blob(['RIFF']),
               audioDurationSeconds: 1,
@@ -3727,12 +3740,21 @@ test('mounted subtitle import translates cues and generates per-frame voice with
     assert.equal(translationRequests[0].sourceLanguage, 'en');
     assert.equal(translationRequests[0].segments.length, 2);
 
+    const cueVoiceSelect = dom.container.querySelector('.subtitle-cue-voice-assignment').querySelector('select');
+    await act(async () => {
+      cueVoiceSelect.value = BUILT_IN_VOICES[1].id;
+      cueVoiceSelect.dispatchEvent({ type: 'change', bubbles: true, target: cueVoiceSelect });
+    });
+    assert.equal(cueVoiceSelect.value, BUILT_IN_VOICES[1].id, 'An explicit cue override must be applied before synthesis.');
+
     await act(async () => {
       dom.container.querySelector('.subtitle-cue-voice-btn').click();
       await new Promise(resolve => setTimeout(resolve, 0));
     });
     assert.equal(voiceRequests.length, 1);
     assert.equal(voiceRequests[0].script, 'Translated: Hello there.');
+    assert.equal(voiceRequests[0].character.id, BUILT_IN_VOICES[1].id, 'Synthesis must honor the explicit cue override.');
+    assert.equal(dom.container.querySelector('.subtitle-cue-voice-assignment').querySelector('select').value, BUILT_IN_VOICES[1].id, 'Successful generation must not invalidate its own cue override.');
     assert.ok(dom.container.querySelector('.subtitle-cue-audio-controls'));
     await act(async () => { dom.container.querySelector('#subtitle-voice-export-btn').click(); });
     const noJobDlg = dom.container.querySelector('#export-project-dialog');
@@ -4468,6 +4490,7 @@ test('mounted VideoSubtitleWorkspace allows Undoing deletion of the last cue, sk
             end: 2,
             speakerId: 'speaker-1',
             text: 'Saved cue.',
+            voiceOverrideId: BUILT_IN_VOICES[1].id,
             takes: [
               { id: 't1', audioAssetId: asset1, duration: 0.5, isSelected: false, settings: { text: 'Saved cue.', voiceId: BUILT_IN_VOICES[0].id, characterName: BUILT_IN_VOICES[0].name } },
               { id: 't2', audioAssetId: asset2, duration: 0.7, isSelected: true, settings: { text: 'Saved cue.', voiceId: BUILT_IN_VOICES[0].id, characterName: BUILT_IN_VOICES[0].name } },
@@ -4511,6 +4534,7 @@ test('mounted VideoSubtitleWorkspace allows Undoing deletion of the last cue, sk
 
     // Active Take 2 hydrated immediately on project load
     assert.ok(dom.container.querySelector('.subtitle-cue-audio-controls'), 'Active Take 2 must hydrate on load');
+    assert.equal(dom.container.querySelector('.subtitle-cue-voice-assignment').querySelector('select').value, BUILT_IN_VOICES[1].id, 'Reopened projects must preserve explicit cue overrides independently from take metadata.');
     assert.equal(activeTakeFetchCount, 1);
 
     // Reopening the same project can clear preview state while retaining the exact segment array.
@@ -4520,6 +4544,7 @@ test('mounted VideoSubtitleWorkspace allows Undoing deletion of the last cue, sk
       await new Promise(r => setTimeout(r, 30));
     });
     assert.ok(dom.container.querySelector('.subtitle-cue-audio-controls'), 'Reopening must hydrate the persisted active take again');
+    assert.equal(dom.container.querySelector('.subtitle-cue-voice-assignment').querySelector('select').value, BUILT_IN_VOICES[1].id, 'Reopening must keep the explicit cue override.');
     assert.equal(activeTakeFetchCount, 2, 'The active persisted asset must be fetched after project-transition cleanup');
 
     // Inner button Enter keydown on Take 1 play button must NOT switch active take
@@ -4535,6 +4560,7 @@ test('mounted VideoSubtitleWorkspace allows Undoing deletion of the last cue, sk
     await act(async () => { playTake1ForRace.click(); });
     const chip1 = dom.container.querySelectorAll('.segment-take-chip')[0];
     await act(async () => { chip1.click(); });
+    assert.equal(dom.container.querySelector('.subtitle-cue-voice-assignment').querySelector('select').value, BUILT_IN_VOICES[1].id, 'Selecting another take must not replace the explicit cue assignment.');
     assert.equal(dom.container.querySelector('.subtitle-cue-audio-controls'), null, 'Uncached take switch must clear stale active clip until hydrated');
 
     // Editing cue text while Take 1 is still downloading must NOT cancel or drop Take 1 hydration!

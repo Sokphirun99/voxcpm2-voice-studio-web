@@ -15,7 +15,7 @@ import {
   resolveSpeakerLabel,
   validateSubtitleSegments,
 } from '../../domain/subtitles.js';
-import { buildSubtitleSpeakerAssignments } from '../../domain/subtitleTts.js';
+import { buildSubtitleSpeakerAssignments, resolveSubtitleSpeechText, resolveSubtitleVoiceId } from '../../domain/subtitleTts.js';
 import {
 } from '../../domain/subtitleStylePresets.js';
 import {
@@ -454,7 +454,8 @@ function SubtitleHistoryButtons({ busy, ctrl }) {
 }
 
 export function SubtitleCueList({ ctrl, voice, onDeleteSegment, validation, onOpenExportProject, onRetranslateSegment }) {
-  const { segments, speakerNames, detectedLanguage, busyAction } = ctrl.state;
+  const { state } = ctrl;
+  const { segments, speakerNames, detectedLanguage, busyAction } = state;
   const [showFind, setShowFind] = useState(false);
   const [showOnlyIssues, setShowOnlyIssues] = useState(false);
   const mediaBusy = Boolean(busyAction);
@@ -596,10 +597,20 @@ export function SubtitleCueList({ ctrl, voice, onDeleteSegment, validation, onOp
               isGeneratingVoice={voice.generatingSegmentId === seg.id}
               isPlayingVoice={voice.playingSegmentId === seg.id}
               playingTakeId={voice.playingTake?.segmentId === seg.id ? voice.playingTake.takeId : ''}
+              voiceCharacters={voice.characters}
               voiceDisabled={voice.voiceBusy}
               onToggleSelect={voice.toggleSelectSegment}
               onSeek={seconds => ctrl.seekToSegment(seconds, seg.id)}
               onUpdate={ctrl.updateSegment}
+              onChangeCueVoice={(segId, patch) => {
+                const index = segmentIndexById.get(segId);
+                const currentSegment = index === undefined ? null : state.segments[index];
+                const voiceId = resolveSubtitleVoiceId({ ...currentSegment, ...patch }, {
+                  speakerVoiceMap: state.options.speakerVoiceMap,
+                  fallbackVoiceId: voice.selectedVoiceId,
+                });
+                ctrl.updateSegment(segId, { ...patch, ...(voiceId ? { voiceId } : {}) });
+              }}
               onCommitHistoryBoundary={ctrl.commitHistoryBoundary}
               onUpdateTiming={ctrl.updateSegmentTiming}
               onUpdatePause={ctrl.updateSegmentPause}
@@ -655,6 +666,7 @@ export function SubtitleCueList({ ctrl, voice, onDeleteSegment, validation, onOp
         onUpdateDubMixSetting={voice.updateDubMixSetting}
         onResetDubMixSettings={voice.resetDubMixSettings}
         onExportDub={() => void voice.exportDubbedVideo()}
+        onCancelDubExport={voice.cancelDubExport}
         onJumpToMismatch={jumpToSegmentIssue}
         onFixSafeMismatches={() => ctrl.extendSafeMismatchSegments?.(voice.exportDurationMismatches?.unresolved || [])}
       />
@@ -750,6 +762,7 @@ export function VideoSubtitleWorkspace({
   const handleUpdateOption = ctrl.updateOption;
   const onChangeDubAudioMode = React.useCallback(next => handleUpdateOption('dubAudioMode', next), [handleUpdateOption]);
   const onChangeDubSubtitleMode = React.useCallback(next => handleUpdateOption('dubSubtitleMode', next), [handleUpdateOption]);
+  const onChangeDubNarrationScope = React.useCallback(next => handleUpdateOption('dubNarrationScope', next), [handleUpdateOption]);
   const onChangeDubMixSettings = React.useCallback(next => handleUpdateOption('dubMixSettings', next), [handleUpdateOption]);
   const onChangeVoiceId = React.useCallback(next => handleUpdateOption('voiceId', next), [handleUpdateOption]);
   const onChangeDubbingSpeechMode = React.useCallback(next => handleUpdateOption('dubbingSpeechMode', next), [handleUpdateOption]);
@@ -778,6 +791,8 @@ export function VideoSubtitleWorkspace({
     onChangeDubAudioMode,
     dubSubtitleModeProp: state.options.dubSubtitleMode,
     onChangeDubSubtitleMode,
+    dubNarrationScopeProp: state.options.dubNarrationScope,
+    onChangeDubNarrationScope,
     dubMixSettingsProp: state.options.dubMixSettings,
     onChangeDubMixSettings,
     selectedVoiceIdProp: state.options.voiceId || undefined,
@@ -791,6 +806,10 @@ export function VideoSubtitleWorkspace({
     onSelectSegmentTake: ctrl.selectSegmentVoiceTake,
     onDeleteSegmentTake: ctrl.deleteSegmentVoiceTake,
     projectId: activeProjectId,
+    projectRevision: state.revision || ctrl.autosave?.revision || 1,
+    hasRevisionConflict: Boolean(ctrl.autosave?.isConflict || ctrl.autosave?.isResolvingConflict),
+    sourceAssetId: state.sourceAssetId || '',
+    sourceMediaFingerprint: state.sourceMediaFingerprint || '',
     projectTitle: activeProjectTitle,
     productionJobs,
     onStatus: ctrl.setStatus,
@@ -1141,6 +1160,7 @@ export function VideoSubtitleWorkspace({
     });
     await voice.exportDubbedVideo({
       filename,
+      narrationScope: draft?.narrationScope || state.options.dubNarrationScope,
       originalAudioMode: nextAudioMode,
       subtitleMode: nextSubtitleMode,
       mixSettings: nextMix,
@@ -1185,7 +1205,7 @@ export function VideoSubtitleWorkspace({
     }
   };
   const eligibleVoiceSegments = useMemo(() => state.segments.filter(segment => Boolean(
-    (dubbingUsesTranslation ? segment.translatedText : segment.text)?.trim()
+    resolveSubtitleSpeechText(segment, dubbingUsesTranslation)
   )), [state.segments, dubbingUsesTranslation]);
   const readyVoiceCount = useMemo(() => eligibleVoiceSegments.filter(segment => (
     Boolean(voice.segmentClips[segment.id]?.blob) && !voice.isClipStale(segment)
@@ -1210,7 +1230,6 @@ export function VideoSubtitleWorkspace({
   const missingExportScopeCount = voice.dubAudioMode === VIDEO_AUDIO_MODES.ORIGINAL
     ? 0
     : voice.missingDubNarrationCount;
-  const selectedEligibleVoiceCount = voice.selectedIds.filter(id => eligibleVoiceSegments.some(segment => segment.id === id)).length;
   const onChangeSpeakerVoice = React.useCallback((speakerId, voiceId) => {
     const nextMap = { ...(state.options.speakerVoiceMap || {}) };
     if (voiceId) nextMap[speakerId] = voiceId;
@@ -1456,9 +1475,10 @@ export function VideoSubtitleWorkspace({
             unassignedSpeakerCount={unassignedSpeakerCount}
             eligibleVoiceCount={eligibleVoiceSegments.length}
             readyVoiceCount={readyVoiceCount}
-            selectedCount={selectedEligibleVoiceCount}
+            selectedCount={voice.selectedCount}
             missingExportScopeCount={missingExportScopeCount}
-            exportScope={voice.dubNarrationScope?.scope || 'all'}
+            narrationScope={state.options.dubNarrationScope || 'all'}
+            exportScope={state.options.dubNarrationScope || 'all'}
             canTranslate={ctrl.canTranslate}
             targetLanguageLabel={ctrl.targetLanguageMeta?.shortLabel || 'the selected language'}
             hasExportedDub={(ctrl.exportHistory || []).some(item => item.presetId === EXPORT_PRESET_IDS.VIDEO_DUBBED_MP4)}
@@ -1466,9 +1486,11 @@ export function VideoSubtitleWorkspace({
             unresolvedMismatchCount={voice.exportDurationMismatches?.unresolvedCount || 0}
             audioMode={voice.dubAudioMode}
             voiceBusy={voice.voiceBusy}
+            dubBusy={voice.dubBusy}
             busy={busy}
             batchProgress={voice.batchProgress}
             onSpeechModeChange={onChangeDubbingSpeechMode}
+            onNarrationScopeChange={onChangeDubNarrationScope}
             onSpeakerVoiceChange={onChangeSpeakerVoice}
             onUseSelectedVoiceForAll={onUseSelectedVoiceForAll}
             onReviewCues={() => navigateDubbingStep('transcript')}
@@ -1479,6 +1501,7 @@ export function VideoSubtitleWorkspace({
             onLinkVideo={() => void ctrl.extractSubtitles()}
             onReviewTiming={() => navigateDubbingStep('timing')}
             onOpenExport={() => setExportProjectOpen(true)}
+            onCancelDubExport={voice.cancelDubExport}
             onImportMedia={() => document.getElementById('subtitle-video-input')?.click()}
             onImportCaptions={() => document.getElementById('subtitle-import-file-btn')?.click()}
             onNavigate={navigateDubbingStep}

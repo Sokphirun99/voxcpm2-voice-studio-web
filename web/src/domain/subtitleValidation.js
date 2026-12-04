@@ -6,6 +6,7 @@ import { MISMATCH_REMEDY_TYPES, detectDurationMismatches } from './durationMisma
 import { countGraphemes } from './presets.js';
 import { MIN_SPLIT_GAP_SEC, detectCueOverlaps, isSegmentTranslationStale, roundToMs } from './subtitleTiming.js';
 import { inspectSegmentTerminology } from './terminology.js';
+import { resolveSubtitleVoiceAssignment } from './subtitleVoiceAssignment.js';
 
 export const VALIDATION_MIN_DURATION_SEC = 0.2;
 export const VALIDATION_MAX_DURATION_SEC = 10.0;
@@ -275,10 +276,10 @@ export function validateSegmentLineLengths(seg, options = {}) {
 }
 
 function resolveAssignedVoice(seg, options) {
-  const explicitVoice = typeof seg?.voiceId === 'string' ? seg.voiceId.trim() : '';
-  const mappedVoice = typeof options.speakerVoiceMap?.[seg?.speakerId] === 'string' ? options.speakerVoiceMap[seg.speakerId].trim() : '';
-  const fallbackVoice = typeof options.selectedVoiceId === 'string' ? options.selectedVoiceId.trim() : '';
-  return explicitVoice || mappedVoice || (options.multiSpeaker ? '' : fallbackVoice);
+  return resolveSubtitleVoiceAssignment(seg, {
+    speakerVoiceMap: options.speakerVoiceMap,
+    fallbackVoiceId: options.multiSpeaker ? '' : options.selectedVoiceId,
+  });
 }
 
 /**

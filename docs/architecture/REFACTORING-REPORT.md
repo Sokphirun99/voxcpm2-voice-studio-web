@@ -127,10 +127,54 @@ The performance samples show the richer Phase 07 planner at 0.2896 ms for 1,000 
 
 A disposable 5-second synthetic color/tone video and two-cue English/Khmer SRT ran through the reachable local engine and media service. The app generated two durable voice assets with built-in Nisa, linked the saved video to a media job without replacing reviewed cues, and exported an aligned WAV and dubbed MP4. FFprobe reported a 5.000-second mono PCM 16-bit/48 kHz WAV and a 5.000-second H.264 640×360 plus AAC 48 kHz stereo MP4. FFmpeg decoded both outputs without errors. The WAV contains audio in the cue windows and silence between/outside them. Voice quality was not subjectively rated.
 
-Responsive geometry was checked at 1024, 1280, 1440, and 1920 CSS pixels in light and dark themes with no horizontal overflow. Real VoiceOver remains blocked because the available browser surface cannot operate a VoiceOver session. Long-media memory/render profiling and the combined generation/export plus revision-conflict race remain partial; details are in the [Phase 07 acceptance matrix](../Voice-Studio-UX-V3-Phase-7-Acceptance.md).
+At the initial acceptance snapshot, responsive geometry was checked at 1024, 1280, 1440, and 1920 CSS pixels in light and dark themes with no horizontal overflow. Real VoiceOver remains blocked because the available browser surface cannot operate a VoiceOver session. Large-cue profiling and revision-conflict tests were subsequently completed in the final-corrections addendum; long-video/device profiling remains unmeasured. See the [Phase 07 acceptance matrix](../Voice-Studio-UX-V3-Phase-7-Acceptance.md).
 
 ### Verification and scope
 
 The final acceptance record contains actual JavaScript/Python suite, lint, architecture, build, and diff-check results; the 37-scenario matrix; the modified-file inventory; and all remaining limitations. `npm run check:architecture` reports 131 source modules and 398 relative edges with no static cycles or forbidden layer imports. The Vite >500 kB chunk advisory remains.
 
 No Phase 07 dependencies, controllers, processing pipelines, migrations, or upstream engine changes were added. Exactly two Home creation workflows remain. No commit, push, deployment, or Phase 08 work was performed.
+
+## Final corrections addendum — 2026-12-04
+
+The final-corrections follow-up preserved the accepted Phase 01–07 work and made narrowly scoped changes to assignment provenance, translation readiness, and asynchronous MP4 export safety. `voiceOverrideId` now distinguishes a user cue override from a generated take's voice metadata while retaining legacy project interpretation. A shared pure scope resolver identifies missing/stale translated cues. Full MP4 narration remains all-dialogue by default; selected-cue scope is explicit. Original-language output remains independent from translation state.
+
+The validated export request is built in `domain/subtitleDubExport.js`; `useSubtitleDubExport.js` owns the gateway request, cancellation, post-response identity check, download, and history completion. The hook uses the existing controller's refs and gateways. It captures project/revision, source/job, cues/takes, timing, conflict state, and a stable persisted-settings key; the selected preset request remains immutable. Cancelled or obsolete results do not auto-download or record successful history. The integration tests caught a timing edge where preset settings were being applied at the same time as the request. The guard now accepts either the captured editor settings or the persisted settings corresponding to that request, then rejects subsequent changes.
+
+### Before and after, reviewed baseline `99eb718`
+
+| Measure | Baseline | Current | Change |
+|---|---:|---:|---:|
+| Source modules / lines | 131 / 42,240 | 135 / 42,742 | +4 / +502 |
+| Callable AST nodes | 3,636 | 3,679 | +43 |
+| Functions CC ≥20 / cognitive proxy ≥15 | 36 / 113 | 40 / 116 | +4 / +3 |
+| Relative edges / static cycles | 398 / 0 | 413 / 0 | +15 / 0 |
+| `useSubtitleVoiceover.js` | 2,149 lines; main 763 at 14/13 | 2,149; main 900 at 23/22 | Main hook +137 lines, +9/+9 |
+| `DubbingWorkflowGuide.jsx` | 298 lines; main 183 at 18/17 | 319; main 204 at 21/20 | +21 lines, +3/+3 |
+| `VideoSubtitleWorkspace.jsx` | 1,581 lines; main 908 at 61/60 | 1,604; main 919 at 67/66 | +23 lines, +6/+6 |
+| `useVideoSubtitles.js` | 1,393 lines; main 1,039 at 13/12 | 1,395; main 1,039 at 13/12 | +2 lines; same controller complexity |
+
+The new export hook is 176 lines with a 95-line asynchronous callback at CC 38 / cognitive proxy 49. The domain request validator is 152 lines with an 84-line function at 28/30. These measurements show the export responsibility has a focused test seam, but overall complexity moved into additional callables rather than disappearing. The workspace and voiceover hook remain high-risk review hotspots. See [the architecture audit](ARCHITECTURE-AUDIT.md) for full target and dependency measurements.
+
+### Final verification
+
+| Check | Result |
+|---|---|
+| JavaScript suite | **766 passed, 0 failed**; 24.04 s |
+| Focused mounted workflow regression after live UI fix | **22 passed, 0 failed** |
+| Python media suite | **87 passed** in 67.64 s; one Starlette/httpx deprecation warning |
+| Lint | **Passed; 240 files checked** |
+| Architecture check | **Passed; 135 source modules, 413 edges, no static cycles or forbidden layer imports** |
+| Production build | **Passed; 197 modules; 1,084.79 kB minified JS / 312.12 kB gzip; existing chunk advisory** |
+| `git diff --check` | **Passed after final source and report edits** |
+
+### Final corrections acceptance and remaining debt
+
+- P7-30 passes: a delayed generation after revision conflict is neither uploaded nor attached; a delayed MP4 response after revision change is neither downloaded nor written to history. The full suite also passes Phase 06 durable conflict recovery. The races are tested at their owning lifecycles, not in one browser timeline.
+- P7-33 passes for large cues: production Chromium rendered/imported a synthetic 5,000-cue project in 3,532.5 ms, with 316,777 DOM nodes and about 103 MiB used heap. Long-video and device profiling remain unmeasured.
+- P7-34 passes: the 1024/1280/1440/1920 CSS-pixel light/dark layout sweep found no horizontal overflow, and keyboard-only navigation opened the export dialog and completed an aligned MP4 export.
+- P7-35 remains blocked: no real VoiceOver session was available; an accessibility-tree snapshot is not a substitute.
+- P7-36 passes: the isolated 8-second project generated English and Khmer narration with built-in profiles; the saved source, override, translations, takes, and export history reopened. FFprobe/FFmpeg verified the 768,044-byte aligned WAV and 199,415-byte dubbed H.264/AAC MP4.
+- The final isolated project's project, five assets, and completed synthesis job were deleted through supported storage APIs. Earlier synthetic records in the prior storage environment were outside this temporary API and could not be verified or removed; storage files and user records were not touched.
+
+The final browser run found and fixed a cue-voice handler `ReferenceError` by reading state from the authoritative subtitle controller; the mounted regression now covers override behavior. Remaining architectural debt is concentrated in `useSubtitleVoiceover` and `VideoSubtitleWorkspace`, view/execution readiness overlap, repeated linear readiness scans, and the existing Vite large-chunk advisory. No performance speedup is claimed. No dependency, migration, upstream engine edit, commit, push, deployment, or Phase 08 work was performed.

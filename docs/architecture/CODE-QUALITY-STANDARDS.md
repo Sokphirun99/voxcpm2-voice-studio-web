@@ -40,6 +40,7 @@ The audit reports physical function span, a branch-count cyclomatic metric, and 
 
 - Give asynchronous work an owner and a stale-result guard: abort signal, epoch, request sequence, project ID/revision, or editor change version as appropriate.
 - Check the guard after every await that can outlive the selected project/media/editor state and before committing UI state.
+- For media exports, capture the exact request and originating project/settings identity; allow explicit one-off preset values, then reject the response if the project, revision-conflict state, cues/takes, or later persisted settings no longer match. Do not download or record history for a cancelled or obsolete response.
 - Do not clear or reset state after a failed persistence step. Show the storage/service failure while keeping recoverable content available.
 - Treat a server conflict as an explicit branch. Store ordinary autosave drafts separately from unresolved conflict copies; don't use cached/offline data as the authoritative latest revision.
 - Release media resources on replacement and unmount: abort requests, invalidate uploads, revoke object URLs, and stop timers/listeners.

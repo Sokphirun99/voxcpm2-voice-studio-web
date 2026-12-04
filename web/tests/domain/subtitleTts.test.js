@@ -166,6 +166,59 @@ test('subtitle voice planning uses explicit language, per-cue overrides, speaker
   assert.equal(isSubtitleVoiceoverTargetCurrent({ target: guardedTarget, segment: currentTakeCue, current: { ...currentContext, videoFile: { name: 'replacement.mp4' } } }), false);
 });
 
+test('explicit cue voice override survives generation, take selection, and take metadata changes', () => {
+  const original = {
+    id: 'voice-override-cue',
+    text: 'Hello',
+    speakerId: 'speaker-a',
+    voiceId: 'voice-a',
+    takes: [{ id: 'old-take', audioAssetId: 'old-asset', isSelected: true, settings: { voiceId: 'voice-a' } }],
+  };
+  const assigned = { ...original, voiceOverrideId: 'voice-b' };
+  assert.equal(resolveSubtitleVoiceId(assigned, {
+    speakerVoiceMap: { 'speaker-a': 'voice-a' }, fallbackVoiceId: 'voice-default',
+  }), 'voice-b');
+
+  const generated = attachSubtitleClipTake([assigned], assigned.id, {
+    takeId: 'new-take', audioAssetId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1', text: 'Hello', characterId: 'voice-b',
+  })[0];
+  assert.equal(generated.voiceOverrideId, 'voice-b');
+  assert.equal(resolveSubtitleVoiceId(generated, {
+    speakerVoiceMap: { 'speaker-a': 'voice-a' }, fallbackVoiceId: 'voice-default',
+  }), 'voice-b');
+
+  const selectedOldTake = selectSubtitleSegmentTake([generated], generated.id, 'old-take')[0];
+  assert.equal(selectedOldTake.voiceOverrideId, 'voice-b');
+  assert.equal(resolveSubtitleVoiceId(selectedOldTake, {
+    speakerVoiceMap: { 'speaker-a': 'voice-a' }, fallbackVoiceId: 'voice-default',
+  }), 'voice-b');
+
+  const legacySelected = selectSubtitleSegmentTake([{
+    ...original,
+    voiceId: 'voice-b',
+    takes: [
+      { id: 'legacy-take-a', audioAssetId: 'asset-a', isSelected: true, settings: { voiceId: 'voice-a' } },
+      { id: 'legacy-take-b', audioAssetId: 'asset-b', isSelected: false, settings: { voiceId: 'voice-c' } },
+    ],
+  }], original.id, 'legacy-take-b')[0];
+  assert.equal(legacySelected.voiceOverrideId, 'voice-b');
+  assert.equal(resolveSubtitleVoiceId(legacySelected, { speakerVoiceMap: { 'speaker-a': 'voice-a' } }), 'voice-b');
+  const clearedOverride = { ...selectedOldTake, voiceOverrideId: null };
+  assert.equal(resolveSubtitleVoiceId(clearedOverride, {
+    speakerVoiceMap: { 'speaker-a': 'voice-a' }, fallbackVoiceId: 'voice-default',
+  }), 'voice-a');
+
+  const legacyOverride = attachSubtitleClipTake([{
+    ...original,
+    voiceId: 'voice-b',
+    takes: [{ id: 'legacy-take', audioAssetId: 'legacy-asset', isSelected: true, settings: { voiceId: 'voice-a' } }],
+  }], original.id, {
+    takeId: 'legacy-new-take', audioAssetId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa2', text: 'Hello', characterId: 'voice-c',
+  })[0];
+  assert.equal(legacyOverride.voiceOverrideId, 'voice-b');
+  assert.equal(resolveSubtitleVoiceId(legacyOverride, { speakerVoiceMap: { 'speaker-a': 'voice-a' } }), 'voice-b');
+});
+
 test('speaker assignments normalize safely and report unmapped, unavailable, and cue-overridden voices', () => {
   assert.deepEqual({ ...normalizeSpeakerVoiceMap({ ' speaker-a ': ' voice-a ', ' ': 'voice-b', bad: 0 }) }, {
     'speaker-a': 'voice-a',
@@ -188,26 +241,68 @@ test('speaker assignments normalize safely and report unmapped, unavailable, and
   ]);
 });
 
-test('MP4 narration scope preserves selected-cue exports and otherwise requires all dialogue cues', () => {
+test('MP4 narration scope is explicit and reports every missing or stale translation in scope', () => {
   const segments = [
-    { id: 'cue-1', text: 'One' },
-    { id: 'cue-2', text: 'Two' },
-    { id: 'cue-3', text: 'Three' },
+    { id: 'cue-1', text: 'One', translatedText: 'Uno', translatedFromText: 'One' },
+    { id: 'cue-2', text: 'Two', translatedText: '' },
+    { id: 'cue-3', text: 'Three', translatedText: 'Tres', translatedFromText: 'Old source', translationStale: true },
+    { id: 'cue-4', text: 'Four', translatedText: '', translationStale: true },
   ];
-  const selected = resolveSubtitleDubNarrationScope({
+  const full = resolveSubtitleDubNarrationScope({
     segments,
     selectedIds: ['cue-1', 'cue-3'],
     segmentClips: { 'cue-1': { blob: new Blob(['wav']) }, 'cue-3': { blob: new Blob(['wav']) } },
+    useTranslation: true,
+  });
+  assert.equal(full.scope, 'all');
+  assert.deepEqual(full.segments.map(segment => segment.id), ['cue-1', 'cue-2', 'cue-3', 'cue-4']);
+  assert.deepEqual(full.missingTranslationIds, ['cue-2', 'cue-4']);
+  assert.deepEqual(full.staleTranslationIds, ['cue-3']);
+
+  const selected = resolveSubtitleDubNarrationScope({
+    segments,
+    selectedIds: ['cue-1'],
+    scope: 'selected',
+    useTranslation: true,
   });
   assert.equal(selected.scope, 'selected');
-  assert.deepEqual(selected.segments.map(segment => segment.id), ['cue-1', 'cue-3']);
-  const fallback = resolveSubtitleDubNarrationScope({
-    segments,
-    selectedIds: ['cue-2'],
-    segmentClips: { 'cue-1': { blob: new Blob(['wav']) } },
-  });
-  assert.equal(fallback.scope, 'all');
-  assert.deepEqual(fallback.segments.map(segment => segment.id), ['cue-1', 'cue-2', 'cue-3']);
+  assert.deepEqual(selected.segments.map(segment => segment.id), ['cue-1']);
+  assert.deepEqual(selected.missingTranslationIds, []);
+  assert.deepEqual(selected.staleTranslationIds, []);
+
+  const noSelection = resolveSubtitleDubNarrationScope({ segments, selectedIds: [], scope: 'selected' });
+  assert.equal(noSelection.selectionRequired, true);
+});
+
+test('stale translated dialogue is never resolved as current narration', () => {
+  assert.equal(resolveSubtitleSpeechText({
+    id: 'stale', text: 'Hello again', translatedText: 'Hola de nuevo', translatedFromText: 'Hello',
+  }, true), '');
+  assert.equal(resolveSubtitleSpeechText({
+    id: 'fresh', text: 'Hello', translatedText: 'Hola', translatedFromText: 'Hello',
+  }, true), 'Hola');
+});
+
+test('a revision conflict invalidates an in-flight narration target before it can be attached', () => {
+  const target = {
+    segmentId: 'cue-a',
+    seg: { id: 'cue-a' },
+    text: 'Hello',
+    voiceId: 'voice-a',
+    signature: buildSubtitleSpeechSignature({ text: 'Hello', characterId: 'voice-a', languageTag: 'en' }),
+    context: {
+      projectId: 'project-a', transcriptEpoch: 1, videoFile: null, useTranslation: false,
+      speechLanguage: 'en', pronunciationSignature: '', hasRevisionConflict: false,
+    },
+  };
+  const segment = { id: 'cue-a', text: 'Hello' };
+  const current = {
+    projectId: 'project-a', transcriptEpoch: 1, videoFile: null, useTranslation: false,
+    speechLanguage: 'en', pronunciationSignature: '', hasRevisionConflict: false,
+    speakerVoiceMap: {}, fallbackVoiceId: 'voice-a', anchorTagsByVoiceId: {},
+  };
+  assert.equal(isSubtitleVoiceoverTargetCurrent({ target, segment, current }), true);
+  assert.equal(isSubtitleVoiceoverTargetCurrent({ target, segment, current: { ...current, hasRevisionConflict: true } }), false);
 });
 
 test('buildCombinedVoiceoverBlob handles empty, single, and exact multi-frame PCM WAV durations across all gap presets', async () => {

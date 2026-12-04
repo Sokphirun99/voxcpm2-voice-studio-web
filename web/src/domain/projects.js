@@ -285,6 +285,9 @@ function normalizeSegmentProps(spec, interval, pauseDuration, takes) {
     speakerId: typeof speaker === 'string' ? speaker : null,
     speakerName: typeof spec.speakerName === 'string' ? spec.speakerName : null,
     voiceId: typeof spec.voiceId === 'string' ? spec.voiceId : null,
+    ...(Object.prototype.hasOwnProperty.call(spec, 'voiceOverrideId')
+      ? { voiceOverrideId: typeof spec.voiceOverrideId === 'string' && spec.voiceOverrideId.trim() ? spec.voiceOverrideId.trim() : null }
+      : {}),
     status: typeof spec.status === 'string' && spec.status ? spec.status : 'draft',
     takes,
     pauseDuration,
@@ -442,6 +445,9 @@ function mapLegacySegment(seg, idx) {
     speakerId: seg.speakerId || seg.speaker || null,
     speakerName: seg.speakerName || null,
     voiceId: seg.voiceId || null,
+    ...(Object.prototype.hasOwnProperty.call(seg, 'voiceOverrideId')
+      ? { voiceOverrideId: typeof seg.voiceOverrideId === 'string' && seg.voiceOverrideId.trim() ? seg.voiceOverrideId.trim() : null }
+      : {}),
     takes: Array.isArray(seg.takes) ? seg.takes : [],
     pauseDuration: sanitizeMigratedTiming(seg.pauseDuration),
   };
@@ -605,7 +611,7 @@ export function projectReferencesVoiceProfile(project, voiceId) {
     visited.add(value);
     if (Array.isArray(value)) return value.some(visit);
     return Object.entries(value).some(([key, nested]) => (
-      ((key === 'voiceId' || key === 'characterId') && nested === voiceId) || visit(nested)
+      ((key === 'voiceId' || key === 'voiceOverrideId' || key === 'characterId') && nested === voiceId) || visit(nested)
     ));
   };
   return visit(project);

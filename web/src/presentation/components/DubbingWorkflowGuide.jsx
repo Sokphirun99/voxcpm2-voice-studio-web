@@ -130,6 +130,7 @@ export function DubbingWorkflowGuide({
   eligibleVoiceCount = 0,
   readyVoiceCount = 0,
   missingExportScopeCount = 0,
+  narrationScope = 'all',
   exportScope = 'all',
   selectedCount = 0,
   hasExportedDub = false,
@@ -138,9 +139,11 @@ export function DubbingWorkflowGuide({
   unresolvedMismatchCount = 0,
   audioMode = 'duck',
   voiceBusy = false,
+  dubBusy = false,
   busy = false,
   batchProgress = null,
   onSpeechModeChange,
+  onNarrationScopeChange,
   onSpeakerVoiceChange,
   onUseSelectedVoiceForAll,
   onTranslate,
@@ -151,6 +154,7 @@ export function DubbingWorkflowGuide({
   onLinkVideo,
   onReviewTiming,
   onOpenExport,
+  onCancelDubExport,
   onImportMedia,
   onImportCaptions,
   onNavigate,
@@ -255,6 +259,18 @@ export function DubbingWorkflowGuide({
             </label>
             {!canTranslate && speechMode !== 'original' && <small>Choose a different target language before translating.</small>}
           </fieldset>
+          <fieldset className="subtitle-dub-language-choice subtitle-dub-narration-scope" disabled={busy || voiceBusy || dubBusy}>
+            <legend>Narration export scope</legend>
+            <label>
+              <input type="radio" name="subtitle-dub-narration-scope" value="all" checked={narrationScope === 'all'} onChange={() => onNarrationScopeChange?.('all')} />
+              <span>All dialogue cues</span>
+            </label>
+            <label>
+              <input type="radio" name="subtitle-dub-narration-scope" value="selected" checked={narrationScope === 'selected'} disabled={selectedCount === 0} onChange={() => onNarrationScopeChange?.('selected')} />
+              <span>Selected cues ({selectedCount})</span>
+            </label>
+            <small>Translated exports require a current translation and voice clip for every cue in this scope.</small>
+          </fieldset>
         </div>
         {(current.actionLabel || (speechMode === 'translated' && canTranslate && missingTranslationCount > 0)) && (
           <div className="subtitle-workflow-actions">
@@ -277,6 +293,11 @@ export function DubbingWorkflowGuide({
             {workflow.currentStep === 'media' && (
               <button type="button" className="button subtle-button" onClick={onImportCaptions}>
                 Import captions
+              </button>
+            )}
+            {dubBusy && (
+              <button type="button" className="button subtle-button cancel-button" onClick={onCancelDubExport}>
+                Cancel MP4 export
               </button>
             )}
           </div>

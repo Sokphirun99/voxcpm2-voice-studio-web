@@ -104,6 +104,7 @@ const DEFAULT_OPTIONS = Object.freeze({
   dubMixSettings: DEFAULT_DUB_MIX_SETTINGS,
   voiceId: '',
   dubbingSpeechMode: '',
+  dubNarrationScope: 'all',
   speakerVoiceMap: Object.freeze({}),
   voiceoverPauseMs: SUBTITLE_VOICEOVER_PAUSE_MS,
   spillApprovals: Object.freeze({}),
@@ -121,6 +122,7 @@ function normalizeRestoredSubtitleOptions(rawOpts, baseOpts) {
     dubbingSpeechMode: src.dubbingSpeechMode === 'original' || src.dubbingSpeechMode === 'translated'
       ? src.dubbingSpeechMode
       : baseOpts.dubbingSpeechMode,
+    dubNarrationScope: src.dubNarrationScope === 'selected' ? 'selected' : 'all',
     speakerVoiceMap: src.speakerVoiceMap !== undefined
       ? normalizeSpeakerVoiceMap(src.speakerVoiceMap)
       : baseOpts.speakerVoiceMap,

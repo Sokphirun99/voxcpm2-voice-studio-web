@@ -225,7 +225,9 @@ The same run measured speaker-assignment construction at 0.1941 ms / 0.8908 ms f
 
 Repeated media-health, diagnostics, and local-service polling remain bounded by the existing active-view and visibility rules documented above. The Phase 07 smoke used live local services but was not a network profiler run; request volume on long projects was not measured.
 
-### Remaining Phase 07 debt
+### Remaining debt at the initial Phase 07 snapshot
+
+The following observations describe the initial Phase 07 snapshot. P7-30, the large-cue portion of P7-33, P7-34, and P7-36 were rerun in the final correction snapshot below; P7-35 remains blocked.
 
 - `VideoSubtitleWorkspace` now measures 1,581 lines with a 908-line callable at CC 61 / cognitive proxy 60. Further work should reduce responsibility at a measured state boundary while keeping `useVideoSubtitles` authoritative.
 - `useSubtitleVoiceover` now measures 2,149 lines. Its main hook is 763 lines; one anonymous callback reaches CC 51 / cognitive proxy 59. Generation planning, hydration, playback, and export remain distinguishable inside the hook, but their asynchronous lifecycle is still difficult to audit.
@@ -233,3 +235,46 @@ Repeated media-health, diagnostics, and local-service polling remain bounded by 
 - `DubbingWorkflowGuide` grew 18 lines and 8 callable nodes to provide explicit workflow and speaker controls. Its prior largest rule was 83 lines at 27/42; current highest is 183 lines at 18/17.
 - Existing large-bundle advisory remains; Phase 07 added no dependency or bundle-splitting change.
 - VoiceOver and long-media browser memory/render profiling remain unverified; the acceptance record marks them blocked or partial.
+
+## Final correction snapshot: Phase 07 safety follow-up
+
+**Measured:** 2026-12-04. Baseline is the reviewed `99eb718` tree; current is the final-corrections working tree. Baseline source was materialized from that commit with `git archive`, then both trees were parsed with the same one-off `/tmp` AST script, Node 22.23.4, and machine-installed `@babel/parser` 7.26.7. The script is not a project dependency. Counts cover `.js`, `.jsx`, and `.mjs` files under `web/src/`; function spans and the local CC/cognitive-proxy formulas are defined in the measurement method above.
+
+### Source-wide and target-file measurements
+
+| Measure | `99eb718` | Final corrections | Change |
+|---|---:|---:|---:|
+| Source modules | 131 | 135 | +4 |
+| Physical source lines | 42,240 | 42,742 | +502 |
+| Callable AST nodes | 3,636 | 3,679 | +43 |
+| Functions with cyclomatic complexity ≥20 | 36 | 40 | +4 |
+| Functions with cognitive proxy ≥15 | 113 | 116 | +3 |
+| Relative static import edges / cycles | 398 / 0 | 413 / 0 | +15 / 0 |
+
+| Target | File lines | Callable nodes | Longest callable (lines; CC / proxy) | Highest CC callable |
+|---|---:|---:|---|---|
+| `useSubtitleVoiceover.js` | 2,149 → 2,149 | 228 → 231 | `useSubtitleVoiceover`: 763 → 900; 14/13 → 23/22 | anonymous callback: 54; 51/59 → 54; 51/59 |
+| `DubbingWorkflowGuide.jsx` | 298 → 319 | 17 → 19 | component: 183 → 204; 18/17 → 21/20 | component: 18/17 → 21/20 |
+| `VideoSubtitleWorkspace.jsx` | 1,581 → 1,604 | 156 → 156 | component: 908 → 919; 61/60 → 67/66 | component: 61/60 → 67/66 |
+| `useVideoSubtitles.js` | 1,393 → 1,395 | 131 → 131 | hook: 1,039 → 1,039; 13/12 unchanged | request callback: 34/35 unchanged |
+| `subtitleTts.js` | 875 → 895 | 81 → 84 | `buildSubtitleVoiceoverPlan`: 59 lines; 12/15 unchanged | `isSubtitleVoiceoverTargetCurrent`: 30 → 32; 16/15 → 18/17 |
+
+New focused modules measure as follows: `useSubtitleDubExport.js` is 176 lines with 14 callable nodes; its asynchronous callback is 95 lines at CC 38 / cognitive proxy 49. `domain/subtitleDubExport.js` is 152 lines with 10 callables; `prepareValidatedDubExportRequest` is 84 lines at 28/30. `domain/subtitleVoiceAssignment.js` is 49 lines with 5 callables; its explicit-override resolver is 12 lines at 10/10. `SubtitleCueVoiceAssignment.jsx` is 29 lines with 5 callables; its component is 22 lines at 4/3. Extracting the export lifecycle created a test seam, but did not reduce measured total decision complexity: the voiceover hook, export callback, pure export validator, guide, and workspace remain hotspots. No complexity reduction is claimed from moving code between files.
+
+### Dependency direction, ownership, and duplicate policy
+
+The final architecture check examined 135 source modules and 413 relative static import/re-export edges. It found no static cycles and no forbidden layer imports. Importer → dependency-module counts are: root → presentation 3; root → data 19; root → domain 1; presentation → presentation 147; presentation → domain 102; presentation → data 14; domain → domain 94; data → data 9; and data → domain 24. New policy remains inside domain modules; the new export hook and cue-assignment component depend inward, while the media gateway and repositories remain injected infrastructure.
+
+`useVideoSubtitles` remains the sole owner of project and cue state. `useSubtitleVoiceover` coordinates narration planning, generated-take hydration, playback resources, and narration preview/WAV state. `useSubtitleDubExport` owns one MP4 request lifecycle but receives the existing owner's busy, cancel, identity, and project context refs; it introduces no project store. `subtitlePlaybackStore` remains limited to playback time and active cue. Existing asset/job repositories and the media gateway remain the only persistence and MP4 execution paths.
+
+`subtitleVoiceAssignment.js` is the shared rule for explicit cue override → speaker map → selected default. New records persist the optional `voiceOverrideId`; legacy records infer an override only when the cue voice is not explained by active-take provenance. Take records remain provenance, so generating or selecting a take does not silently rewrite the user's assignment.
+
+`resolveSubtitleDubNarrationScope` is shared by narration planning, preview/WAV readiness, and MP4 validation. `prepareValidatedDubExportRequest` is the execution-time gate, while `canExportDub` and the workflow guide derive disabled/attention states. Those view and execution checks overlap by design; tests cover both surfaces, but drift between them remains a maintenance risk. Full and selected narration scopes are distinct; selected MP4 scope is opt-in, and original-audio export does not require translations.
+
+The MP4 action captures the request plus project/revision, source/job, cue/take, timing, conflict, and stable persisted-setting identity. Preset-only overrides remain captured as request values. After the gateway resolves, cancellation, conflict, project changes, cue/take changes, or later setting changes prevent download/history. Only the current successful response can record history. Narration generation retains its transcript/media/dialogue/voice identity guard. Final mounted/integration regressions now place a project revision conflict during pending synthesis and pending MP4 export: the late generation response is not uploaded or attached, and the late export response is not downloaded or recorded. Existing Phase 06 durable recovery tests also pass. P7-30 is accepted on these lifecycle-specific race tests; no single browser test combines both in-flight operations in one timeline.
+
+### Algorithm, repeated work, and runtime limits
+
+Translation scope and staleness use deterministic cue-order scans. Scope construction and view readiness make multiple linear passes to collect dialogue, selected cues, missing/stale translations, clips, and timing issues. Speaker assignment groups cues with per-speaker scans. These paths were reviewed and retain cue order and Khmer Unicode; no index or cache was added without a current representative profile. Prior helper benchmarks for overlap and keyed lookup are historical Phase 07 evidence, not a current long-media measurement.
+
+The export hook makes one media-gateway request per accepted export action. A production-Chromium profile of a synthetic 5,000-cue project measured 3,532.5 ms render/import, 316,777 DOM nodes, and about 103 MiB used heap. This is a large-cue browser profile, not a long-video or device measurement; it does not support a performance improvement claim. Responsive checks at 1024/1280/1440/1920 CSS px in both themes found no horizontal overflow. A keyboard-only task exported a time-aligned dubbed MP4 and produced successful history. Real English and Khmer synthesis, source-media reopen, aligned WAV and dubbed MP4 were verified with local services; FFprobe and FFmpeg decoded both outputs. Real VoiceOver remains blocked because the available browser automation surface could not operate a real VoiceOver session. The final isolated project's API records were cleaned through supported routes; older records from the earlier smoke were outside that temporary store and could not be verified. The Vite chunk advisory remains.

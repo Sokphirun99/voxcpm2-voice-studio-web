@@ -13,6 +13,8 @@ import {
 } from './durationMismatch.js';
 import { DEFAULT_STEPS, STYLE_MODES } from './presets.js';
 import { pickSegmentText, resolveSpeakerLabel } from './subtitles.js';
+import { getActiveSubtitleTakeRecord, resolveExplicitSubtitleVoiceOverride, resolveSubtitleVoiceAssignment } from './subtitleVoiceAssignment.js';
+import { isSegmentTranslationStale } from './subtitleTiming.js';
 import {
   applyBoundaryMicroFades,
   buildWaveHeader,
@@ -112,7 +114,7 @@ export function isKhmerScriptText(text) {
  */
 export function resolveSubtitleSpeechText(segment, useTranslation = false) {
   if (!segment) return '';
-  if (useTranslation) return (segment.translatedText || '').trim();
+  if (useTranslation) return isSegmentTranslationStale(segment) ? '' : (segment.translatedText || '').trim();
   return pickSegmentText(segment, false, false);
 }
 
@@ -150,23 +152,33 @@ export function selectOrderedSegments(segments, selectedIds) {
 }
 
 /**
- * Resolves MP4 narration scope using the existing export contract: when at
- * least one selected eligible cue has audio, export selected eligible cues;
- * otherwise export all eligible cues with available audio.
+ * Resolves an explicit full-dialogue or selected-cue narration scope and
+ * reports missing or stale translations without silently filtering dialogue.
  */
 export function resolveSubtitleDubNarrationScope({
   segments = [],
   selectedIds = [],
-  segmentClips = {},
   useTranslation = false,
+  scope = 'all',
 } = {}) {
-  const eligibleSegments = (segments || []).filter(segment => Boolean(resolveSubtitleSpeechText(segment, useTranslation)));
-  const selectedSegments = selectOrderedSegments(eligibleSegments, selectedIds);
-  const hasSelectedAudio = selectedSegments.some(segment => Boolean(segmentClips?.[segment.id]?.blob));
+  const normalizedScope = scope === 'selected' ? 'selected' : 'all';
+  const dialogueSegments = (segments || []).filter(segment => Boolean(pickSegmentText(segment, false, false)));
+  const selectedSegments = selectOrderedSegments(dialogueSegments, selectedIds);
+  const scopedSegments = normalizedScope === 'selected' ? selectedSegments : dialogueSegments;
+  const missingTranslationIds = useTranslation
+    ? scopedSegments.filter(segment => !String(segment?.translatedText || '').trim()).map(segment => segment.id)
+    : [];
+  const staleTranslationIds = useTranslation
+    ? scopedSegments.filter(segment => Boolean(String(segment?.translatedText || '').trim()) && isSegmentTranslationStale(segment)).map(segment => segment.id)
+    : [];
+  const eligibleSegments = scopedSegments.filter(segment => Boolean(resolveSubtitleSpeechText(segment, useTranslation)));
   return {
-    scope: hasSelectedAudio ? 'selected' : 'all',
-    segments: hasSelectedAudio ? selectedSegments : eligibleSegments,
+    scope: normalizedScope,
+    segments: scopedSegments,
     eligibleSegments,
+    missingTranslationIds,
+    staleTranslationIds,
+    selectionRequired: normalizedScope === 'selected' && selectedSegments.length === 0,
   };
 }
 
@@ -181,18 +193,7 @@ export function resolveSubtitleDubNarrationScope({
  * @returns {string} Resolved voice profile ID, or an empty string when none is available.
  */
 export function resolveSubtitleVoiceId(segment, { speakerVoiceMap = {}, fallbackVoiceId = '' } = {}) {
-  if (!segment || typeof segment !== 'object') return String(fallbackVoiceId || '').trim();
-  const cueVoiceId = typeof segment.voiceId === 'string' ? segment.voiceId.trim() : '';
-  const currentTake = extractActiveSubtitleTakeSpec(segment);
-  const cueOverride = cueVoiceId && currentTake?.characterId && cueVoiceId !== currentTake.characterId
-    ? cueVoiceId
-    : '';
-  if (cueOverride) return cueOverride;
-  const speakerId = typeof segment.speakerId === 'string' ? segment.speakerId.trim() : '';
-  const mappedVoiceId = speakerId && typeof speakerVoiceMap?.[speakerId] === 'string'
-    ? speakerVoiceMap[speakerId].trim()
-    : '';
-  return mappedVoiceId || cueVoiceId || String(fallbackVoiceId || '').trim();
+  return resolveSubtitleVoiceAssignment(segment, { speakerVoiceMap, fallbackVoiceId });
 }
 
 export function normalizeSpeakerVoiceMap(rawMap) {
@@ -221,12 +222,8 @@ export function buildSubtitleSpeakerAssignments({
     const uniqueIds = [...new Set(resolvedIds.filter(Boolean))];
     const mapVoiceId = typeof speakerVoiceMap?.[speakerId] === 'string' ? speakerVoiceMap[speakerId] : '';
     const voiceId = mapVoiceId || (uniqueIds.length === 1 ? uniqueIds[0] : '');
-    const hasExplicitAssignment = Boolean(mapVoiceId) || cueSegments.every(segment => Boolean(segment?.voiceId));
-    const overrideCount = cueSegments.filter(segment => {
-      const cueVoiceId = typeof segment?.voiceId === 'string' ? segment.voiceId.trim() : '';
-      const activeTake = extractActiveSubtitleTakeSpec(segment);
-      return Boolean(cueVoiceId && (!activeTake?.characterId || cueVoiceId !== activeTake.characterId));
-    }).length;
+    const hasExplicitAssignment = Boolean(mapVoiceId) || cueSegments.every(segment => Boolean(resolveExplicitSubtitleVoiceOverride(segment)));
+    const overrideCount = cueSegments.filter(segment => Boolean(resolveExplicitSubtitleVoiceOverride(segment))).length;
     return {
       id: speakerId,
       name: speakerNames?.[speakerId]?.trim() || resolveSpeakerLabel(speakerId, speakerNames),
@@ -317,12 +314,14 @@ export function isSubtitleVoiceoverTargetCurrent({
 } = {}) {
   if (!target || !segment || segment.id !== target.segmentId || segment.id !== target.seg?.id) return false;
   const expected = target.context || {};
+  if (current.hasRevisionConflict) return false;
   if (expected.projectId !== current.projectId
     || expected.transcriptEpoch !== current.transcriptEpoch
     || expected.videoFile !== current.videoFile
     || expected.useTranslation !== current.useTranslation
     || expected.speechLanguage !== current.speechLanguage
-    || expected.pronunciationSignature !== current.pronunciationSignature) return false;
+    || expected.pronunciationSignature !== current.pronunciationSignature
+    || expected.hasRevisionConflict !== current.hasRevisionConflict) return false;
   const text = resolveSubtitleSpeechText(segment, current.useTranslation);
   if (!text || text !== target.text) return false;
   const voiceId = resolveSubtitleVoiceId(segment, {
@@ -714,7 +713,7 @@ export function extractSubtitleTakeSpec(segment, takeId = '') {
   if (!takes.length) return null;
   const target = takeId
     ? takes.find(item => item?.id === takeId || item?.takeId === takeId)
-    : (takes.find(item => item?.isSelected) || takes[takes.length - 1]);
+    : getActiveSubtitleTakeRecord(segment);
   return buildTakeSpecFromRecord(segment, target);
 }
 
@@ -747,6 +746,7 @@ export function attachSubtitleClipTake(segments, segmentId, clipSpec = {}) {
   const idx = segments.findIndex(seg => seg?.id === segmentId);
   if (idx < 0) return segments;
   const target = segments[idx];
+  const legacyOverride = resolveExplicitSubtitleVoiceOverride(target);
   const nextVoiceId = clipSpec.characterId || target.voiceId || null;
   const currentSpec = extractActiveSubtitleTakeSpec(target);
   const sameAsset = currentSpec?.audioAssetId === clipSpec.audioAssetId && currentSpec?.preTrimAssetId === (clipSpec.preTrimAssetId || null);
@@ -754,7 +754,13 @@ export function attachSubtitleClipTake(segments, segmentId, clipSpec = {}) {
   const existingTakes = Array.isArray(target.takes) ? target.takes : [];
   const prior = existingTakes.slice(-(MAX_SUBTITLE_SEGMENT_TAKES - 1)).map(t => Object.freeze({ ...t, isSelected: false, blob: null }));
   const nextTake = buildSelectedSubtitleTake(segmentId, clipSpec);
-  const updated = Object.freeze({ ...target, voiceId: nextVoiceId, status: 'ready', takes: Object.freeze([...prior, nextTake]) });
+  const updated = Object.freeze({
+    ...target,
+    ...(legacyOverride && !target.voiceOverrideId ? { voiceOverrideId: legacyOverride } : {}),
+    voiceId: nextVoiceId,
+    status: 'ready',
+    takes: Object.freeze([...prior, nextTake]),
+  });
   return [...segments.slice(0, idx), updated, ...segments.slice(idx + 1)];
 }
 
@@ -802,8 +808,15 @@ export function selectSubtitleSegmentTake(segments, segmentId, takeId) {
   const match = takes.find(t => matchesSubtitleTakeId(t, takeId));
   if (!match || match.isSelected) return segments;
   const nextTakes = Object.freeze(takes.map(t => Object.freeze({ ...t, isSelected: matchesSubtitleTakeId(t, takeId) })));
+  const legacyOverride = resolveExplicitSubtitleVoiceOverride(target);
   const nextVoiceId = match.settings?.voiceId || target.voiceId || null;
-  const updated = Object.freeze({ ...target, voiceId: nextVoiceId, status: 'ready', takes: nextTakes });
+  const updated = Object.freeze({
+    ...target,
+    ...(legacyOverride && !target.voiceOverrideId ? { voiceOverrideId: legacyOverride } : {}),
+    voiceId: nextVoiceId,
+    status: 'ready',
+    takes: nextTakes,
+  });
   return [...segments.slice(0, idx), updated, ...segments.slice(idx + 1)];
 }
 
@@ -836,8 +849,15 @@ export function deleteSubtitleSegmentTake(segments, segmentId, takeId) {
     Object.freeze({ ...t, isSelected: hasSelected ? Boolean(t.isSelected) : i === remaining.length - 1 })
   )));
   const activeTake = nextTakes.find(t => t.isSelected) || nextTakes[nextTakes.length - 1];
+  const legacyOverride = resolveExplicitSubtitleVoiceOverride(target);
   const nextVoiceId = activeTake?.settings?.voiceId || target.voiceId || null;
-  const updated = Object.freeze({ ...target, voiceId: nextVoiceId, status: 'ready', takes: nextTakes });
+  const updated = Object.freeze({
+    ...target,
+    ...(legacyOverride && !target.voiceOverrideId ? { voiceOverrideId: legacyOverride } : {}),
+    voiceId: nextVoiceId,
+    status: 'ready',
+    takes: nextTakes,
+  });
   return [...segments.slice(0, idx), updated, ...segments.slice(idx + 1)];
 }
 

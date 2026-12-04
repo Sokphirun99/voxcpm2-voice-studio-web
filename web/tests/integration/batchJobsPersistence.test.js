@@ -805,3 +805,73 @@ test('subtitle narration discards a delayed result after the target dialogue cha
     dom.restore();
   }
 });
+
+test('subtitle narration discards a delayed result when a project revision conflict appears during synthesis', async () => {
+  const dom = createMountedDomShim();
+  const vite = await createServer({
+    root: WEB_ROOT,
+    server: { middlewareMode: true, hmr: false, ws: false, watch: null },
+    appType: 'custom',
+    optimizeDeps: { noDiscovery: true },
+  });
+  try {
+    const { act } = await import('react');
+    const { createRoot } = await import('react-dom/client');
+    const { StudioProvider } = await vite.ssrLoadModule('/src/presentation/StudioContext.jsx');
+    const { useSubtitleVoiceover } = await vite.ssrLoadModule('/src/presentation/hooks/useSubtitleVoiceover.js');
+    let resolveSynthesis;
+    let markStarted;
+    const started = new Promise(resolve => { markStarted = resolve; });
+    const uploads = [];
+    const attached = [];
+    const statuses = [];
+    const wavBlob = new Blob([makeWavBytes()], { type: 'audio/wav' });
+    const services = {
+      assetRepository: {
+        async uploadAsset() { uploads.push('uploaded'); return { asset: { id: 'conflicted-asset' } }; },
+      },
+      logger: { debug() {}, warn() {}, error() {} },
+      synthesizeSpeech: {
+        execute() {
+          markStarted();
+          return new Promise(resolve => { resolveSynthesis = resolve; });
+        },
+      },
+    };
+    const segments = [{ id: 'cue-conflict', speakerId: 'speaker-1', start: 0, end: 2, text: 'Reviewed line' }];
+    let hasRevisionConflict = false;
+    let projectRevision = 1;
+    let voiceCtrl;
+    function Harness() {
+      voiceCtrl = useSubtitleVoiceover({
+        segments,
+        projectId: PROJ_ID,
+        projectRevision,
+        hasRevisionConflict,
+        onAttachSegmentTake: (...args) => attached.push(args),
+        onStatus: status => statuses.push(status),
+      });
+      return null;
+    }
+    const root = createRoot(dom.container);
+    let generation;
+    try {
+      await act(async () => root.render(React.createElement(StudioProvider, { services }, React.createElement(Harness))));
+      await act(async () => { generation = voiceCtrl.generateSegmentVoice(segments[0]); await started; });
+      hasRevisionConflict = true;
+      projectRevision = 2;
+      await act(async () => root.render(React.createElement(StudioProvider, { services }, React.createElement(Harness))));
+      resolveSynthesis({ recording: { id: 'take-conflicted', blob: wavBlob, audioDurationSeconds: 0.1 } });
+      await act(async () => generation);
+      assert.equal(voiceCtrl.segmentClips['cue-conflict'], undefined);
+      assert.deepEqual(uploads, [], 'a conflicted late take must not be written as a project asset');
+      assert.deepEqual(attached, [], 'a conflicted late take must not be attached to the project');
+      assert.ok(statuses.some(status => /project or dialogue changed during narration/i.test(status.message)));
+    } finally {
+      await act(async () => root.unmount());
+    }
+  } finally {
+    await vite.close();
+    dom.restore();
+  }
+});

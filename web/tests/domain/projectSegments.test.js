@@ -150,6 +150,13 @@ test('Segment status lifecycle: computeSegmentStatus evaluates draft, ready, out
   const segVoiceEdited = updateSegmentContent(segReady, { voiceId: 'char-2' });
   assert.equal(segVoiceEdited.status, 'outdated');
 
+  const segOverrideEdited = updateSegmentContent(segReady, { voiceOverrideId: 'char-2' });
+  assert.equal(segOverrideEdited.voiceOverrideId, 'char-2');
+  assert.equal(segOverrideEdited.status, 'outdated');
+
+  const segOverrideCleared = updateSegmentContent(segOverrideEdited, { voiceOverrideId: null, voiceId: 'char-2' });
+  assert.equal(segOverrideCleared.status, 'outdated');
+
   // 6. Error status preserved
   const segError = updateSegmentContent(segReady, { status: 'error' });
   assert.equal(segError.status, 'error');

@@ -777,6 +777,7 @@ test('R3-10 end-to-end Release 3 validation: Khmer/multilingual import, edit, al
       voiceCtrl.updateDubMixSetting('duckVolume', 0.2);
       voiceCtrl.setPauseGapMs(500);
       voiceCtrl.selectSegments(['km-1', 'km-2']);
+      voiceCtrl.setDubNarrationScope('selected');
     });
     await act(async () => { await voiceCtrl.exportDubbedVideo({ throwOnError: true }); });
     assert.equal(dubCalls.length, 1);
