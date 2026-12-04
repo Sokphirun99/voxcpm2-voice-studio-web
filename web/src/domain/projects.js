@@ -596,7 +596,7 @@ export function toProjectSummary(record) {
 /**
  * Checks whether a saved project snapshot contains a voice profile reference.
  * Inputs: a project snapshot and a voice profile identifier.
- * Outputs: `true` when a `voiceId` or `characterId` field matches the identifier.
+ * Outputs: `true` when a voice identifier field or a `speakerVoiceMap` value matches.
  * Side effects: none.
  * Failure modes: returns `false` for invalid snapshots or identifiers.
  * @param {object|null|undefined} project - Full project snapshot, including legacy nested payloads.
@@ -610,9 +610,15 @@ export function projectReferencesVoiceProfile(project, voiceId) {
     if (!value || typeof value !== 'object' || visited.has(value)) return false;
     visited.add(value);
     if (Array.isArray(value)) return value.some(visit);
-    return Object.entries(value).some(([key, nested]) => (
-      ((key === 'voiceId' || key === 'voiceOverrideId' || key === 'characterId') && nested === voiceId) || visit(nested)
-    ));
+    return Object.entries(value).some(([key, nested]) => {
+      const isVoiceReferenceField = key === 'voiceId' || key === 'voiceOverrideId' || key === 'characterId';
+      const isSpeakerVoiceAssignment = key === 'speakerVoiceMap'
+        && nested !== null
+        && typeof nested === 'object'
+        && !Array.isArray(nested)
+        && Object.values(nested).includes(voiceId);
+      return (isVoiceReferenceField && nested === voiceId) || isSpeakerVoiceAssignment || visit(nested);
+    });
   };
   return visit(project);
 }

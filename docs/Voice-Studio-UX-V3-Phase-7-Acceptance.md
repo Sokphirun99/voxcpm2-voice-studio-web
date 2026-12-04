@@ -213,3 +213,33 @@ The final isolated browser used a temporary storage API, local VoxCPM and media 
 **Documentation:** this acceptance record, `docs/architecture/ARCHITECTURE-AUDIT.md`, `SYSTEM-ARCHITECTURE.md`, `CODE-QUALITY-STANDARDS.md`, and `REFACTORING-REPORT.md`. The owner-provided `docs/Voice-Studio-UX-V3-Phase-07-Final-Corrections.md` was left unchanged.
 
 No dependency, migration, duplicate controller/pipeline, upstream engine edit, commit, push, deployment, or Phase 08 work was performed. Phase 07 remains conditional on the manual and live checks above.
+
+## Final voice-reference safety correction — 2026-12-04
+
+Reviewed working baseline: `6f5a147` on `stage-phirun`.
+
+`projectReferencesVoiceProfile()` now checks the values of `speakerVoiceMap` in addition to `voiceId`, `voiceOverrideId`, and `characterId` fields. Its cycle-safe traversal continues to find voice references stored on generated takes. The existing fail-closed deletion path already checks recoverable drafts, the complete repository inventory (including soft-deleted and local-only projects), and current unsaved editor snapshots before deleting a profile; no storage or controller changes were needed.
+
+Regression coverage verifies speaker-only assignments with no generated narration in saved, soft-deleted, local-only, recovery-draft, and active-editor snapshots. It also verifies an unavailable profile ID remains protected by both saved-project and active-editor checks. The active editor is rechecked after asynchronous repository verification, as before.
+
+### Final correction verification
+
+| Check | Result |
+|---|---|
+| Focused project, use-case, and Studio tests | **86 passed, 0 failed** |
+| `cd web && npm test` | **767 passed, 0 failed**; 17.48 s |
+| `cd media && .venv/bin/pytest -q tests` | **87 passed**; one existing Starlette/httpx `TestClient` deprecation warning; 57.42 s |
+| `cd web && npm run lint` | **Passed; 240 files checked** |
+| `cd web && npm run check:architecture` | **Passed; 135 source files, 413 relative edges, no static cycles or forbidden layer imports** |
+| `cd web && npm run build` | **Passed; 197 modules transformed; JS 1,084.90 kB minified / 312.15 kB gzip**; existing >500 kB chunk advisory remains |
+| Repository-root `git diff --check` | Passed after the acceptance update |
+
+### Files changed for this correction
+
+- `web/src/domain/projects.js`
+- `web/tests/domain/projects.test.js`
+- `web/tests/domain/useCases.test.js`
+- `web/tests/presentation/studioComponents.test.js`
+- This acceptance record
+
+No architecture modules or dependencies were added. The existing 135-module / 413-edge graph and zero-cycle architecture-check result are unchanged. No commit, push, deployment, Phase 08 work, or upstream engine edit was performed.

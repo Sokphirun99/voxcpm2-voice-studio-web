@@ -370,7 +370,12 @@ test('voice project reference lookup scans the strict inventory including soft-d
         inventoryCalls.push(true);
         return [
           { id: 'first', title: 'No match', deletedAt: null, payload: { voiceId: 'char-other' } },
-          { id: 'second', title: 'Recoverable dub', deletedAt: '2026-12-01T00:00:00.000Z', payload: { settings: { voiceId: 'char-pisey' } } },
+          {
+            id: 'second',
+            title: 'Recoverable dub',
+            deletedAt: '2026-12-01T00:00:00.000Z',
+            payload: { subtitleOptions: { speakerVoiceMap: { speaker1: 'char-pisey' } } },
+          },
           { id: 'local-project', title: 'Offline dub', localOnly: true, payload: { voiceId: 'char-other' } },
         ];
       },
@@ -394,7 +399,7 @@ test('voice project reference lookup identifies local-only project references', 
           id: 'local-offline',
           title: 'Offline voice draft',
           localOnly: true,
-          payload: { settings: { characterId: 'char-pisey' } },
+          payload: { subtitleOptions: { speakerVoiceMap: { speaker1: 'char-pisey' } } },
         }];
       },
     },
@@ -415,7 +420,7 @@ test('voice project reference lookup blocks deletion for an otherwise unlisted l
     listRecoverableDrafts: async () => [{
       projectId: null,
       workspace: 'tts',
-      snapshot: { title: 'Crash recovery copy', payload: { voiceId: 'char-pisey' } },
+      snapshot: { title: 'Crash recovery copy', payload: { subtitleOptions: { speakerVoiceMap: { speaker1: 'char-pisey' } } } },
     }],
   });
 
@@ -423,6 +428,30 @@ test('voice project reference lookup blocks deletion for an otherwise unlisted l
     id: '',
     title: 'Crash recovery copy',
     recoverableDraft: true,
+  });
+});
+
+test('voice project reference lookup retains speaker-only assignments for unavailable voice profiles', async () => {
+  const unavailableVoiceId = 'char-unavailable-profile';
+  assert.equal(BUILT_IN_VOICES.some(voice => voice.id === unavailableVoiceId), false);
+
+  const useCase = createVoiceProjectReferenceUseCase({
+    projectRepository: {
+      async loadProjectReferenceInventory() {
+        return [{
+          id: 'speaker-only-project',
+          title: 'Unvoiced speaker assignment',
+          deletedAt: null,
+          payload: { subtitleOptions: { speakerVoiceMap: { speaker1: unavailableVoiceId } } },
+        }];
+      },
+    },
+  });
+
+  assert.deepEqual(await useCase.execute(unavailableVoiceId), {
+    id: 'speaker-only-project',
+    title: 'Unvoiced speaker assignment',
+    deletedAt: null,
   });
 });
 

@@ -758,6 +758,30 @@ test('character actions handle onUpdateAnchor errors, prevent false delete succe
     assert.equal(deleteAttempts, 0);
     assert.match(statuses.at(-1).message, /current open project “Current draft” uses this voice/);
 
+    // A speaker assignment alone protects the profile before any narration take exists.
+    currentProjectSnapshots = [{
+      id: 'speaker-only-draft',
+      title: 'Speaker-only draft',
+      segments: [{ id: 'cue-1', speakerId: 'speaker-1', text: 'No generated narration yet.' }],
+      payload: { subtitleOptions: { speakerVoiceMap: { 'speaker-1': customChar.id } } },
+    }];
+    await handlers.handleDeleteCharacter(customChar.id);
+    assert.equal(deleteAttempts, 0);
+    assert.match(statuses.at(-1).message, /current open project “Speaker-only draft” uses this voice/);
+
+    // Missing catalog entries still resolve by stored ID and cannot bypass editor protection.
+    const unavailableVoiceId = 'char-unavailable-profile';
+    assert.equal(ctx.library.allVoices.some(voice => voice.id === unavailableVoiceId), false);
+    currentProjectSnapshots = [{
+      id: 'unavailable-speaker-draft',
+      title: 'Unavailable speaker draft',
+      segments: [{ id: 'cue-2', speakerId: 'speaker-2', text: 'No generated narration yet.' }],
+      payload: { subtitleOptions: { speakerVoiceMap: { 'speaker-2': unavailableVoiceId } } },
+    }];
+    await handlers.handleDeleteCharacter(unavailableVoiceId);
+    assert.equal(deleteAttempts, 0);
+    assert.match(statuses.at(-1).message, /current open project “Unavailable speaker draft” uses this voice/);
+
     currentProjectSnapshots = [];
     projectLookupShouldThrow = true;
     await handlers.handleDeleteCharacter(customChar.id);

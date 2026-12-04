@@ -329,13 +329,19 @@ test('domain projects: voice profile reference detection covers nested and cycli
   const project = {
     payload: {
       settings: { voiceId: 'char-pisey' },
-      segments: [{ voiceOverrideId: 'char-explicit', takes: [{ metadata: { characterId: 'char-malis' } }] }],
+      subtitleOptions: { speakerVoiceMap: { speaker1: 'char-speaker-only' } },
+      segments: [{
+        voiceOverrideId: 'char-explicit',
+        takes: [{ voiceId: 'char-generated-take', metadata: { characterId: 'char-malis' } }],
+      }],
     },
   };
   project.payload.parent = project;
   assert.equal(projectReferencesVoiceProfile(project, 'char-pisey'), true);
   assert.equal(projectReferencesVoiceProfile(project, 'char-malis'), true);
   assert.equal(projectReferencesVoiceProfile(project, 'char-explicit'), true);
+  assert.equal(projectReferencesVoiceProfile(project, 'char-generated-take'), true);
+  assert.equal(projectReferencesVoiceProfile(project, 'char-speaker-only'), true);
   assert.equal(projectReferencesVoiceProfile(project, 'char-missing'), false);
   assert.equal(projectReferencesVoiceProfile(null, 'char-pisey'), false);
   assert.equal(projectReferencesVoiceProfile(project, ''), false);
