@@ -1,0 +1,849 @@
+/* -------------------------------------------------------------------------
+ * Clean Studio UI Redesign Layer (Shared Shell + Home + Text-to-Speech)
+ * Principles: tonal surface elevation, hairline borders, quiet chrome,
+ * clear visual hierarchy, and distraction-free editing (Linear / ElevenLabs / Apple HIG).
+ * ------------------------------------------------------------------------- */
+
+:root {
+  --window: #f8f7f5;
+  --sidebar: #f2f0ec;
+  --toolbar: #faf9f7;
+  --editor: #fdfcfb;
+  --inspector: #f5f3ef;
+  --control: #ffffff;
+  --control-hover: #edeae4;
+  --line: rgba(28, 26, 24, 0.09);
+  --line-strong: rgba(28, 26, 24, 0.16);
+  --text: #191816;
+  --muted: #5c5852;
+  --quiet: #827c75;
+  --accent: #3b5978;
+  --accent-wash: rgba(59, 89, 120, 0.1);
+  --radius-control: 8px;
+  --radius-card: 12px;
+  --radius-panel: 14px;
+  --shadow-xs: 0 1px 2px rgba(25, 24, 22, 0.04);
+  --shadow-card: 0 1px 2px rgba(25, 24, 22, 0.04), 0 4px 12px rgba(25, 24, 22, 0.025);
+  --shadow-card-hover: 0 2px 6px rgba(25, 24, 22, 0.06), 0 10px 22px rgba(25, 24, 22, 0.045);
+  --focus-ring: 0 0 0 3px color-mix(in srgb, var(--accent) 18%, transparent);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --window: #121211;
+    --sidebar: #0e0e0d;
+    --toolbar: #161514;
+    --editor: #171615;
+    --inspector: #141312;
+    --control: #1e1d1b;
+    --control-hover: #282624;
+    --line: rgba(239, 237, 234, 0.085);
+    --line-strong: rgba(239, 237, 234, 0.16);
+    --text: #f0eeeb;
+    --muted: #a19b94;
+    --quiet: #756f68;
+    --accent: #9bb8d6;
+    --accent-wash: rgba(155, 184, 214, 0.12);
+    --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.24);
+    --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.26);
+    --shadow-card-hover: 0 4px 16px rgba(0, 0, 0, 0.36);
+    --focus-ring: 0 0 0 3px color-mix(in srgb, var(--accent) 22%, transparent);
+  }
+}
+
+body {
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
+}
+
+/* =========================================================================
+ * 1. Shared Shell: Quiet Sidebar + Sleek Header + Focus Discipline
+ * ========================================================================= */
+
+@media (width > 1024px) {
+  .studio-window {
+    grid-template-columns: 228px minmax(0, 1fr);
+  }
+}
+
+.studio-sidebar {
+  padding: 16px 10px 12px;
+  border-inline-end: 1px solid var(--line);
+}
+
+.brand {
+  gap: 9px;
+  margin: 0 6px 20px;
+  font-size: 13.5px;
+  font-weight: 620;
+  letter-spacing: -0.01em;
+}
+
+.brand-mark {
+  width: 26px;
+  height: 26px;
+  flex-basis: 26px;
+  border-radius: 7px;
+  box-shadow: var(--shadow-xs);
+}
+
+.brand-mark .studio-icon {
+  width: 16px;
+  height: 16px;
+}
+
+.studio-nav-group + .studio-nav-group {
+  margin-top: 14px;
+}
+
+.studio-nav-group-label {
+  padding: 4px 10px 5px;
+  color: var(--quiet);
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+}
+
+.studio-page .sidebar-item {
+  min-height: 34px;
+  padding-inline: 10px;
+  border-radius: var(--radius-control);
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.studio-page .sidebar-item:hover {
+  color: var(--text);
+  background: var(--control-hover);
+}
+
+.studio-page .sidebar-item[aria-current="page"] {
+  color: var(--text);
+  font-weight: 580;
+  background: var(--control);
+  box-shadow: inset 0 0 0 1px var(--line), var(--shadow-xs);
+}
+
+.studio-page .sidebar-item[aria-current="page"] .studio-icon {
+  color: var(--accent);
+}
+
+@media (width > 1024px) {
+  .studio-compact-header {
+    align-items: center;
+    min-height: 44px;
+    padding: 4px 18px;
+    border-bottom: 1px solid var(--line);
+    background: var(--window);
+  }
+
+  .studio-page .sidebar-open {
+    width: 30px;
+    min-height: 30px;
+    border: 0;
+    border-radius: var(--radius-control);
+    color: var(--muted);
+    background: transparent;
+  }
+
+  .studio-page .sidebar-open:hover {
+    color: var(--text);
+    background: var(--control-hover);
+  }
+
+  .studio-page .sound-toggle-button {
+    width: 32px;
+    min-height: 32px;
+    border-radius: var(--radius-control);
+  }
+
+  .studio-page .sound-toggle-button:hover {
+    color: var(--text);
+    background: var(--control-hover);
+  }
+}
+
+.studio-page .offline-readiness-badge {
+  border-radius: 999px;
+  padding: 4px 10px;
+  font-size: 11.5px;
+  font-weight: 550;
+  border-color: var(--line);
+}
+
+.studio-page .button:not(:disabled):active {
+  transform: scale(0.985);
+}
+
+/* Calm focus rings for form fields; crisp accessible outline for buttons/links */
+.studio-page :is(textarea, input:not([type="checkbox"]):not([type="range"]), select):focus-visible {
+  outline: none;
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--line-strong));
+  box-shadow: var(--focus-ring);
+}
+
+/* =========================================================================
+ * 2. Home Workspace: Clean Hierarchy, Aligned Rows, Clear Secondary Actions
+ * ========================================================================= */
+
+.home-layout {
+  gap: 28px;
+  width: min(100%, 1040px);
+  padding: clamp(28px, 4.5vw, 52px) clamp(20px, 4vw, 48px);
+}
+
+.home-intro {
+  max-width: 640px;
+}
+
+.home-kicker {
+  margin: 0 0 6px;
+  color: var(--quiet);
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+}
+
+.home-intro h1 {
+  font-size: clamp(24px, 2.7vw, 30px);
+  font-weight: 650;
+  letter-spacing: -0.024em;
+  line-height: 1.18;
+}
+
+.home-intro > p:last-child {
+  margin-top: 8px;
+  font-size: 14px;
+  line-height: 1.55;
+  color: var(--muted);
+}
+
+.home-start-section {
+  gap: 10px;
+}
+
+.home-start-section > h2 {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--muted);
+  letter-spacing: -0.005em;
+}
+
+.home-create-grid {
+  gap: 14px;
+}
+
+.home-create-card {
+  min-height: 104px;
+  padding: 20px 22px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-panel);
+  background: var(--control);
+  box-shadow: var(--shadow-card);
+  transition: border-color var(--fast) var(--ease), background-color var(--fast) var(--ease), box-shadow var(--base) var(--ease), transform var(--fast) var(--ease);
+}
+
+.home-create-card:hover {
+  border-color: color-mix(in srgb, var(--accent) 42%, var(--line-strong));
+  background: var(--control);
+  box-shadow: var(--shadow-card-hover);
+  transform: translateY(-1px);
+}
+
+.home-create-icon {
+  flex-basis: 44px;
+  width: 44px;
+  height: 44px;
+  border-radius: 11px;
+}
+
+.home-create-icon .studio-icon {
+  width: 20px;
+  height: 20px;
+}
+
+.home-create-copy {
+  gap: 3px;
+}
+
+.home-create-copy strong {
+  font-size: 16px;
+  font-weight: 620;
+  letter-spacing: -0.012em;
+}
+
+.home-create-copy > span {
+  font-size: 13px;
+  line-height: 1.4;
+}
+
+.home-create-arrow {
+  transition: transform var(--fast) var(--ease), color var(--fast) var(--ease);
+}
+
+.home-create-card:hover .home-create-arrow {
+  color: var(--accent);
+  transform: rotate(-90deg) translateY(3px);
+}
+
+@media (width > 860px) {
+  .home-lower-grid {
+    grid-template-columns: minmax(0, 1.4fr) minmax(260px, 0.85fr);
+    gap: 16px;
+  }
+}
+
+.home-support-card {
+  padding: 18px 20px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-panel);
+  background: var(--control);
+  box-shadow: var(--shadow-xs);
+}
+
+.home-support-card h2 {
+  font-size: 14.5px;
+  font-weight: 620;
+  letter-spacing: -0.01em;
+}
+
+.home-section-heading {
+  align-items: center;
+  margin-bottom: 10px;
+}
+
+.home-section-heading .home-kicker {
+  margin-bottom: 3px;
+}
+
+.home-support-heading {
+  gap: 8px;
+}
+
+.home-support-heading .studio-icon {
+  width: 16px;
+  height: 16px;
+}
+
+/* Fix full-width alignment on Recent Projects rows */
+.home-recent-list {
+  gap: 2px;
+}
+
+.home-recent-list > li {
+  min-width: 0;
+}
+
+.home-recent-list > li + li {
+  border-top: 1px solid var(--line);
+  padding-top: 2px;
+}
+
+.home-recent-project {
+  min-height: 54px;
+  padding: 9px 10px;
+  margin-inline: -10px;
+  width: calc(100% + 20px);
+  border-top: 0;
+  border-radius: var(--radius-control);
+  transition: background-color var(--fast) var(--ease);
+}
+
+.home-recent-project:hover {
+  background: var(--control-hover);
+}
+
+.home-recent-project:hover .home-recent-copy strong {
+  text-decoration: none;
+}
+
+.home-recent-copy strong {
+  font-size: 13.5px;
+  font-weight: 560;
+}
+
+.home-recent-copy > span {
+  font-size: 12px;
+  color: var(--quiet);
+}
+
+.home-recent-icon {
+  flex-basis: 32px;
+  width: 32px;
+  height: 32px;
+  border-radius: 8px;
+}
+
+.home-recent-icon .studio-icon {
+  width: 16px;
+  height: 16px;
+}
+
+.home-recent-open {
+  flex: 0 0 auto;
+  padding: 4px 8px;
+  border-radius: 6px;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 500;
+  transition: color var(--fast) var(--ease), background-color var(--fast) var(--ease);
+}
+
+.home-recent-project:hover .home-recent-open {
+  color: var(--text);
+  background: var(--control);
+}
+
+/* Give Home secondary actions crisp button affordance & flush alignment */
+.studio-page :is(.home-section-heading, .home-readiness-card, .home-sample-actions) .subtle-button {
+  min-height: 30px;
+  padding: 5px 11px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-control);
+  color: var(--text);
+  background: var(--window);
+  font-size: 12.5px;
+  font-weight: 520;
+}
+
+.studio-page :is(.home-section-heading, .home-readiness-card, .home-sample-actions) .subtle-button:not(:disabled):hover {
+  border-color: var(--line-strong);
+  background: var(--control-hover);
+}
+
+.home-readiness-card > p,
+.home-sample-card > p {
+  line-height: 1.5;
+}
+
+.home-guide summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  list-style: none;
+  font-size: 13.5px;
+  font-weight: 600;
+}
+
+.home-guide summary::-webkit-details-marker {
+  display: none;
+}
+
+.home-guide summary::after {
+  content: "";
+  width: 7px;
+  height: 7px;
+  flex: 0 0 auto;
+  border-right: 1.6px solid var(--muted);
+  border-bottom: 1.6px solid var(--muted);
+  transform: rotate(45deg) translateY(-2px);
+  transition: transform var(--fast) var(--ease);
+}
+
+.home-guide[open] summary::after {
+  transform: rotate(225deg) translateY(-1px);
+}
+
+.home-guide ol {
+  gap: 8px;
+  margin-top: 12px;
+  line-height: 1.5;
+}
+
+/* =========================================================================
+ * 3. TTS Workspace: Calm Toolbar, Quiet Step Ribbon, Serene Canvas, Sleek Dock
+ * ========================================================================= */
+
+.tts-toolbar {
+  min-height: 54px;
+  padding: 8px 24px;
+  border-bottom: 1px solid var(--line);
+  background: var(--toolbar);
+}
+
+.tts-toolbar h1 {
+  font-size: 17px;
+  font-weight: 620;
+  letter-spacing: -0.015em;
+}
+
+.tts-mode-switch {
+  gap: 2px;
+  padding: 3px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--inspector);
+}
+
+.tts-mode-switch button {
+  min-height: 28px;
+  padding: 4px 11px;
+  border-radius: 6px;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 520;
+  cursor: pointer;
+  transition: background-color var(--fast) var(--ease), color var(--fast) var(--ease), box-shadow var(--fast) var(--ease);
+}
+
+.tts-mode-switch button:hover:not(.is-active) {
+  color: var(--text);
+}
+
+.tts-mode-switch button.is-active {
+  color: var(--text);
+  font-weight: 600;
+  background: var(--control);
+  box-shadow: var(--shadow-xs);
+}
+
+.studio-page #tts-export-project-btn {
+  border: 1px solid var(--line);
+  background: var(--control);
+  color: var(--text);
+  font-size: 12.5px;
+}
+
+.studio-page #tts-export-project-btn:not(:disabled):hover {
+  border-color: var(--line-strong);
+  background: var(--control-hover);
+}
+
+.studio-page .tts-toolbar .generate {
+  min-height: 34px;
+  padding-inline: 15px;
+  border-radius: var(--radius-control);
+  font-size: 13px;
+  font-weight: 600;
+  box-shadow: var(--shadow-xs);
+}
+
+/* Whisper-quiet Simple Mode step ribbon */
+.tts-simple-flow {
+  padding: 8px 24px;
+  border-bottom: 1px solid var(--line);
+  background: var(--window);
+}
+
+.tts-simple-flow ol {
+  gap: 8px;
+  max-width: none;
+}
+
+.tts-simple-flow li {
+  gap: 8px;
+  padding: 5px 10px;
+  border-radius: var(--radius-control);
+  transition: background-color var(--fast) var(--ease), opacity var(--fast) var(--ease);
+}
+
+.tts-simple-flow li[data-state="upcoming"] {
+  opacity: 0.62;
+}
+
+.tts-simple-flow li[aria-current="step"] {
+  background: var(--control);
+  box-shadow: inset 0 0 0 1px var(--line), var(--shadow-xs);
+}
+
+.tts-step-number {
+  width: 21px;
+  height: 21px;
+  flex-basis: 21px;
+  font-size: 11px;
+  font-weight: 600;
+  border-color: var(--line-strong);
+}
+
+.tts-simple-flow li[aria-current="step"] .tts-step-number {
+  border: 1.5px solid var(--accent);
+  color: var(--accent);
+  background: var(--accent-wash);
+}
+
+.tts-step-copy strong {
+  font-size: 12px;
+  font-weight: 560;
+}
+
+.tts-step-status {
+  font-size: 10.5px;
+  color: var(--quiet);
+}
+
+/* Distraction-free Script Canvas */
+.tts-workspace-panel .pane-heading {
+  min-height: 44px;
+  padding: 6px 24px;
+  border-bottom: 1px solid var(--line);
+  background: transparent;
+}
+
+.tts-workspace-panel .pane-heading h2 {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--muted);
+  letter-spacing: 0.01em;
+}
+
+.studio-page #script {
+  margin: 18px 24px 0;
+  padding: 18px 20px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-card);
+  background: var(--control);
+  box-shadow: var(--shadow-xs);
+  font: 400 16.5px/1.72 var(--studio-font-family);
+  transition: border-color var(--fast) var(--ease), box-shadow var(--fast) var(--ease);
+}
+
+.studio-page #script:focus,
+.studio-page #script:focus-visible {
+  outline: none;
+  border-color: color-mix(in srgb, var(--accent) 52%, var(--line-strong));
+  box-shadow: var(--focus-ring);
+}
+
+.script-guidance {
+  margin: 10px 26px 0;
+  font-size: 12px;
+  color: var(--quiet);
+}
+
+.editor-footer {
+  min-height: 40px;
+  padding: 4px 24px 8px;
+  color: var(--quiet);
+}
+
+/* Voice Inspector & Character Card */
+@media (width > 760px) {
+  .voice-inspector {
+    border-inline-start: 1px solid var(--line);
+  }
+}
+
+.voice-body {
+  padding: 16px 18px;
+}
+
+.field-label {
+  font-size: 12px;
+  font-weight: 580;
+  color: var(--muted);
+}
+
+.studio-page select,
+.studio-page #seed,
+.studio-page #custom-style {
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  box-shadow: var(--shadow-xs);
+  transition: border-color var(--fast) var(--ease), box-shadow var(--fast) var(--ease);
+}
+
+.studio-page select:hover:not(:disabled),
+.studio-page #seed:hover:not(:disabled),
+.studio-page #custom-style:hover:not(:disabled) {
+  border-color: var(--line-strong);
+}
+
+.character-card {
+  gap: 10px;
+  margin-bottom: 14px;
+  padding: 13px 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-card);
+  background: var(--control);
+  box-shadow: var(--shadow-xs);
+}
+
+.anchor-badge,
+.design-badge {
+  gap: 5px;
+  padding: 3px 8px;
+  font-size: 11px;
+  font-weight: 560;
+}
+
+.anchor-badge::before,
+.design-badge::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.simple-voice-guidance {
+  margin-top: 2px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--muted);
+}
+
+.advanced {
+  margin-top: 12px;
+  border-top: 1px solid var(--line);
+}
+
+.advanced-button {
+  min-height: 38px;
+  padding-inline: 8px;
+  margin-inline: -8px;
+  width: calc(100% + 16px);
+  border-radius: var(--radius-control);
+  font-size: 12.5px;
+  font-weight: 560;
+  transition: background-color var(--fast) var(--ease), color var(--fast) var(--ease);
+}
+
+.advanced-button:hover {
+  color: var(--text);
+  background: var(--control-hover);
+}
+
+/* Bottom Playback Dock */
+.studio-page .playback {
+  min-height: 86px;
+  padding: 12px 24px;
+  border-top: 1px solid var(--line);
+  background: var(--toolbar);
+}
+
+.studio-page .play-button {
+  border-color: var(--line-strong);
+  background: var(--control);
+  box-shadow: var(--shadow-xs);
+}
+
+.studio-page .lock-button,
+.studio-page .download-button {
+  border-color: var(--line);
+  background: var(--control);
+  box-shadow: var(--shadow-xs);
+}
+
+/* =========================================================================
+ * 4. Responsive Refinements (Mobile & Tablet Polish)
+ * ========================================================================= */
+
+@media (max-width: 1024px) {
+  .studio-compact-header {
+    min-height: calc(52px + env(safe-area-inset-top));
+    border-bottom: 1px solid var(--line);
+    background: var(--toolbar);
+  }
+
+  .studio-page .sidebar-open {
+    border: 0;
+    background: transparent;
+  }
+}
+
+@media (max-width: 640px) {
+  .studio-header-actions .offline-readiness-badge {
+    border-radius: 999px;
+  }
+
+  .home-layout {
+    gap: 20px;
+    padding: 20px 16px 32px;
+  }
+
+  .home-create-card {
+    min-height: 92px;
+    padding: 16px;
+  }
+
+  .home-support-card {
+    padding: 16px;
+  }
+
+  .tts-simple-flow {
+    padding: 8px 12px;
+  }
+
+  .tts-simple-flow ol {
+    gap: 6px;
+  }
+
+  .tts-simple-flow li {
+    padding: 5px 8px;
+  }
+
+  .studio-page .editor,
+  .studio-page .voice-inspector {
+    border-radius: var(--radius-panel);
+    box-shadow: var(--shadow-xs);
+  }
+
+  .tts-workspace-panel .pane-heading {
+    padding: 8px 14px;
+  }
+
+  .studio-page #script {
+    margin: 12px 14px 0;
+    padding: 12px 14px;
+    font-size: 16px;
+    line-height: 1.55;
+  }
+
+  .script-guidance {
+    margin: 8px 16px 0;
+  }
+
+  .editor-footer {
+    padding: 4px 14px 8px;
+  }
+
+  .studio-page .playback {
+    min-height: 0;
+    padding: 8px 14px 6px;
+  }
+
+  .studio-page .playback[data-has-audio="false"] {
+    min-height: 0;
+    padding: 8px 14px;
+  }
+
+  .tts-toolbar {
+    min-height: 0;
+    padding: 8px 14px calc(10px + env(safe-area-inset-bottom));
+    border-top: 1px solid var(--line);
+  }
+
+  .tts-toolbar .toolbar-actions {
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .tts-toolbar .tts-mode-switch {
+    flex: 0 0 auto;
+  }
+
+  .tts-toolbar .tts-mode-switch button {
+    min-height: 36px;
+    padding: 6px 12px;
+  }
+
+  .studio-page #tts-export-project-btn {
+    min-height: 40px;
+    padding: 6px 12px;
+  }
+
+  .studio-page .tts-toolbar .generate {
+    flex: 1 0 100%;
+    min-height: 46px;
+    font-size: 14.5px;
+  }
+
+  .studio-page .tts-toolbar .toolbar-actions:has(.cancel-button) .generate {
+    flex: 1 1 auto;
+  }
+}

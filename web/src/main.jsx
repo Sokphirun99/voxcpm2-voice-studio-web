@@ -6,6 +6,7 @@ import React from 'react';
 import { createRoot } from 'react-dom/client';
 import '@fontsource-variable/noto-sans-khmer';
 import './presentation/styles/studio.css';
+import './presentation/styles/cleanStudio.css';
 import { createConsoleLogger } from './data/consoleLogger.js';
 import { createGradioSpeechGateway } from './data/gradioSpeechGateway.js';
 import { createHttpAudioMaster } from './data/httpAudioMaster.js';
