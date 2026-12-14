@@ -278,3 +278,67 @@ The MP4 action captures the request plus project/revision, source/job, cue/take,
 Translation scope and staleness use deterministic cue-order scans. Scope construction and view readiness make multiple linear passes to collect dialogue, selected cues, missing/stale translations, clips, and timing issues. Speaker assignment groups cues with per-speaker scans. These paths were reviewed and retain cue order and Khmer Unicode; no index or cache was added without a current representative profile. Prior helper benchmarks for overlap and keyed lookup are historical Phase 07 evidence, not a current long-media measurement.
 
 The export hook makes one media-gateway request per accepted export action. A production-Chromium profile of a synthetic 5,000-cue project measured 3,532.5 ms render/import, 316,777 DOM nodes, and about 103 MiB used heap. This is a large-cue browser profile, not a long-video or device measurement; it does not support a performance improvement claim. Responsive checks at 1024/1280/1440/1920 CSS px in both themes found no horizontal overflow. A keyboard-only task exported a time-aligned dubbed MP4 and produced successful history. Real English and Khmer synthesis, source-media reopen, aligned WAV and dubbed MP4 were verified with local services; FFprobe and FFmpeg decoded both outputs. Real VoiceOver remains blocked because the available browser automation surface could not operate a real VoiceOver session. The final isolated project's API records were cleaned through supported routes; older records from the earlier smoke were outside that temporary store and could not be verified. The Vite chunk advisory remains.
+
+## Phase 08 snapshot: Projects & Processing Tasks
+
+**Measured:** 2026-12-08. Baseline is `1dceffa`; current is the Phase 08 working tree. Baseline source was materialized with `git archive 1dceffa web/src`, and both trees were parsed with the same one-off AST script, Node 26.12.1, and machine-installed `@babel/parser` 7.26.7. Counts, function spans, and the CC/cognitive-proxy formulas follow the measurement method above. The script is not a project dependency.
+
+### Source-wide measurements
+
+| Measure | `1dceffa` | Phase 08 | Change |
+|---|---:|---:|---:|
+| Source modules | 135 | 139 | +4 |
+| Physical source lines | 42,748 | 44,145 | +1,397 |
+| Callable AST nodes | 3,679 | 3,780 | +101 |
+| Functions with cyclomatic complexity ≥20 | 40 | 43 | +3 |
+| Functions with cognitive proxy ≥15 | 116 | 120 | +4 |
+| Relative static import edges / cycles | 413 / 0 | 424 / 0 | +11 / 0 |
+
+The phase adds lifecycle validation, mutation guards, project-list query state, and job-card rendering. Source-wide complexity rises slightly; no reduction is claimed for the move-only extraction itself. The new `BatchJobsCards.jsx` progress section is now one of the CC ≥20 callables (CC 20 / cognitive proxy 21), so moving code changed the location of complexity, not the total.
+
+### Requested-file measurements
+
+| Target | File lines | Callable nodes | Longest callable (lines) | Highest CC / cognitive proxy |
+|---|---:|---:|---|---|
+| `BatchJobsWorkspace.jsx` | 397 → 280 | 37 → 32 | `BatchJobsWorkspace`: 63 → 94 | `JobCardActions` 13/12 → anonymous callback 8/11 |
+| `BatchJobsCards.jsx` (new) | — → 306 | — → 25 | `JobProgressSection`: 38 | `JobProgressSection`: 20/21 |
+| `useProjects.js` | 433 → 314 | 44 → 28 | `useRecentProjects`: 31 → `useProjects`: 52 | `resolveProjectType` 8/7 → anonymous callback 9/9 |
+| `useProjectList.js` (new) | — → 381 | — → 28 | `useDeletedProjectListState`: 72 | anonymous callback: 14/14 |
+| `ProjectsWorkspace.jsx` | 526 → 761 | 70 → 81 | `ProjectsWorkspace`: 72 → 98 | anonymous 8/11 → `ProjectsFilterBar` 13/16 |
+| `useProductionJobs.js` | 1,193 → 1,297 | 97 → 112 | `useProductionJobs`: 303 → 309 | `finalizeJobFailure` 25/29 unchanged |
+| `Studio.jsx` | 598 → 667 | 57 → 64 | `Studio`: 402 → 464 | `Studio` 16/15 unchanged |
+
+Before extraction, W6 had grown `BatchJobsWorkspace.jsx` to 574 lines and `useProjects.js` to 677 lines. The W7 move reduced those files to 280 and 314 lines; the table's baseline column compares against `1dceffa`, which is why the final line counts still differ from the pre-extraction shape. `ProjectsWorkspace.jsx` and `Studio.jsx` grew because this phase added sort/search states, Trash/Restore, delete confirmation, and rename/delete gates; their largest callables grew but their maximum decision counts did not rise materially (`Studio` is unchanged at CC 16 / proxy 15).
+
+### New responsibility modules
+
+| Module | File lines | Callable nodes | Longest callable | Highest CC / cognitive proxy |
+|---|---:|---:|---|---|
+| `domain/jobCommitValidation.js` | 271 | 16 | `validateSubtitleVoiceCommit`: 28 | `validateSubtitleVoiceCommit`: 11/11 |
+| `presentation/projectMutationGuards.js` | 175 | 14 | `assessProjectMutation`: 67 | `assessProjectMutation`: 9/13 |
+
+`jobCommitValidation.js` holds pure commit preconditions for TTS, subtitle voice, translation, extraction, and export history. `projectMutationGuards.js` holds pure rename/delete/restore gate rules and blocker descriptions; neither owns state or performs I/O. `useProductionJobs` remains the single job coordinator, and `useProjects`/`useProjectList` together remain the single project-list owner.
+
+### Duplicate-path and ownership review
+
+The phase adds no second queue, job store, project store, synthesis pipeline, or export path. `useProductionJobs` still owns claim/run/heartbeat/stop/reconcile and calls the existing executors; `projectStore` and `httpProjectRepository` still own persistence. The extraction moved rendering and query state only. Dependency direction remains root → presentation/data/domain, presentation → domain/data, data → domain, with 424 relative edges and zero static cycles.
+
+Commit paths now re-read the authoritative project inside `saveProjectMutationWithRetry`, run the pure validator, and use `expectedRevision`; retry happens once only after revalidation. Worker ownership is asserted on item and job completion only when both the record and caller supply differing IDs, so legacy records without an owner remain completable. Soft-deleted projects fail closed on save (`PROJECT_DELETED`) and cannot be recreated under the same ID (`PROJECT_ALREADY_EXISTS`).
+
+### Algorithm and computation measurements
+
+A one-off synthetic fixture benchmark (Node 22, Vite SSR module loading, 7 warm-ups, median of 7 runs) measured the extracted helpers and their inputs. It is not a browser, memory, or end-to-end latency measurement, and the fixtures are synthetic.
+
+| Helper | Fixture | Median |
+|---|---|---:|
+| `mergeProjectPages` | 100 pages × 50 → 5,000 unique records | 5.709 ms |
+| `toProjectSummary` | 5,000 Khmer-titled records | 0.064 ms |
+| `summarizeJobs` | 2,000 jobs | 0.057 ms |
+| `toJobSummary` | 2,000 jobs | 0.028 ms |
+| `computeJobProgress` | 5,000 items | 0.152 ms |
+
+Page merging stays linear and deduplicates by ID; sorting uses `updated`/`title` with an ID tie-break. No index or memoization was added without a representative profile. A Phase 08 browser heap/DOM profile of a 5,000-cue project and long-video/device profiling were not run; the Phase 07 numbers (316,777 DOM nodes, about 103 MiB used heap, 3,532.5 ms) remain the latest browser baseline, not a Phase 08 guarantee.
+
+### Acceptance evidence limits
+
+The Phase 08 acceptance record labels mounted-DOM tests separately from real-browser and real-service evidence. Live local engine/media smoke tests generated English and Khmer WAVs and burned Khmer subtitles into a synthetic MP4; FFprobe/FFmpeg validated the outputs. A real VoiceOver session and the 1024/1280/1440/1920 light/dark browser sweep were not executed in this phase and are recorded as blocked/partial rather than inferred from SSR. Full app-level interruption/retry/reopen against live model/media services was not repeated; automated restart/retry integration tests cover that flow.

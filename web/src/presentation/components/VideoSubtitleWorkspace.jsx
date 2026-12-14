@@ -872,6 +872,9 @@ export function VideoSubtitleWorkspace({
         ctrl.autosave?.resetProject?.('', 1);
         ctrl.clearWorkspace?.();
       },
+      applyProjectRename: snapshot => {
+        ctrl.applyProjectRename?.(snapshot);
+      },
       autosave: ctrl.autosave,
     };
   }

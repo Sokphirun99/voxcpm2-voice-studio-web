@@ -1804,3 +1804,76 @@ test('useProjectAutosave flushes on document visibilityState hidden', async () =
     dom.restore();
   }
 });
+
+test('useProjectAutosave adopts a confirmed rename revision without scheduling a stale title write', async () => {
+  const dom = createDomShim();
+  const vite = await createServer({
+    root: WEB_ROOT,
+    server: { middlewareMode: true, hmr: false, ws: false, watch: null },
+    appType: 'custom',
+    optimizeDeps: { noDiscovery: true },
+  });
+  let root = null;
+  try {
+    const { useProjectAutosave, AUTOSAVE_STATUS } = await vite.ssrLoadModule('/src/presentation/hooks/useProjectAutosave.js');
+    const calls = [];
+    const mockRepo = {
+      saveProject: async (id, snapshot, options) => {
+        calls.push({ id, snapshot, options });
+        return { project: { id, revision: (options?.expectedRevision || 1) + 1, title: snapshot.title } };
+      },
+    };
+
+    let hookResult = null;
+    let setTitle = null;
+    let setText = null;
+    function TestHost() {
+      const [title, updateTitle] = useState('Original title');
+      const [text, updateText] = useState('Original script');
+      setTitle = updateTitle;
+      setText = updateText;
+      hookResult = useProjectAutosave({
+        projectId: 'rename-proj',
+        initialRevision: 4,
+        buildSnapshot: () => ({ id: 'rename-proj', title, script: text }),
+        deps: [title, text],
+        debounceMs: 30,
+        projectRepository: mockRepo,
+      });
+      return React.createElement('div', null, hookResult.status);
+    }
+
+    root = createRoot(dom.container);
+    await act(async () => {
+      root.render(React.createElement(TestHost));
+    });
+
+    await act(async () => {
+      hookResult.resetProject('rename-proj', 7);
+      setTitle('Renamed title');
+    });
+    await act(async () => {
+      await wait(70);
+    });
+    assert.equal(calls.length, 0, 'Adopting the rename must not trigger a redundant save');
+    assert.equal(hookResult.revision, 7);
+    assert.equal(hookResult.status, AUTOSAVE_STATUS.IDLE);
+
+    await act(async () => {
+      setText('Edited after rename');
+    });
+    await act(async () => {
+      await wait(70);
+    });
+
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].options.expectedRevision, 7, 'The next edit must use the confirmed rename revision');
+    assert.equal(calls[0].snapshot.title, 'Renamed title', 'The editor must keep the confirmed title');
+    assert.equal(calls[0].snapshot.script, 'Edited after rename');
+    assert.equal(hookResult.revision, 8);
+  } finally {
+    await act(async () => root?.unmount());
+    await vite.close();
+    dom.restore();
+  }
+});

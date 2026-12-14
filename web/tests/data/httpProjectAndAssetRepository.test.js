@@ -331,3 +331,107 @@ test('createHttpProjectRepository saveProject and restoreProject offline enforce
     error => error instanceof ConflictError
   );
 });
+
+test('httpProjectRepository forwards sort and reports authoritative pagination metadata', async () => {
+  let requestedUrl = '';
+  const repo = createHttpProjectRepository({
+    fetchImpl: async url => {
+      requestedUrl = url;
+      return new Response(JSON.stringify({
+        data: { items: [{ id: '11111111-1111-4111-8111-111111111111', title: 'Alpha' }] },
+        error: null,
+        meta: { total: 3 },
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    },
+    storage: createMemoryStorage(),
+  });
+
+  const page = await repo.listProjects({ sort: 'title', limit: 1, offset: 1 });
+  assert.ok(requestedUrl.includes('sort=title'));
+  assert.equal(page.total, 3);
+  assert.equal(page.hasMore, true);
+  assert.equal(page.offline, false);
+  assert.equal(page.authoritative, true);
+});
+
+test('httpProjectRepository marks offline cache results as incomplete and sorts deterministically', async () => {
+  const storage = createMemoryStorage();
+  const projects = {
+    '22222222-2222-4222-8222-222222222222': {
+      id: '22222222-2222-4222-8222-222222222222', title: 'Zebra', type: 'tts', updatedAt: '2026-12-01T12:00:00.000Z',
+    },
+    '11111111-1111-4111-8111-111111111111': {
+      id: '11111111-1111-4111-8111-111111111111', title: 'Alpha', type: 'tts', updatedAt: '2026-12-01T12:00:00.000Z',
+    },
+    '33333333-3333-4333-8333-333333333333': {
+      id: '33333333-3333-4333-8333-333333333333', title: 'Mango', type: 'tts', updatedAt: '2026-12-01T12:00:00.000Z',
+    },
+  };
+  storage.setItem('voxcpm.projects.v1', JSON.stringify(projects));
+  const repo = createHttpProjectRepository({
+    fetchImpl: async () => { throw new TypeError('offline'); },
+    storage,
+  });
+
+  const firstPage = await repo.listProjects({ sort: 'title', limit: 2, offset: 0 });
+  assert.deepEqual(firstPage.items.map(project => project.title), ['Alpha', 'Mango']);
+  assert.equal(firstPage.total, 3);
+  assert.equal(firstPage.hasMore, true);
+  assert.equal(firstPage.offline, true);
+  assert.equal(firstPage.authoritative, false);
+
+  const secondPage = await repo.listProjects({ sort: 'title', limit: 2, offset: 2 });
+  assert.deepEqual(secondPage.items.map(project => project.title), ['Zebra']);
+  assert.equal(secondPage.hasMore, false);
+  assert.equal(secondPage.offline, true);
+});
+
+test('offline project repository rejects deleted writes, restores records, and keeps duplicated projects independent', async () => {
+  const storage = createMemoryStorage();
+  const repo = createHttpProjectRepository({
+    fetchImpl: async () => { throw new TypeError('offline'); },
+    storage,
+  });
+
+  const original = await repo.saveProject(createTtsProjectSnapshot({ title: 'Offline Original', script: 'សួស្តីដើម' }));
+  assert.ok(original.project.id);
+  assert.equal(original.project.localOnly, true);
+
+  const duplicate = await repo.duplicateProject(original.project.id);
+  assert.notEqual(duplicate.project.id, original.project.id);
+  assert.equal(duplicate.project.revision, 1);
+  assert.equal(duplicate.project.title, 'Copy of Offline Original');
+  assert.equal(duplicate.project.workerSessionId, undefined);
+
+  const { revision: _copyRevision, ...copySnapshot } = duplicate.project;
+  const editedCopy = await repo.saveProject(
+    { ...copySnapshot, title: 'Offline Copy Edited', payload: { ...copySnapshot.payload, script: 'Copy only' } },
+    { expectedRevision: 1 }
+  );
+  assert.equal(editedCopy.project.revision, 2);
+
+  const originalAfterCopyEdit = await repo.getProject(original.project.id);
+  assert.equal(originalAfterCopyEdit.title, 'Offline Original');
+  assert.equal(originalAfterCopyEdit.payload.script, 'សួស្តីដើម');
+
+  assert.equal((await repo.deleteProject(duplicate.project.id, { expectedRevision: 2 })).deleted, true);
+  const { revision: _deletedRevision, ...deletedSnapshot } = editedCopy.project;
+  await assert.rejects(
+    async () => repo.saveProject(
+      { ...deletedSnapshot, title: 'Zombie Copy', payload: { ...deletedSnapshot.payload, script: 'resurrect' } },
+      { expectedRevision: 2 }
+    ),
+    error => error instanceof ConflictError && error.code === 'PROJECT_DELETED'
+  );
+
+  const restored = await repo.restoreProject(duplicate.project.id);
+  assert.equal(restored.project.deletedAt, null);
+  assert.equal(restored.project.revision, 3);
+
+  const savedAfterRestore = await repo.saveProject(
+    { ...deletedSnapshot, title: 'Copy After Restore', payload: { ...deletedSnapshot.payload, script: 'restored' } },
+    { expectedRevision: 3 }
+  );
+  assert.equal(savedAfterRestore.project.revision, 4);
+  assert.equal((await repo.getProject(original.project.id)).title, 'Offline Original');
+});

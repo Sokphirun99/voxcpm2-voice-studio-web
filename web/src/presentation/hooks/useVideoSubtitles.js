@@ -1240,6 +1240,20 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
     state, stateRef, setState, setBusyMeta, setActiveSegmentId, mediaDuration, setMediaDuration, bumpTranscriptEpoch, effectiveIncludeSpeaker, hasSubtitleText, effectiveTermsRef: activeEffectiveTermsRef, gateway, abortRef, health, refreshHealth, markOnline, onNotify, onUnlockSound, emptySpillApprovals: DEFAULT_OPTIONS.spillApprovals,
   });
 
+  const applyProjectRename = useCallback(snapshot => {
+    if (!snapshot?.id) return;
+    const nextRevision = Number(snapshot.revision) > 0 ? Number(snapshot.revision) : 1;
+    setState(prev => {
+      if (prev.projectId !== snapshot.id) return prev;
+      return {
+        ...prev,
+        projectTitle: snapshot.title || snapshot.name || prev.projectTitle,
+        revision: nextRevision,
+      };
+    });
+    autosave.resetProject(snapshot.id, nextRevision);
+  }, [autosave.resetProject]);
+
   return {
     videoRef,
     health,
@@ -1261,6 +1275,7 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
     prepareForProjectTransition,
     loadProjectFromSnapshot,
     applyExternalProjectUpdate,
+    applyProjectRename,
     setProjectTerminology,
     applySpellingTerminology,
     applyTranslationTerminology,

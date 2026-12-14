@@ -183,10 +183,17 @@ function useSharedCharacterCatalog({ ttsRef, subtitlesRef, onNotify, onUnlockSou
 
 import {
   flushWorkspaceBeforeProjectSwitch,
+  flushWorkspaceEditorBeforeProjectSwitch,
+  notifyProjectSwitchBlocked,
   openWorkspaceProject,
   shouldConfirmNewWorkspace,
   startNewWorkspace,
 } from '../projectTransitions.js';
+import {
+  PROJECT_MUTATION,
+  assessProjectMutation as assessProjectMutationState,
+  describeProjectMutationBlockers,
+} from '../projectMutationGuards.js';
 export {
   flushWorkspaceBeforeProjectSwitch,
   openWorkspaceProject,
@@ -380,6 +387,64 @@ export function Studio() {
     onJobCompleted: job => { void syncProjectFromJob(job); },
     onProjectUpdated: job => { void syncProjectFromJob(job); },
   });
+  const describeLiveEditors = useCallback(() => {
+    const describe = (ref) => {
+      const editor = ref.current;
+      const autosave = editor?.autosave;
+      const projectId = autosave?.getProjectId?.() || autosave?.projectId || '';
+      return {
+        projectId: typeof projectId === 'string' ? projectId : '',
+        isDirty: Boolean(autosave?.isDirty || autosave?.hasUnsavedChanges?.()),
+        isSaving: Boolean(autosave?.isSaving),
+        isConflict: Boolean(autosave?.isConflict || autosave?.isResolvingConflict),
+        hasRecoveryDraft: Boolean(editor?.recovery?.showDraftBanner),
+      };
+    };
+    return [describe(ttsRef), describe(subtitlesRef)];
+  }, []);
+  const assessProjectMutation = useCallback((projectOrId, action = PROJECT_MUTATION.DELETE) => (
+    assessProjectMutationState({
+      projectId: typeof projectOrId === 'string' ? projectOrId : projectOrId?.id,
+      action,
+      jobs: productionJobs.jobs,
+      editors: describeLiveEditors(),
+    })
+  ), [productionJobs.jobs, describeLiveEditors]);
+  const prepareProjectRename = useCallback(async projectId => {
+    if (!projectId) return { ok: false, message: 'This project is no longer available.' };
+    const editorRef = [ttsRef, subtitlesRef].find(ref => {
+      const autosave = ref.current?.autosave;
+      return (autosave?.getProjectId?.() || autosave?.projectId || '') === projectId;
+    });
+    if (!editorRef) return { ok: true };
+    const autosave = editorRef.current?.autosave;
+    if (autosave?.isConflict || autosave?.isResolvingConflict) {
+      const message = 'Resolve the revision conflict in the editor before renaming this project.';
+      notifications.notify({ kind: 'error', title: 'Rename blocked', message });
+      return { ok: false, message };
+    }
+    const outcome = await flushWorkspaceEditorBeforeProjectSwitch(editorRef);
+    if (!outcome.ok) {
+      const message = 'The editor could not be saved before renaming this project. Retry saving, then rename again.';
+      notifyProjectSwitchBlocked(notifications.notify, outcome.reason);
+      return { ok: false, message };
+    }
+    return { ok: true };
+  }, [notifications]);
+  const applyProjectRename = useCallback(project => {
+    if (!project?.id) return;
+    ttsRef.current?.applyProjectRename?.(project);
+    subtitlesRef.current?.applyProjectRename?.(project);
+  }, []);
+  const prepareProjectDelete = useCallback(async projectId => {
+    const assessment = assessProjectMutation(projectId, PROJECT_MUTATION.DELETE);
+    if (!assessment.canMutate) {
+      const message = describeProjectMutationBlockers(assessment);
+      notifications.notify({ kind: 'error', title: 'Delete blocked', message });
+      return { ok: false, message };
+    }
+    return { ok: true };
+  }, [assessProjectMutation, notifications]);
   const handleConsumeExternalScript = useCallback(() => setExternalScript(''), []);
   const [, refreshEngine, engineMeta] = useEngineStatus();
   const { readiness: offlineReadiness } = useOfflineReadiness({ gateway: services?.diagnosticsGateway });
@@ -538,6 +603,10 @@ export function Studio() {
           onNotify={notifications.notify}
           projectRepository={services?.projectRepository}
           globalTerminology={globalTerminology}
+          beforeProjectRename={prepareProjectRename}
+          onProjectRenamed={applyProjectRename}
+          beforeProjectDelete={prepareProjectDelete}
+          assessProjectMutation={assessProjectMutation}
         />
         <VoiceLibraryWorkspace
           hidden={activeWorkspace !== 'voices'}

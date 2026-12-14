@@ -5,6 +5,8 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Blocks } from 'loading-dev';
 import {
+  PROJECT_FILTER_ALL,
+  PROJECT_SORT_OPTIONS,
   PROJECT_STATUS_LABELS,
   PROJECT_TYPE_LABELS,
   PROJECT_TYPE_OPTIONS,
@@ -15,6 +17,7 @@ import {
   useProjects,
 } from '../hooks/useProjects.js';
 import { useStudioServices } from '../StudioContext.jsx';
+import { describeProjectMutationBlockers } from '../projectMutationGuards.js';
 import { useTerminology } from '../hooks/useTerminology.js';
 import { Icon } from './Icon.jsx';
 import { TerminologyManagerModal } from './TerminologyManagerModal.jsx';
@@ -145,13 +148,51 @@ function ProjectsFilterChips({ filterType, onFilterChange }) {
   );
 }
 
-function ProjectsFilterBar({ filterType, searchQuery, projectCount, onFilterChange, onSearchChange }) {
-  const countLabel = `${projectCount} ${projectCount === 1 ? 'project' : 'projects'}`;
+function ProjectsFilterBar({
+  filterType, searchQuery, projectCount, total = null, hasMore = false, offline = false,
+  sort, loading = false, showDeleted = false,
+  onFilterChange, onSearchChange, onSortChange, onToggleDeleted,
+}) {
+  const knownTotal = Number.isSafeInteger(total) && total >= 0;
+  const count = knownTotal ? total : projectCount;
+  const noun = count === 1 ? 'project' : 'projects';
+  const countLabel = offline
+    ? `${projectCount} cached ${projectCount === 1 ? 'project' : 'projects'} · list may be incomplete`
+    : loading && !knownTotal
+      ? 'Loading projects…'
+      : `${count} ${noun}${hasMore ? ` · showing ${projectCount}` : ''}`;
   return (
     <nav className="projects-filter-bar" aria-label="Project search and filters">
       <ProjectsSearchField searchQuery={searchQuery} onSearchChange={onSearchChange} />
       <ProjectsFilterChips filterType={filterType} onFilterChange={onFilterChange} />
-      <span id="projects-status-count" className="projects-count" role="status">{countLabel}</span>
+      <label className="projects-sort-field" htmlFor="projects-sort-select">
+        <span>Sort</span>
+        <select
+          id="projects-sort-select"
+          className="select-input"
+          value={sort}
+          onChange={event => onSortChange(event.target.value)}
+          aria-label="Sort projects"
+        >
+          {PROJECT_SORT_OPTIONS.map(option => (
+            <option key={option.id} value={option.id}>{option.label}</option>
+          ))}
+        </select>
+      </label>
+      <button
+        type="button"
+        id="projects-trash-toggle"
+        className={`button subtle-button filter-chip ${showDeleted ? 'is-active' : ''}`}
+        aria-pressed={showDeleted}
+        title={showDeleted ? 'Show active projects' : 'Show deleted projects'}
+        onClick={onToggleDeleted}
+      >
+        <Icon name="trash" />
+        <span>{showDeleted ? 'Back to projects' : 'Trash'}</span>
+      </button>
+      {!showDeleted && (
+        <span id="projects-status-count" className="projects-count" role="status">{countLabel}</span>
+      )}
     </nav>
   );
 }
@@ -222,17 +263,99 @@ function ProjectCard({ project, onOpen, onRename, onDuplicate, onDelete }) {
   );
 }
 
-function EmptyProjectsView() {
+function EmptyProjectsView({ isFiltered = false }) {
   return (
     <div className="projects-empty" role="status">
       <Icon name="folder" className="empty-icon" />
-      <p className="empty-title">No projects found</p>
-      <p className="empty-description">Create a project or clear filters to start.</p>
+      <p className="empty-title">{isFiltered ? 'No matching projects' : 'No projects yet'}</p>
+      <p className="empty-description">
+        {isFiltered
+          ? 'Try a different search or filter.'
+          : 'Create your first project to get started.'}
+      </p>
     </div>
   );
 }
 
-function ProjectsContent({ loading, projects, onOpen, onRename, onDuplicate, onDelete }) {
+function DeletedProjectCard({ project, busy, onRestore }) {
+  const type = resolveProjectType(project);
+  const status = resolveProjectStatus(project);
+  const title = resolveProjectTitle(project);
+  return (
+    <article
+      className="project-card is-deleted"
+      role="listitem"
+      aria-label={`Deleted project ${title}`}
+      id={`project-card-${project.id}`}
+    >
+      <ProjectCardHeader type={type} status={status} />
+      <h2 className="project-card-title" id={`project-card-title-${project.id}`}>{title}</h2>
+      <p className="project-card-meta">Deleted {formatProjectTimestamp(project.deletedAt)}</p>
+      <div className="project-card-actions">
+        <button
+          type="button"
+          id={`project-restore-${project.id}`}
+          className="button subtle-button"
+          title="Restore project"
+          disabled={busy}
+          onClick={() => onRestore(project)}
+        >
+          <Icon name="undo" /><span>Restore</span>
+        </button>
+      </div>
+    </article>
+  );
+}
+
+function ProjectsTrashContent({ loading, projects, total, hasMore, busy, onRestore, onLoadMore }) {
+  if (loading && projects.length === 0) {
+    return (
+      <div className="projects-loading" role="status">
+        <Blocks size={24} className="generate-spinner" />
+        <span>Loading deleted projects…</span>
+      </div>
+    );
+  }
+  if (projects.length === 0) {
+    return (
+      <div className="projects-empty" role="status">
+        <Icon name="trash" className="empty-icon" />
+        <p className="empty-title">Trash is empty</p>
+        <p className="empty-description">Deleted projects you can restore will appear here.</p>
+      </div>
+    );
+  }
+  return (
+    <>
+      <p className="projects-trash-note" role="note">
+        Deleted projects remain in storage until cleanup. Restoring brings the project back with a new revision; existing exports and files are unchanged.
+      </p>
+      <div className="projects-grid" role="list" aria-label="Deleted projects list">
+        {projects.map(project => (
+          <DeletedProjectCard key={project.id} project={project} busy={busy} onRestore={onRestore} />
+        ))}
+      </div>
+      <div className="projects-load-more">
+        {hasMore ? (
+          <button
+            type="button"
+            id="projects-load-more-deleted-btn"
+            className="button subtle-button"
+            disabled={busy}
+            onClick={onLoadMore}
+          >
+            Load more deleted projects
+          </button>
+        ) : null}
+        <span className="projects-load-more-status" role="status">
+          {Number.isSafeInteger(total) ? `Showing ${projects.length} of ${total} deleted projects` : `Showing ${projects.length} deleted projects`}
+        </span>
+      </div>
+    </>
+  );
+}
+
+function ProjectsContent({ loading, projects, isFiltered, onOpen, onRename, onDuplicate, onDelete }) {
   if (loading && projects.length === 0) {
     return (
       <div className="projects-loading" role="status">
@@ -242,13 +365,50 @@ function ProjectsContent({ loading, projects, onOpen, onRename, onDuplicate, onD
     );
   }
   if (projects.length === 0) {
-    return <EmptyProjectsView />;
+    return <EmptyProjectsView isFiltered={isFiltered} />;
   }
   return (
     <div className="projects-grid" role="list" aria-label="Projects list">
       {projects.map(project => (
         <ProjectCard key={project.id} project={project} onOpen={onOpen} onRename={onRename} onDuplicate={onDuplicate} onDelete={onDelete} />
       ))}
+    </div>
+  );
+}
+
+function ProjectsLoadMore({ hasMore, loadingMore, projectCount, total, onLoadMore }) {
+  if (!hasMore) return null;
+  const totalLabel = Number.isSafeInteger(total) && total >= 0 ? total : null;
+  return (
+    <div className="projects-load-more">
+      <button
+        type="button"
+        id="projects-load-more-btn"
+        className="button subtle-button"
+        disabled={loadingMore}
+        onClick={onLoadMore}
+      >
+        {loadingMore ? 'Loading more…' : 'Load more projects'}
+      </button>
+      <span className="projects-load-more-status" role="status">
+        {totalLabel === null
+          ? `Showing ${projectCount} projects`
+          : `Showing ${projectCount} of ${totalLabel} projects`}
+      </span>
+    </div>
+  );
+}
+
+function ProjectsOfflineBanner({ projectCount, loading, onRetry }) {
+  return (
+    <div className="projects-offline-banner" role="status">
+      <span>
+        <Icon name="alert_circle" />
+        {` Offline — showing ${projectCount} cached ${projectCount === 1 ? 'project' : 'projects'}. The list may be incomplete and is not authoritative.`}
+      </span>
+      <button type="button" className="button subtle-button" disabled={loading} onClick={onRetry}>
+        Retry
+      </button>
     </div>
   );
 }
@@ -367,31 +527,45 @@ function RenameProjectModal({ target, busy, error, onClose, onRename }) {
   );
 }
 
-function DeleteModalBody({ title, error }) {
+function DeleteModalBody({ title, error, activity }) {
+  const blockedMessage = activity && !activity.canMutate
+    ? describeProjectMutationBlockers(activity)
+    : '';
   return (
     <div className="project-modal-body">
       <p>Are you sure you want to delete <strong>&ldquo;{title}&rdquo;</strong>?</p>
-      <p className="delete-warning">This action removes the project and cannot be undone.</p>
+      <p className="delete-warning">
+        The project is removed from your library and moved to Trash. Files already exported outside Voice Studio are not deleted.
+      </p>
+      {blockedMessage && <p className="delete-blocked" role="alert">{blockedMessage}</p>}
       {error && <div className="project-modal-error" role="alert">{error}</div>}
     </div>
   );
 }
 
-function DeleteModalActions({ busy, onClose, onConfirm }) {
+function DeleteModalActions({ busy, blocked, onClose, onConfirm }) {
   return (
     <div className="project-modal-actions">
       <button type="button" id="delete-project-cancel-btn" className="button subtle-button" autoFocus onClick={onClose} disabled={busy}>Cancel</button>
-      <button type="button" id="delete-project-confirm-btn" className="button button-danger" onClick={() => { void onConfirm(); }} disabled={busy}>
+      <button
+        type="button"
+        id="delete-project-confirm-btn"
+        className="button button-danger"
+        onClick={() => { void onConfirm(); }}
+        disabled={busy || blocked}
+        title={blocked ? 'Resolve the blocking work before deleting this project.' : undefined}
+      >
         {busy ? 'Deleting…' : 'Delete project'}
       </button>
     </div>
   );
 }
 
-function DeleteConfirmModal({ target, busy, error, onClose, onConfirm }) {
+function DeleteConfirmModal({ target, busy, error, activity, onClose, onConfirm }) {
   const dialogRef = useRef(null);
   useDialogSync(dialogRef, Boolean(target));
   const title = target ? resolveProjectTitle(target) : '';
+  const blocked = Boolean(activity && !activity.canMutate);
   return (
     <dialog ref={dialogRef} className="project-modal delete-modal" id="delete-project-modal" aria-labelledby="delete-project-title"
       onClose={onClose} onCancel={onClose} onKeyDown={e => { if (e.key === 'Escape') onClose(); }}
@@ -400,8 +574,8 @@ function DeleteConfirmModal({ target, busy, error, onClose, onConfirm }) {
         <h2 id="delete-project-title">Delete Project</h2>
         <button type="button" className="button subtle-button close-btn" onClick={onClose} aria-label="Close modal"><Icon name="xmark" /></button>
       </div>
-      <DeleteModalBody title={title} error={error} />
-      <DeleteModalActions busy={busy} onClose={onClose} onConfirm={onConfirm} />
+      <DeleteModalBody title={title} error={error} activity={activity} />
+      <DeleteModalActions busy={busy} blocked={blocked} onClose={onClose} onConfirm={onConfirm} />
     </dialog>
   );
 }
@@ -411,7 +585,7 @@ function ProjectModals({ api, initialType }) {
     <>
       <NewProjectModal initialType={initialType} isOpen={api.createModalOpen} busy={api.busy} error={api.error} onClose={api.closeCreateModal} onCreate={api.createProject} />
       <RenameProjectModal target={api.renameTarget} busy={api.busy} error={api.error} onClose={api.closeRenameModal} onRename={api.renameProject} />
-      <DeleteConfirmModal target={api.deleteTarget} busy={api.busy} error={api.error} onClose={api.closeDeleteModal} onConfirm={api.confirmDelete} />
+      <DeleteConfirmModal target={api.deleteTarget} busy={api.busy} error={api.error} activity={api.deleteActivity} onClose={api.closeDeleteModal} onConfirm={api.confirmDelete} />
     </>
   );
 }
@@ -428,17 +602,52 @@ function ProjectsErrorBanner({ error, onDismiss }) {
 
 function ProjectsBannerAndContent({ api }) {
   const hasOpenModal = Boolean(api.createModalOpen || api.renameTarget || api.deleteTarget);
+  const isFiltered = api.filterType !== PROJECT_FILTER_ALL || api.searchQuery.trim() !== '';
   return (
     <>
+      {api.offline && (
+        <ProjectsOfflineBanner
+          projectCount={api.projects.length}
+          loading={api.loading}
+          onRetry={api.loadProjects}
+        />
+      )}
       <ProjectsErrorBanner error={hasOpenModal ? null : api.error} onDismiss={() => api.setError(null)} />
-      <ProjectsContent
-        loading={api.loading}
-        projects={api.projects}
-        onOpen={api.openProject}
-        onRename={api.openRenameModal}
-        onDuplicate={api.duplicateProject}
-        onDelete={api.openDeleteModal}
-      />
+      {api.showDeleted ? (
+        <>
+          {api.deletedError && (
+            <ProjectsErrorBanner error={api.deletedError} onDismiss={() => api.setError(null)} />
+          )}
+          <ProjectsTrashContent
+            loading={api.deletedLoading}
+            projects={api.deletedProjects}
+            total={api.deletedTotal}
+            hasMore={api.deletedHasMore}
+            busy={api.busy}
+            onRestore={api.restoreProject}
+            onLoadMore={api.loadMoreDeleted}
+          />
+        </>
+      ) : (
+        <>
+          <ProjectsContent
+            loading={api.loading}
+            projects={api.projects}
+            isFiltered={isFiltered}
+            onOpen={api.openProject}
+            onRename={api.openRenameModal}
+            onDuplicate={api.duplicateProject}
+            onDelete={api.openDeleteModal}
+          />
+          <ProjectsLoadMore
+            hasMore={api.hasMore}
+            loadingMore={api.loadingMore}
+            projectCount={api.projects.length}
+            total={api.total}
+            onLoadMore={api.loadMore}
+          />
+        </>
+      )}
     </>
   );
 }
@@ -462,8 +671,23 @@ export function ProjectsWorkspace({
   globalTerminology = null,
   actionsRef = null,
   onProjectsStateChange = null,
+  beforeProjectRename = null,
+  onProjectRenamed = null,
+  beforeProjectDelete = null,
+  assessProjectMutation = null,
 } = {}) {
-  const api = useProjects({ hidden, onOpenProject, onDeleteProject, onNotify, projectRepository, initialProjects });
+  const api = useProjects({
+    hidden,
+    onOpenProject,
+    onDeleteProject,
+    onNotify,
+    projectRepository,
+    initialProjects,
+    beforeProjectRename,
+    onProjectRenamed,
+    beforeProjectDelete,
+    assessProjectMutation,
+  });
   if (actionsRef) actionsRef.current = { refresh: api.loadProjects };
   useEffect(() => {
     onProjectsStateChange?.({
@@ -471,8 +695,11 @@ export function ProjectsWorkspace({
       loading: api.loading,
       loaded: api.loaded,
       error: api.error,
+      total: api.total,
+      hasMore: api.hasMore,
+      offline: api.offline,
     });
-  }, [api.projects, api.loading, api.loaded, api.error, onProjectsStateChange]);
+  }, [api.projects, api.loading, api.loaded, api.error, api.total, api.hasMore, api.offline, onProjectsStateChange]);
   const services = useStudioServices();
   const [initialProjectType, setInitialProjectType] = useState('tts');
   const openNewProject = type => {
@@ -508,8 +735,16 @@ export function ProjectsWorkspace({
         filterType={api.filterType}
         searchQuery={api.searchQuery}
         projectCount={api.projects.length}
+        total={api.total}
+        hasMore={api.hasMore}
+        offline={api.offline}
+        sort={api.sort}
+        loading={api.loading}
+        showDeleted={api.showDeleted}
         onFilterChange={api.setFilterType}
         onSearchChange={api.setSearchQuery}
+        onSortChange={api.setSort}
+        onToggleDeleted={() => api.setShowDeleted(value => !value)}
       />
       <ProjectsBannerAndContent api={api} />
       <ProjectModals api={api} initialType={initialProjectType} />

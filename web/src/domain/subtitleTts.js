@@ -285,7 +285,7 @@ export function buildSubtitleVoiceoverPlan({
       status: isCurrent ? 'completed' : 'pending',
       inputSignature: signature,
       outputAssetId: assetId,
-      metadata: { text, voiceId, signature, speakerId: seg.speakerId || null },
+      metadata: { text, voiceId, signature, speakerId: seg.speakerId || null, sourceText: seg.text },
     });
     if (isCurrent && assetId) {
       artifacts.push({

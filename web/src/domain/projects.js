@@ -590,6 +590,7 @@ export function toProjectSummary(record) {
     title: resolvedTitle,
     createdAt: record.createdAt,
     updatedAt: record.updatedAt,
+    deletedAt: record.deletedAt || null,
   };
 }
 

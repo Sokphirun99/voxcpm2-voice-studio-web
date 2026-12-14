@@ -49,33 +49,34 @@ async function flushAutosaveBeforeProjectSwitch(autosave) {
     : { ok: true };
 }
 
-export async function flushWorkspaceBeforeProjectSwitch(ttsRef, subtitlesRef) {
-  const flushEditor = async editorRef => {
-    const editor = editorRef.current;
-    const autosave = editor?.autosave;
-    if (
-      editor?.hasPersistableWork?.() === false
-      && !autosave?.isSaving
-      && !autosave?.getProjectId?.()
-    ) return Promise.resolve({ ok: true });
-    try {
-      const prepared = await editor?.prepareForProjectTransition?.();
-      if (prepared === false) {
-        return { ok: false, reason: getAutosaveFailureReason(autosave) || 'save-failed' };
-      }
-    } catch {
+export async function flushWorkspaceEditorBeforeProjectSwitch(editorRef) {
+  const editor = editorRef?.current;
+  const autosave = editor?.autosave;
+  if (
+    editor?.hasPersistableWork?.() === false
+    && !autosave?.isSaving
+    && !autosave?.getProjectId?.()
+  ) return { ok: true };
+  try {
+    const prepared = await editor?.prepareForProjectTransition?.();
+    if (prepared === false) {
       return { ok: false, reason: getAutosaveFailureReason(autosave) || 'save-failed' };
     }
-    return flushAutosaveBeforeProjectSwitch(autosave);
-  };
+  } catch {
+    return { ok: false, reason: getAutosaveFailureReason(autosave) || 'save-failed' };
+  }
+  return flushAutosaveBeforeProjectSwitch(autosave);
+}
+
+export async function flushWorkspaceBeforeProjectSwitch(ttsRef, subtitlesRef) {
   const outcomes = await Promise.all([
-    flushEditor(ttsRef),
-    flushEditor(subtitlesRef),
+    flushWorkspaceEditorBeforeProjectSwitch(ttsRef),
+    flushWorkspaceEditorBeforeProjectSwitch(subtitlesRef),
   ]);
   return outcomes.find(outcome => !outcome.ok) || { ok: true };
 }
 
-function notifyProjectSwitchBlocked(onNotify, reason) {
+export function notifyProjectSwitchBlocked(onNotify, reason) {
   const conflict = reason === 'conflict';
   onNotify?.({
     kind: 'error',

@@ -17,6 +17,7 @@ import {
   summarizeJobs,
   toJobSummary,
 } from '../../src/domain/productionJobs.js';
+import { buildTranscriptSignature } from '../../src/domain/jobCommitValidation.js';
 
 const WEB_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const PROJ_ID = '11111111-1111-4111-8111-111111111111';
@@ -667,6 +668,22 @@ test('Mounted Studio queues TTS batch from unsaved script, executes segments, sy
         assert.ok(dom.container.querySelector('.job-items-list'));
 
         await act(async () => { dom.container.querySelector('#clear-job-history-btn').click(); });
+        const clearHistoryDialog = dom.container.querySelector('#clear-job-history-modal');
+        assert.equal(clearHistoryDialog?.hasAttribute('open'), true);
+        assert.match(clearHistoryDialog.textContent, /Clear finished job history/);
+        assert.match(clearHistoryDialog.textContent, /Active and interrupted jobs stay/);
+        await act(async () => { clearHistoryDialog.querySelector('#clear-job-history-cancel-btn').click(); });
+        assert.equal(dom.container.querySelector('#jobs-status-count').textContent, '1 job', 'Cancel must keep finished job history');
+
+        await act(async () => { dom.container.querySelector('#clear-job-history-btn').click(); });
+        await act(async () => {
+          dom.container.querySelector('#clear-job-history-confirm-btn').click();
+          await new Promise(r => setTimeout(r, 0));
+        });
+        for (let i = 0; i < 40; i += 1) {
+          if (dom.container.querySelector('#jobs-status-count').textContent === '0 jobs') break;
+          await act(async () => { await new Promise(r => setTimeout(r, 10)); });
+        }
         assert.equal(dom.container.querySelector('#jobs-status-count').textContent, '0 jobs');
 
         const savedProject = [...savedProjects.values()][0];
@@ -1262,7 +1279,7 @@ test('Multi-tab race on prepare, live failing itemId, resilient stale recovery, 
           projectId: PROJ_ID,
           title: 'Extract Batch',
           items: [{ itemId: 'extract-1', label: 'Extract' }],
-          metadata: { sourceAssetId: ASSET_ID_1 },
+          metadata: { sourceAssetId: ASSET_ID_1, baseTranscriptSignature: buildTranscriptSignature(projStore.segments) },
         }),
         createProductionJob({
           id: '99999999-9999-4999-8999-999999999993',
@@ -1435,4 +1452,881 @@ test('isJobWorkerStale detects orphaned same-tab jobs when no active runner owns
     isJobWorkerStale({ ...sameTabJob, lastHeartbeatAt: freshBeat }, { currentSessionId: 'tab-same', activeJobIds: new Set(), nowMs }),
     false
   );
+});
+
+test('Mounted useProductionJobs: a delayed TTS result cannot attach to a segment whose text changed', async () => {
+  const dom = createMountedDomShim();
+  try {
+    await withViteSsr(async vite => {
+      const { act } = await import('react');
+      const { createRoot } = await import('react-dom/client');
+      const { StudioProvider } = await vite.ssrLoadModule('/src/presentation/StudioContext.jsx');
+      const { useProductionJobs } = await vite.ssrLoadModule('/src/presentation/hooks/useProductionJobs.js');
+
+      const wav = makeSilentWavBlob();
+      let saveCalls = 0;
+      let uploadCalls = 0;
+      const projectRecord = {
+        id: PROJ_ID,
+        type: 'tts',
+        kind: 'tts',
+        title: 'Edited Project',
+        revision: 4,
+        segments: [{ id: 'seg-1', text: 'Edited by user', voiceId: 'char-nisa', takes: [] }],
+        payload: { segments: [] },
+      };
+      const staleJob = createProductionJob({
+        id: JOB_ID_1,
+        type: 'tts_batch',
+        projectId: PROJ_ID,
+        projectTitle: 'Edited Project',
+        title: 'Stale TTS Batch',
+        status: JOB_STATUS.QUEUED,
+        items: [{ itemId: 'seg-1', segmentId: 'seg-1', label: 'Seg 1', metadata: { text: 'Original text', voiceId: 'char-nisa' } }],
+      });
+      const jobRepo = createInMemoryJobRepo([staleJob]);
+      const services = {
+        jobRepository: jobRepo,
+        projectRepository: {
+          async getProject(id) { return id === PROJ_ID ? structuredClone(projectRecord) : null; },
+          async saveProject(next) {
+            saveCalls += 1;
+            projectRecord.segments = next.segments;
+            projectRecord.revision += 1;
+            return { project: structuredClone(projectRecord), isCreated: false };
+          },
+        },
+        assetRepository: {
+          async uploadAsset({ fileName }) { uploadCalls += 1; return { asset: { id: `00000000-0000-4000-8000-${String(uploadCalls).padStart(12, '0')}`, fileName } }; },
+        },
+        voiceLibrary: { loadSaved: () => ({ entries: [] }) },
+        voiceAnchors: { loadAll: async () => ({}) },
+        synthesizeSpeech: {
+          async synthesizeSegment() {
+            return { recording: { id: 'take-stale', blob: wav, seed: 1, audioDurationSeconds: 0.5 } };
+          },
+        },
+        logger: { debug() {}, info() {}, warn() {}, error() {} },
+      };
+
+      function Harness() {
+        useProductionJobs({ workerSessionId: 'tab-stale', autoRecover: false });
+        return null;
+      }
+      const root = createRoot(dom.container);
+      try {
+        await act(async () => { root.render(React.createElement(StudioProvider, { services }, React.createElement(Harness))); });
+        for (let i = 0; i < 150; i += 1) {
+          await act(async () => { await new Promise(r => setTimeout(r, 10)); });
+          if (jobRepo.map.get(JOB_ID_1)?.status === JOB_STATUS.FAILED) break;
+        }
+        const finalJob = jobRepo.map.get(JOB_ID_1);
+        assert.equal(finalJob.status, JOB_STATUS.FAILED);
+        assert.equal(finalJob.error.code, 'SOURCE_TEXT_CHANGED');
+        assert.equal(saveCalls, 0, 'A stale take must never be written into the project');
+        assert.equal(uploadCalls, 0, 'The stale result must be rejected before asset upload');
+        assert.equal(projectRecord.segments[0].text, 'Edited by user', 'The newer user text must be preserved');
+      } finally {
+        await act(async () => { root.unmount(); });
+      }
+    });
+  } finally {
+    dom.restore();
+  }
+});
+
+test('Mounted useProductionJobs: a delayed translation cannot overwrite a translation edited while it ran', async () => {
+  const dom = createMountedDomShim();
+  try {
+    await withViteSsr(async vite => {
+      const { act } = await import('react');
+      const { createRoot } = await import('react-dom/client');
+      const { StudioProvider } = await vite.ssrLoadModule('/src/presentation/StudioContext.jsx');
+      const { useProductionJobs } = await vite.ssrLoadModule('/src/presentation/hooks/useProductionJobs.js');
+
+      let saveCalls = 0;
+      let release;
+      let started = false;
+      const gate = new Promise(resolve => { release = resolve; });
+      const baseSegment = { id: 'cue-1', start: 0, end: 2, text: 'Hello', translatedText: 'សួស្តី' };
+      const projectRecord = {
+        id: PROJ_ID,
+        type: 'subtitle',
+        kind: 'subtitle',
+        title: 'Translation Project',
+        revision: 3,
+        targetLanguage: 'km',
+        sourceAssetId: ASSET_ID_1,
+        segments: [structuredClone(baseSegment)],
+        payload: { segments: [structuredClone(baseSegment)] },
+      };
+      const jobRepo = createInMemoryJobRepo([createProductionJob({
+        id: JOB_ID_1,
+        type: 'subtitle_translate',
+        projectId: PROJ_ID,
+        projectTitle: 'Translation Project',
+        title: 'Translate Batch',
+        status: JOB_STATUS.QUEUED,
+        items: [{ itemId: 'cue-1', segmentId: 'cue-1', label: 'Cue 1', metadata: { segment: structuredClone(baseSegment) } }],
+        metadata: { sourceLanguage: 'en', targetLanguage: 'km' },
+      })]);
+      const services = {
+        jobRepository: jobRepo,
+        projectRepository: {
+          async getProject(id) { return id === PROJ_ID ? structuredClone(projectRecord) : null; },
+          async saveProject(next) {
+            saveCalls += 1;
+            projectRecord.segments = next.segments;
+            projectRecord.payload = next.payload;
+            projectRecord.revision += 1;
+            return { project: structuredClone(projectRecord), isCreated: false };
+          },
+        },
+        mediaSubtitleGateway: {
+          async translateSegments() {
+            started = true;
+            await gate;
+            return { segments: [{ translatedText: 'សួស្តី ថ្មី' }] };
+          },
+        },
+        voiceLibrary: { loadSaved: () => ({ entries: [] }) },
+        voiceAnchors: { loadAll: async () => ({}) },
+        logger: { debug() {}, info() {}, warn() {}, error() {} },
+      };
+
+      function Harness() {
+        useProductionJobs({ workerSessionId: 'tab-translate', autoRecover: false });
+        return null;
+      }
+      const root = createRoot(dom.container);
+      try {
+        await act(async () => { root.render(React.createElement(StudioProvider, { services }, React.createElement(Harness))); });
+        for (let i = 0; i < 100 && !started; i += 1) {
+          await act(async () => { await new Promise(r => setTimeout(r, 10)); });
+        }
+        assert.equal(started, true, 'Translation must have started');
+        projectRecord.segments = [{ ...projectRecord.segments[0], translatedText: 'Manual review' }];
+        projectRecord.payload = { ...projectRecord.payload, segments: projectRecord.segments };
+        projectRecord.revision += 1;
+        await act(async () => { release(); await new Promise(r => setTimeout(r, 0)); });
+        for (let i = 0; i < 150; i += 1) {
+          await act(async () => { await new Promise(r => setTimeout(r, 10)); });
+          if (jobRepo.map.get(JOB_ID_1)?.status === JOB_STATUS.FAILED) break;
+        }
+        const finalJob = jobRepo.map.get(JOB_ID_1);
+        assert.equal(finalJob.status, JOB_STATUS.FAILED);
+        assert.equal(finalJob.error.code, 'TRANSLATION_CHANGED');
+        assert.equal(saveCalls, 0, 'A stale translation must never be saved');
+        assert.equal(projectRecord.segments[0].translatedText, 'Manual review', 'The edited translation must be preserved');
+      } finally {
+        await act(async () => { root.unmount(); });
+      }
+    });
+  } finally {
+    dom.restore();
+  }
+});
+
+test('Mounted useProductionJobs: a delayed subtitle take is rejected when the speaker voice changed during synthesis', async () => {
+  const dom = createMountedDomShim();
+  try {
+    await withViteSsr(async vite => {
+      const { act } = await import('react');
+      const { createRoot } = await import('react-dom/client');
+      const { StudioProvider } = await vite.ssrLoadModule('/src/presentation/StudioContext.jsx');
+      const { useProductionJobs } = await vite.ssrLoadModule('/src/presentation/hooks/useProductionJobs.js');
+
+      const wav = makeSilentWavBlob();
+      let saveCalls = 0;
+      let uploadCalls = 0;
+      let release;
+      let started = false;
+      const gate = new Promise(resolve => { release = resolve; });
+      const projectRecord = {
+        id: PROJ_ID,
+        type: 'subtitle',
+        kind: 'subtitle',
+        title: 'Voice Project',
+        revision: 5,
+        segments: [{ id: 'cue-1', start: 0, end: 2, text: 'Hello', translatedText: 'សួស្តី', speakerId: 'spk1', takes: [] }],
+        settings: { subtitleOptions: { speakerVoiceMap: { spk1: 'char-nisa' } } },
+        payload: { segments: [], subtitleOptions: { speakerVoiceMap: { spk1: 'char-nisa' } } },
+      };
+      const jobRepo = createInMemoryJobRepo([createProductionJob({
+        id: JOB_ID_1,
+        type: 'subtitle_voiceover',
+        projectId: PROJ_ID,
+        projectTitle: 'Voice Project',
+        title: 'Voice Batch',
+        status: JOB_STATUS.QUEUED,
+        items: [{
+          itemId: 'cue-1', segmentId: 'cue-1', label: 'Cue 1',
+          metadata: { text: 'សួស្តី', sourceText: 'Hello', voiceId: 'char-nisa' },
+        }],
+        metadata: { voiceId: 'char-nisa', speechLanguage: 'km' },
+      })]);
+      const services = {
+        jobRepository: jobRepo,
+        projectRepository: {
+          async getProject(id) { return id === PROJ_ID ? structuredClone(projectRecord) : null; },
+          async saveProject(next) {
+            saveCalls += 1;
+            projectRecord.segments = next.segments;
+            projectRecord.revision += 1;
+            return { project: structuredClone(projectRecord), isCreated: false };
+          },
+        },
+        assetRepository: {
+          async uploadAsset({ fileName }) { uploadCalls += 1; return { asset: { id: `00000000-0000-4000-8000-${String(uploadCalls).padStart(12, '0')}`, fileName } }; },
+        },
+        synthesizeSpeech: {
+          async execute() {
+            started = true;
+            await gate;
+            return { recording: { id: 'take-voice', blob: wav, seed: 4, audioDurationSeconds: 0.5 } };
+          },
+        },
+        voiceLibrary: { loadSaved: () => ({ entries: [] }) },
+        voiceAnchors: { loadAll: async () => ({}) },
+        logger: { debug() {}, info() {}, warn() {}, error() {} },
+      };
+
+      function Harness() {
+        useProductionJobs({ workerSessionId: 'tab-voice', autoRecover: false });
+        return null;
+      }
+      const root = createRoot(dom.container);
+      try {
+        await act(async () => { root.render(React.createElement(StudioProvider, { services }, React.createElement(Harness))); });
+        for (let i = 0; i < 100 && !started; i += 1) {
+          await act(async () => { await new Promise(r => setTimeout(r, 10)); });
+        }
+        assert.equal(started, true, 'Subtitle synthesis must have started');
+        projectRecord.settings = { subtitleOptions: { speakerVoiceMap: { spk1: 'char-malis' } } };
+        projectRecord.payload = { ...projectRecord.payload, subtitleOptions: { speakerVoiceMap: { spk1: 'char-malis' } } };
+        projectRecord.revision += 1;
+        await act(async () => { release(); await new Promise(r => setTimeout(r, 0)); });
+        for (let i = 0; i < 150; i += 1) {
+          await act(async () => { await new Promise(r => setTimeout(r, 10)); });
+          if (jobRepo.map.get(JOB_ID_1)?.status === JOB_STATUS.FAILED) break;
+        }
+        const finalJob = jobRepo.map.get(JOB_ID_1);
+        assert.equal(finalJob.status, JOB_STATUS.FAILED);
+        assert.equal(finalJob.error.code, 'VOICE_CHANGED');
+        assert.equal(uploadCalls, 0, 'The stale take must be rejected before upload');
+        assert.equal(saveCalls, 0, 'The stale take must never be attached');
+        assert.deepEqual(projectRecord.segments[0].takes, [], 'No generated take may be added after the voice change');
+      } finally {
+        await act(async () => { root.unmount(); });
+      }
+    });
+  } finally {
+    dom.restore();
+  }
+});
+
+test('Mounted useProductionJobs: extraction cannot replace cues reviewed after the job was queued', async () => {
+  const dom = createMountedDomShim();
+  try {
+    await withViteSsr(async vite => {
+      const { act } = await import('react');
+      const { createRoot } = await import('react-dom/client');
+      const { StudioProvider } = await vite.ssrLoadModule('/src/presentation/StudioContext.jsx');
+      const { useProductionJobs } = await vite.ssrLoadModule('/src/presentation/hooks/useProductionJobs.js');
+
+      let saveCalls = 0;
+      let release;
+      let started = false;
+      const gate = new Promise(resolve => { release = resolve; });
+      const originalSegments = [{ id: 'cue-1', start: 0, end: 1, text: 'Reviewed line' }];
+      const projectRecord = {
+        id: PROJ_ID,
+        type: 'subtitle',
+        kind: 'subtitle',
+        title: 'Extract Project',
+        revision: 2,
+        sourceAssetId: ASSET_ID_1,
+        segments: structuredClone(originalSegments),
+        payload: { segments: structuredClone(originalSegments) },
+      };
+      const jobRepo = createInMemoryJobRepo([createProductionJob({
+        id: JOB_ID_1,
+        type: 'subtitle_extract',
+        projectId: PROJ_ID,
+        projectTitle: 'Extract Project',
+        title: 'Extract Batch',
+        status: JOB_STATUS.QUEUED,
+        items: [{ itemId: 'extract-1', label: 'Extract' }],
+        metadata: { sourceAssetId: ASSET_ID_1, baseTranscriptSignature: buildTranscriptSignature(originalSegments) },
+      })]);
+      const services = {
+        jobRepository: jobRepo,
+        projectRepository: {
+          async getProject(id) { return id === PROJ_ID ? structuredClone(projectRecord) : null; },
+          async saveProject(next) {
+            saveCalls += 1;
+            projectRecord.segments = next.segments;
+            projectRecord.payload = next.payload;
+            projectRecord.revision += 1;
+            return { project: structuredClone(projectRecord), isCreated: false };
+          },
+        },
+        assetRepository: {
+          async getAssetBinary() { return { bytes: new Uint8Array([0, 0, 0, 24]), mimeType: 'video/mp4' }; },
+        },
+        mediaSubtitleGateway: {
+          async transcribeVideo() {
+            started = true;
+            await gate;
+            return { language: 'en', segments: [{ id: 'new-1', start: 0, end: 1, text: 'Machine line' }] };
+          },
+        },
+        voiceLibrary: { loadSaved: () => ({ entries: [] }) },
+        voiceAnchors: { loadAll: async () => ({}) },
+        logger: { debug() {}, info() {}, warn() {}, error() {} },
+      };
+
+      function Harness() {
+        useProductionJobs({ workerSessionId: 'tab-extract', autoRecover: false });
+        return null;
+      }
+      const root = createRoot(dom.container);
+      try {
+        await act(async () => { root.render(React.createElement(StudioProvider, { services }, React.createElement(Harness))); });
+        for (let i = 0; i < 100 && !started; i += 1) {
+          await act(async () => { await new Promise(r => setTimeout(r, 10)); });
+        }
+        assert.equal(started, true, 'Transcription must have started');
+        projectRecord.segments = [{ ...projectRecord.segments[0], text: 'Reviewed line, corrected' }];
+        projectRecord.payload = { ...projectRecord.payload, segments: projectRecord.segments };
+        projectRecord.revision += 1;
+        await act(async () => { release(); await new Promise(r => setTimeout(r, 0)); });
+        for (let i = 0; i < 150; i += 1) {
+          await act(async () => { await new Promise(r => setTimeout(r, 10)); });
+          if (jobRepo.map.get(JOB_ID_1)?.status === JOB_STATUS.FAILED) break;
+        }
+        const finalJob = jobRepo.map.get(JOB_ID_1);
+        assert.equal(finalJob.status, JOB_STATUS.FAILED);
+        assert.equal(finalJob.error.code, 'TRANSCRIPT_CHANGED');
+        assert.equal(saveCalls, 0, 'Extraction must not overwrite reviewed cues');
+        assert.equal(projectRecord.segments[0].text, 'Reviewed line, corrected');
+      } finally {
+        await act(async () => { root.unmount(); });
+      }
+    });
+  } finally {
+    dom.restore();
+  }
+});
+
+test('Mounted useProductionJobs: cancelling a burn job during media work records no upload or export history', async () => {
+  const dom = createMountedDomShim();
+  try {
+    await withViteSsr(async vite => {
+      const { act } = await import('react');
+      const { createRoot } = await import('react-dom/client');
+      const { StudioProvider } = await vite.ssrLoadModule('/src/presentation/StudioContext.jsx');
+      const { useProductionJobs } = await vite.ssrLoadModule('/src/presentation/hooks/useProductionJobs.js');
+
+      let saveCalls = 0;
+      let uploadCalls = 0;
+      let release;
+      let started = false;
+      const gate = new Promise(resolve => { release = resolve; });
+      const projectRecord = {
+        id: PROJ_ID,
+        type: 'subtitle',
+        kind: 'subtitle',
+        title: 'Burn Project',
+        revision: 1,
+        segments: [],
+        exportHistory: [],
+        payload: { segments: [], exportHistory: [] },
+      };
+      const jobRepo = createInMemoryJobRepo([createProductionJob({
+        id: JOB_ID_1,
+        type: 'video_burn',
+        projectId: PROJ_ID,
+        projectTitle: 'Burn Project',
+        title: 'Burn Batch',
+        status: JOB_STATUS.QUEUED,
+        items: [{ itemId: 'burn-1', label: 'Burn' }],
+        metadata: { mediaJobId: 'live-media-id', segments: [], subtitleLanguage: 'en', outputFileName: 'subtitled.mp4' },
+      })]);
+      const services = {
+        jobRepository: jobRepo,
+        projectRepository: {
+          async getProject(id) { return id === PROJ_ID ? structuredClone(projectRecord) : null; },
+          async saveProject(next) {
+            saveCalls += 1;
+            projectRecord.exportHistory = next.exportHistory;
+            projectRecord.revision += 1;
+            return { project: structuredClone(projectRecord), isCreated: false };
+          },
+        },
+        assetRepository: {
+          async uploadAsset({ fileName }) { uploadCalls += 1; return { asset: { id: `00000000-0000-4000-8000-${String(uploadCalls).padStart(12, '0')}`, fileName } }; },
+        },
+        mediaSubtitleGateway: {
+          async burnSubtitles() {
+            started = true;
+            await gate;
+            return new Blob([new Uint8Array([0, 0, 0, 24])], { type: 'video/mp4' });
+          },
+        },
+        voiceLibrary: { loadSaved: () => ({ entries: [] }) },
+        voiceAnchors: { loadAll: async () => ({}) },
+        logger: { debug() {}, info() {}, warn() {}, error() {} },
+      };
+
+      function Harness() {
+        const controller = useProductionJobs({ workerSessionId: 'tab-burn', autoRecover: false });
+        return React.createElement('button', {
+          id: 'cancel-job',
+          onClick: () => { void controller.cancelJob(JOB_ID_1); },
+        }, 'Cancel');
+      }
+      const root = createRoot(dom.container);
+      try {
+        await act(async () => { root.render(React.createElement(StudioProvider, { services }, React.createElement(Harness))); });
+        for (let i = 0; i < 100 && !started; i += 1) {
+          await act(async () => { await new Promise(r => setTimeout(r, 10)); });
+        }
+        assert.equal(started, true, 'Burn-in must have started');
+        await act(async () => { await jobRepo.cancelJob(JOB_ID_1); });
+        await act(async () => { release(); await new Promise(r => setTimeout(r, 0)); });
+        for (let i = 0; i < 150; i += 1) {
+          await act(async () => { await new Promise(r => setTimeout(r, 10)); });
+          if (jobRepo.map.get(JOB_ID_1)?.status === JOB_STATUS.CANCELLED) break;
+        }
+        const finalJob = jobRepo.map.get(JOB_ID_1);
+        assert.equal(finalJob.status, JOB_STATUS.CANCELLED);
+        assert.equal(uploadCalls, 0, 'A cancelled burn must not upload an artifact');
+        assert.equal(saveCalls, 0, 'A cancelled burn must not record export history');
+        assert.deepEqual(projectRecord.exportHistory, []);
+      } finally {
+        await act(async () => { root.unmount(); });
+      }
+    });
+  } finally {
+    dom.restore();
+  }
+});
+
+test('Mounted useProductionJobs: a deleted project rejects a delayed TTS commit and keeps the artifact unattached', async () => {
+  const dom = createMountedDomShim();
+  try {
+    await withViteSsr(async vite => {
+      const { act } = await import('react');
+      const { createRoot } = await import('react-dom/client');
+      const { StudioProvider } = await vite.ssrLoadModule('/src/presentation/StudioContext.jsx');
+      const { useProductionJobs } = await vite.ssrLoadModule('/src/presentation/hooks/useProductionJobs.js');
+
+      const wav = makeSilentWavBlob();
+      let projectDeleted = false;
+      let saveCalls = 0;
+      let uploadCalls = 0;
+      const job = createProductionJob({
+        id: JOB_ID_1,
+        type: 'tts_batch',
+        projectId: PROJ_ID,
+        projectTitle: 'Deleted Project',
+        title: 'Late TTS Into Deleted Project',
+        status: JOB_STATUS.QUEUED,
+        items: [{ itemId: 'seg-1', segmentId: 'seg-1', label: 'Seg 1', metadata: { text: 'Original text', voiceId: 'char-nisa' } }],
+      });
+      const jobRepo = createInMemoryJobRepo([job]);
+      const services = {
+        jobRepository: jobRepo,
+        projectRepository: {
+          async getProject() { return projectDeleted ? null : { id: PROJ_ID, type: 'tts', kind: 'tts', title: 'Deleted Project', revision: 2, segments: [{ id: 'seg-1', text: 'Original text', voiceId: 'char-nisa', takes: [] }], payload: { segments: [] } }; },
+          async saveProject() { saveCalls += 1; return null; },
+        },
+        assetRepository: {
+          async uploadAsset({ fileName }) { uploadCalls += 1; return { asset: { id: '00000000-0000-4000-8000-000000000001', fileName } }; },
+        },
+        voiceLibrary: { loadSaved: () => ({ entries: [] }) },
+        voiceAnchors: { loadAll: async () => ({}) },
+        synthesizeSpeech: {
+          async synthesizeSegment() {
+            projectDeleted = true;
+            return { recording: { id: 'take-orphan', blob: wav, seed: 1, audioDurationSeconds: 0.5 } };
+          },
+        },
+        logger: { debug() {}, info() {}, warn() {}, error() {} },
+      };
+
+      function Harness() {
+        useProductionJobs({ workerSessionId: 'tab-deleted', autoRecover: false });
+        return null;
+      }
+      const root = createRoot(dom.container);
+      try {
+        await act(async () => { root.render(React.createElement(StudioProvider, { services }, React.createElement(Harness))); });
+        for (let i = 0; i < 150; i += 1) {
+          await act(async () => { await new Promise(r => setTimeout(r, 10)); });
+          if (jobRepo.map.get(JOB_ID_1)?.status === JOB_STATUS.FAILED) break;
+        }
+        const finalJob = jobRepo.map.get(JOB_ID_1);
+        assert.equal(finalJob.status, JOB_STATUS.FAILED);
+        assert.equal(finalJob.error.code, 'PROJECT_MISSING');
+        assert.equal(saveCalls, 0, 'A deleted project must never be resurrected by a late worker');
+        assert.equal(uploadCalls, 0, 'The orphan result must be rejected before asset upload');
+      } finally {
+        await act(async () => { root.unmount(); });
+      }
+    });
+  } finally {
+    dom.restore();
+  }
+});
+
+function createJobsController(overrides = {}) {
+  const jobs = overrides.jobs || [];
+  return {
+    jobs,
+    filteredJobs: jobs,
+    summary: { total: jobs.length, active: 0, queued: 0, running: 0, interrupted: 0, failed: 0, completed: 0, cancelled: 0 },
+    loading: false,
+    busy: false,
+    error: null,
+    filterStatus: 'all',
+    hasClearableHistory: jobs.some(job => ['completed', 'cancelled', 'failed'].includes(job.status)),
+    interruptedCount: 0,
+    retryableInterruptedCount: 0,
+    setError() {},
+    setFilterStatus() {},
+    refreshJobs: async () => {},
+    clearHistory: async () => 0,
+    retryAllInterrupted: async () => {},
+    cancelJob: async () => true,
+    retryJob: async () => true,
+    deleteJob: async () => true,
+    ...overrides,
+  };
+}
+
+test('BatchJobsWorkspace renders truthful counts, item statuses, links and errors from the controller', async () => {
+  const dom = createMountedDomShim();
+  try {
+    await withViteSsr(async vite => {
+      const { act } = await import('react');
+      const { createRoot } = await import('react-dom/client');
+      const { BatchJobsWorkspace } = await vite.ssrLoadModule('/src/presentation/components/BatchJobsWorkspace.jsx');
+
+      const runningJob = {
+        id: JOB_ID_1,
+        type: 'tts_batch',
+        title: 'Running Khmer Batch',
+        projectId: PROJ_ID,
+        projectTitle: 'Khmer Project',
+        status: JOB_STATUS.RUNNING,
+        createdAt: '2026-12-08T09:00:00.000Z',
+        startedAt: '2026-12-08T09:00:01.000Z',
+        attempt: 2,
+        retryCount: 0,
+        maxRetries: 3,
+        progress: { completed: 1, total: 2, percent: 50, failed: 0, skipped: 0, pending: 0, running: 1, currentItemLabel: 'Cue 2' },
+        items: [
+          { itemId: 'i1', label: 'Cue 1', status: 'completed', outputAssetId: ASSET_ID_1, error: null },
+          { itemId: 'i2', label: 'Cue 2', status: 'running', error: null },
+        ],
+        artifacts: [{ id: 'art-1', itemId: 'i1', assetId: ASSET_ID_1, fileName: 'cue-1.wav', kind: 'audio' }],
+      };
+      const failedJob = {
+        id: JOB_ID_2,
+        type: 'subtitle_voiceover',
+        title: 'Failed Voice Batch',
+        projectId: PROJ_ID,
+        projectTitle: 'Khmer Project',
+        status: JOB_STATUS.FAILED,
+        createdAt: '2026-12-08T08:00:00.000Z',
+        error: { code: 'VOICE_CHANGED', message: 'The segment voice changed after this job was queued.' },
+        progress: { completed: 0, total: 1, percent: 0, failed: 1, skipped: 0, pending: 0, running: 0 },
+        items: [{
+          itemId: 'i3', label: 'Cue 3', status: 'failed',
+          error: { code: 'VOICE_CHANGED', message: 'Generated audio was kept but not attached.' },
+        }],
+        artifacts: [],
+      };
+      const completedJob = {
+        id: '55555555-5555-4555-8555-555555555555',
+        type: 'video_burn',
+        title: 'Completed Export',
+        status: JOB_STATUS.COMPLETED,
+        createdAt: '2026-12-08T07:00:00.000Z',
+        progress: { completed: 1, total: 1, percent: 100, failed: 0, skipped: 0, pending: 0, running: 0 },
+        items: [{ itemId: 'i4', label: 'Final video', status: 'completed' }],
+        artifacts: [{ id: 'art-2', itemId: 'i4', fileName: 'final.mp4', kind: 'video' }],
+      };
+      const jobs = [runningJob, failedJob, completedJob];
+      const controller = createJobsController({
+        jobs,
+        summary: { total: 3, active: 1, queued: 0, running: 1, interrupted: 0, failed: 1, completed: 1, cancelled: 0 },
+      });
+      const container = document.createElement('div');
+      document.body.appendChild(container);
+      const root = createRoot(container);
+
+      try {
+        await act(async () => {
+          root.render(React.createElement(BatchJobsWorkspace, { controller }));
+        });
+
+        const cards = container.querySelectorAll('.job-card');
+        const cardFor = id => cards.find(card => card.getAttribute('data-job-id') === id);
+        const rowWithStatus = (card, status) => card.querySelectorAll('.job-item-row')
+          .find(row => String(row.className || '').split(/\s+/).includes(`status-${status}`));
+
+        assert.match(container.querySelector('#jobs-summary-subtitle').textContent, /1 running/);
+        assert.match(container.querySelector('#jobs-summary-subtitle').textContent, /1 failed/);
+        assert.match(container.querySelector('#filter-job-all').textContent, /3/);
+        assert.match(container.querySelector('#filter-job-active').textContent, /1/);
+        assert.equal(container.querySelector('#job-status-' + JOB_ID_1).textContent, 'Running');
+        assert.equal(container.querySelector('#job-status-' + JOB_ID_2).textContent, 'Failed');
+
+        const runningCard = cardFor(JOB_ID_1);
+        assert.ok(runningCard);
+        assert.match(runningCard.querySelector('.job-progress-meta').textContent, /1 of 2 items processed \(50%\)/);
+        assert.match(runningCard.querySelector('.job-progress-meta').textContent, /1 in progress/);
+        await act(async () => { runningCard.querySelector('.job-items-toggle').click(); });
+        assert.match(runningCard.querySelector('.job-items-toggle').textContent, /1 completed/);
+        assert.equal(rowWithStatus(runningCard, 'completed').querySelector('.status-pill').textContent, 'Completed');
+        assert.equal(rowWithStatus(runningCard, 'running').querySelector('.status-pill').textContent, 'In progress');
+        const download = runningCard.querySelector('.job-item-artifact');
+        assert.ok(download);
+        assert.equal(download.getAttribute('href'), `/api/v1/assets/${ASSET_ID_1}/download`);
+
+        const failedCard = cardFor(JOB_ID_2);
+        assert.match(failedCard.textContent, /voice changed/);
+        await act(async () => { failedCard.querySelector('.job-items-toggle').click(); });
+        assert.equal(rowWithStatus(failedCard, 'failed').querySelector('.status-pill').textContent, 'Failed');
+        assert.match(failedCard.querySelector('.job-item-error').textContent, /not attached/);
+        assert.match(failedCard.querySelector('.job-item-error').textContent, /VOICE_CHANGED/);
+        assert.match(failedCard.querySelector('.job-error-details').textContent, /VOICE_CHANGED/);
+
+        const completedCard = cards.find(card => String(card.className || '').split(/\s+/).includes('status-completed'));
+        assert.ok(completedCard);
+        assert.match(completedCard.textContent, /File unavailable/);
+        await act(async () => { completedCard.querySelector('.job-items-toggle').click(); });
+        assert.match(completedCard.textContent, /No downloadable file recorded/);
+      } finally {
+        await act(async () => { root.unmount(); });
+      }
+    });
+  } finally {
+    dom.restore();
+  }
+});
+
+test('BatchJobsWorkspace requires explicit scoped confirmation before clearing finished history', async () => {
+  const dom = createMountedDomShim();
+  try {
+    await withViteSsr(async vite => {
+      const { act } = await import('react');
+      const { createRoot } = await import('react-dom/client');
+      const { BatchJobsWorkspace } = await vite.ssrLoadModule('/src/presentation/components/BatchJobsWorkspace.jsx');
+
+      const jobs = [
+        { id: JOB_ID_1, type: 'tts_batch', title: 'Finished', status: JOB_STATUS.COMPLETED, items: [], artifacts: [] },
+        { id: JOB_ID_2, type: 'tts_batch', title: 'Running', status: JOB_STATUS.RUNNING, items: [], artifacts: [] },
+        { id: '33333333-3333-4333-8333-333333333333', type: 'tts_batch', title: 'Interrupted', status: JOB_STATUS.INTERRUPTED, items: [], artifacts: [] },
+      ];
+      let clearCalls = 0;
+      const controller = createJobsController({
+        jobs,
+        summary: { total: 3, active: 1, queued: 0, running: 1, interrupted: 1, failed: 0, completed: 1, cancelled: 0 },
+        interruptedCount: 1,
+        retryableInterruptedCount: 1,
+        clearHistory: async () => { clearCalls += 1; return 1; },
+      });
+      const container = document.createElement('div');
+      document.body.appendChild(container);
+      const root = createRoot(container);
+
+      try {
+        await act(async () => { root.render(React.createElement(BatchJobsWorkspace, { controller })); });
+        await act(async () => { container.querySelector('#clear-job-history-btn').click(); });
+        const dialog = container.querySelector('#clear-job-history-modal');
+        assert.equal(dialog.hasAttribute('open'), true);
+        assert.match(dialog.textContent, /1 finished job record/);
+        assert.match(dialog.textContent, /Active and interrupted jobs stay/);
+        assert.match(dialog.textContent, /preserved output files are not deleted/);
+
+        await act(async () => { dialog.querySelector('#clear-job-history-cancel-btn').click(); });
+        assert.equal(clearCalls, 0);
+        assert.equal(dialog.hasAttribute('open'), false);
+
+        await act(async () => { container.querySelector('#clear-job-history-btn').click(); });
+        await act(async () => {
+          container.querySelector('#clear-job-history-confirm-btn').click();
+          await new Promise(resolve => setTimeout(resolve, 0));
+        });
+        assert.equal(clearCalls, 1);
+        assert.equal(container.querySelector('#clear-job-history-modal').hasAttribute('open'), false);
+      } finally {
+        await act(async () => { root.unmount(); });
+      }
+    });
+  } finally {
+    dom.restore();
+  }
+});
+
+test('BatchJobsWorkspace marks a missing linked project visibly and keeps the job record available', async () => {
+  const dom = createMountedDomShim();
+  try {
+    await withViteSsr(async vite => {
+      const { act } = await import('react');
+      const { createRoot } = await import('react-dom/client');
+      const { BatchJobsWorkspace } = await vite.ssrLoadModule('/src/presentation/components/BatchJobsWorkspace.jsx');
+
+      const job = {
+        id: JOB_ID_1,
+        type: 'tts_batch',
+        title: 'Orphaned But Preserved',
+        projectId: PROJ_ID,
+        projectTitle: 'Deleted Project',
+        status: JOB_STATUS.COMPLETED,
+        items: [],
+        artifacts: [{ id: 'art-1', fileName: 'kept.wav', assetId: ASSET_ID_1 }],
+      };
+      const controller = createJobsController({
+        jobs: [job],
+        summary: { total: 1, active: 0, queued: 0, running: 0, interrupted: 0, failed: 0, completed: 1, cancelled: 0 },
+      });
+      const opened = [];
+      let openResult = false;
+      const container = document.createElement('div');
+      document.body.appendChild(container);
+      const root = createRoot(container);
+
+      try {
+        await act(async () => {
+          root.render(React.createElement(BatchJobsWorkspace, {
+            controller,
+            onOpenProjectById: async id => { opened.push(id); return openResult; },
+          }));
+        });
+        const card = container.querySelectorAll('.job-card')
+          .find(item => item.getAttribute('data-job-id') === JOB_ID_1);
+        assert.ok(card);
+        const openButton = card.querySelectorAll('button').find(button => /Open project/.test(button.textContent));
+        assert.ok(openButton);
+        await act(async () => {
+          openButton.click();
+          await new Promise(resolve => setTimeout(resolve, 0));
+        });
+
+        assert.deepEqual(opened, [PROJ_ID]);
+        const notice = card.querySelector('.job-project-unavailable');
+        assert.ok(notice);
+        assert.match(notice.textContent, /project is unavailable or deleted/i);
+        assert.match(notice.textContent, /Restore the project from Projects/);
+        assert.ok(card.querySelector('.job-artifact-download'), 'Preserved outputs stay downloadable');
+
+        openResult = true;
+        await act(async () => {
+          openButton.click();
+          await new Promise(resolve => setTimeout(resolve, 0));
+        });
+        assert.equal(card.querySelector('.job-project-unavailable'), null);
+        assert.deepEqual(opened, [PROJ_ID, PROJ_ID]);
+      } finally {
+        await act(async () => { root.unmount(); });
+      }
+    });
+  } finally {
+    dom.restore();
+  }
+});
+
+test('Mounted useProductionJobs: an unrelated revision conflict re-reads authoritative state and retries the targeted take attach once', async () => {
+  const dom = createMountedDomShim();
+  try {
+    await withViteSsr(async vite => {
+      const { act } = await import('react');
+      const { createRoot } = await import('react-dom/client');
+      const { StudioProvider } = await vite.ssrLoadModule('/src/presentation/StudioContext.jsx');
+      const { useProductionJobs } = await vite.ssrLoadModule('/src/presentation/hooks/useProductionJobs.js');
+
+      const wav = makeSilentWavBlob();
+      let revision = 2;
+      const saveAttempts = [];
+      const projectRecord = {
+        id: PROJ_ID,
+        type: 'tts',
+        kind: 'tts',
+        title: 'Retry Project',
+        revision,
+        segments: [{ id: 'seg-1', text: 'Stable reviewed text', voiceId: 'char-nisa', takes: [], payload: {} }],
+        payload: { segments: [] },
+      };
+      const job = createProductionJob({
+        id: JOB_ID_1,
+        type: 'tts_batch',
+        projectId: PROJ_ID,
+        projectTitle: 'Retry Project',
+        title: 'Targeted Retry Batch',
+        status: JOB_STATUS.QUEUED,
+        items: [{ itemId: 'seg-1', segmentId: 'seg-1', label: 'Seg 1', metadata: { text: 'Stable reviewed text', voiceId: 'char-nisa' } }],
+      });
+      const jobRepo = createInMemoryJobRepo([job]);
+      const services = {
+        jobRepository: jobRepo,
+        projectRepository: {
+          async getProject() { return structuredClone(projectRecord); },
+          async saveProject(next, options = {}) {
+            saveAttempts.push(options.expectedRevision);
+            if (saveAttempts.length === 1) {
+              revision += 1;
+              projectRecord.revision = revision;
+              const conflict = new Error('Revision mismatch');
+              conflict.status = 409;
+              conflict.code = 'REVISION_CONFLICT';
+              throw conflict;
+            }
+            revision += 1;
+            projectRecord.segments = next.segments;
+            projectRecord.payload = next.payload;
+            projectRecord.revision = revision;
+            return { project: structuredClone(projectRecord), isCreated: false };
+          },
+        },
+        assetRepository: {
+          async uploadAsset({ fileName }) { return { asset: { id: ASSET_ID_1, fileName } }; },
+        },
+        voiceLibrary: { loadSaved: () => ({ entries: [] }) },
+        voiceAnchors: { loadAll: async () => ({}) },
+        synthesizeSpeech: {
+          async synthesizeSegment() { return { recording: { id: 'take-retry', blob: wav, seed: 5, audioDurationSeconds: 0.5 } }; },
+        },
+        logger: { debug() {}, info() {}, warn() {}, error() {} },
+      };
+
+      function Harness() {
+        useProductionJobs({ workerSessionId: 'tab-retry', autoRecover: false });
+        return null;
+      }
+      const root = createRoot(dom.container);
+      try {
+        await act(async () => { root.render(React.createElement(StudioProvider, { services }, React.createElement(Harness))); });
+        for (let i = 0; i < 150; i += 1) {
+          await act(async () => { await new Promise(r => setTimeout(r, 10)); });
+          if (jobRepo.map.get(JOB_ID_1)?.status === JOB_STATUS.COMPLETED) break;
+        }
+        const finalJob = jobRepo.map.get(JOB_ID_1);
+        assert.equal(finalJob.status, JOB_STATUS.COMPLETED);
+        assert.deepEqual(saveAttempts, [2, 3], 'The retry must re-read the authoritative revision instead of replaying the stale snapshot');
+        assert.equal(projectRecord.revision, 4);
+        assert.equal(projectRecord.segments[0].text, 'Stable reviewed text');
+        assert.equal(projectRecord.segments[0].takes.length, 1);
+        assert.equal(projectRecord.segments[0].takes[0].audioAssetId, ASSET_ID_1);
+      } finally {
+        await act(async () => { root.unmount(); });
+      }
+    });
+  } finally {
+    dom.restore();
+  }
 });

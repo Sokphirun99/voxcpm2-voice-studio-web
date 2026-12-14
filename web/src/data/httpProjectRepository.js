@@ -44,13 +44,34 @@ function buildProjectListQueryString(query = {}) {
   if (query.type) params.set('type', String(query.type));
   if (query.kind) params.set('kind', String(query.kind));
   if (query.status) params.set('status', String(query.status));
+  if (query.sort) params.set('sort', String(query.sort));
   if (query.search || query.q) params.set('search', String(query.search || query.q));
   if (query.includeDeleted) params.set('includeDeleted', 'true');
+  if (query.deletedOnly) params.set('deletedOnly', 'true');
   return { queryString: params.toString(), bounds, listOffset };
 }
 
+function compareProjectSummaries(left, right, sort = 'updated') {
+  if (sort === 'title') {
+    const comparison = String(left?.title || left?.name || '').localeCompare(
+      String(right?.title || right?.name || ''),
+      undefined,
+      { sensitivity: 'base' },
+    );
+    if (comparison !== 0) return comparison;
+  } else {
+    const comparison = String(right?.updatedAt || '').localeCompare(String(left?.updatedAt || ''));
+    if (comparison !== 0) return comparison;
+  }
+  return String(left?.id || '').localeCompare(String(right?.id || ''));
+}
+
 function matchesLocalProjectQuery(project, query = {}) {
-  if (project.deletedAt && !query?.includeDeleted) return false;
+  if (query.deletedOnly) {
+    if (!project.deletedAt) return false;
+  } else if (project.deletedAt && !query?.includeDeleted) {
+    return false;
+  }
   if (query.type && project.type !== query.type) return false;
   if (query.kind && project.kind !== query.kind) return false;
   if (query.status && project.status !== query.status) return false;
@@ -118,11 +139,26 @@ function resolveStorage(storage, logger) {
   }
 }
 
+const EPHEMERAL_PROJECT_FIELDS = Object.freeze([
+  'workerSessionId',
+  'claimedBy',
+  'claimedAt',
+  'jobId',
+  'lastHeartbeatAt',
+  'leaseExpiresAt',
+]);
+
+function stripEphemeralProjectFields(project) {
+  const copy = { ...project };
+  for (const field of EPHEMERAL_PROJECT_FIELDS) delete copy[field];
+  return copy;
+}
+
 function createLocalProjectCopy(existing, options) {
   const newId = generateFallbackId();
   const title = options?.title || options?.name || `Copy of ${existing.title || existing.name}`;
   return {
-    ...existing,
+    ...stripEphemeralProjectFields(existing),
     id: newId,
     title,
     name: title,
@@ -161,7 +197,7 @@ function mergeLocalList(items, storage, localCache, logger, query) {
   const localOnly = Object.values(readLocalProjectMap(storage, localCache, logger))
     .filter(project => project?.localOnly && !items.some(item => item.id === project.id) && matchesLocalProjectQuery(project, query))
     .map(toProjectSummary);
-  return [...items, ...localOnly].sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')));
+  return [...items, ...localOnly].sort((a, b) => compareProjectSummaries(a, b, query?.sort));
 }
 
 async function listProjectsFromRepo(ctx, query = {}) {
@@ -173,14 +209,32 @@ async function listProjectsFromRepo(ctx, query = {}) {
     const merged = mergeLocalList(items, ctx.storage, ctx.localCache, ctx.logger, query);
     const page = listOffset === 0 ? merged.slice(bounds.offset, bounds.offset + bounds.limit) : items;
     const total = (Number(meta.total) || items.length) + (merged.length - items.length);
-    return { items: page, total, limit: bounds.limit, offset: bounds.offset, hasMore: bounds.offset + page.length < total };
+    return {
+      items: page,
+      total,
+      limit: bounds.limit,
+      offset: bounds.offset,
+      hasMore: bounds.offset + page.length < total,
+      offline: false,
+      authoritative: true,
+    };
   } catch (error) {
     if (!(error instanceof StorageUnavailableError)) throw error;
     ctx.logger?.warn?.('httpProjectRepository.listProjects', error.message, { fallback: 'localStorage' });
     const map = readLocalProjectMap(ctx.storage, ctx.localCache, ctx.logger);
-    const items = Object.values(map).filter(p => matchesLocalProjectQuery(p, query)).sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')));
+    const items = Object.values(map)
+      .filter(p => matchesLocalProjectQuery(p, query))
+      .sort((a, b) => compareProjectSummaries(a, b, query?.sort));
     const page = items.slice(bounds.offset, bounds.offset + bounds.limit);
-    return { items: page, total: items.length, limit: bounds.limit, offset: bounds.offset, hasMore: bounds.offset + page.length < items.length };
+    return {
+      items: page,
+      total: items.length,
+      limit: bounds.limit,
+      offset: bounds.offset,
+      hasMore: bounds.offset + page.length < items.length,
+      offline: true,
+      authoritative: false,
+    };
   }
 }
 
@@ -392,7 +446,14 @@ function buildNormalizedProject(project, localMap, id) {
 
 function saveProjectOfflineFallback(ctx, normalized, isCreated) {
   const map = readLocalProjectMap(ctx.storage, ctx.localCache, ctx.logger);
-  const prevRev = map[normalized.id]?.revision;
+  const previous = map[normalized.id];
+  if (previous?.deletedAt) {
+    throw new ConflictError(`Project ${normalized.id} was deleted and must be restored before it can be saved.`, {
+      code: 'PROJECT_DELETED',
+      currentRevision: previous.revision,
+    });
+  }
+  const prevRev = previous?.revision;
   const revision = normalized.revision || (isCreated ? 1 : (Number(prevRev || 1) + 1));
   const saved = { ...normalized, id: normalized.id, revision, localOnly: true };
   map[normalized.id] = saved;

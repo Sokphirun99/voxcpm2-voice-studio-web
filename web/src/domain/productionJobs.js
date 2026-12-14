@@ -751,10 +751,11 @@ function buildCompletedItemRecord(current, spec, idx, nowIso) {
  * @returns {Readonly<object>} Updated job.
  */
 export function markJobItemCompleted(job, spec = {}) {
-  const { itemId, outputAssetId = null, takeId = null, durationSeconds = null, seed = null, artifact = null, nowIso = new Date().toISOString() } = spec;
+  const { itemId, outputAssetId = null, takeId = null, durationSeconds = null, seed = null, artifact = null, workerSessionId = null, nowIso = new Date().toISOString() } = spec;
   if (!IN_FLIGHT_JOB_STATUSES.has(job?.status)) {
     throw new ConflictError(`Cannot complete item while job status is '${job?.status}'.`, { code: 'INVALID_JOB_TRANSITION' });
   }
+  assertWorkerSessionOwner(job, workerSessionId, 'complete item on');
   const idx = assertItemExists(job.items, itemId);
   const current = job.items[idx];
   const resolvedAssetId = outputAssetId || artifact?.assetId || current.outputAssetId || null;
@@ -801,8 +802,9 @@ export function markJobItemFailed(job, { itemId, error, nowIso = new Date().toIS
  * @param {{ artifact?: object|null, artifacts?: Array<object>, nowIso?: string }} [options] - Completion options.
  * @returns {Readonly<object>} Completed job.
  */
-export function completeProductionJob(job, { artifact = null, artifacts = [], nowIso = new Date().toISOString() } = {}) {
+export function completeProductionJob(job, { artifact = null, artifacts = [], workerSessionId = null, nowIso = new Date().toISOString() } = {}) {
   assertTransition(job, JOB_STATUS.COMPLETED, 'complete');
+  assertWorkerSessionOwner(job, workerSessionId, 'complete');
   const blockedItem = job.items.find(item => item.status === 'failed' || item.status === 'interrupted' || item.status === 'cancelled');
   if (blockedItem) {
     throw new ConflictError(`Cannot complete job while items are in '${blockedItem.status}' status.`, {

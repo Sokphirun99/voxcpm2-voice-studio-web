@@ -1244,6 +1244,15 @@ function useTextToSpeechWorkspace({ shared, hidden, actionsRef, externalScript: 
         setProjectTitle('');
         setProjectRevision(1);
       },
+      applyProjectRename: snapshot => {
+        if (!snapshot?.id) return;
+        const currentId = projectIdRef.current || autosave.getProjectId?.() || '';
+        if (snapshot.id !== currentId) return;
+        const nextRevision = Number(snapshot.revision) > 0 ? Number(snapshot.revision) : autosave.revision;
+        autosave.resetProject(snapshot.id, nextRevision);
+        setProjectRevision(nextRevision);
+        setProjectTitle(snapshot.title || snapshot.name || '');
+      },
       autosave: autosaveWithConflictResolution,
     };
   }
