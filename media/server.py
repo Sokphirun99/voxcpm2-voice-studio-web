@@ -23,7 +23,7 @@ from pydantic import BaseModel, Field, ValidationError
 
 from asr import DEFAULT_KHMER_WHISPER_REPO, DEFAULT_WHISPER_REPO, LocalTranscriber
 from diarizer import LocalDiarizer, are_diarization_models_ready
-from jobs import InvalidMediaInputError, JobNotFoundError, MediaJobPaths, MediaJobStore
+from jobs import InvalidMediaInputError, JobNotFoundError, MediaJobPaths, MediaJobStore, resolve_video_extension
 from khmer_dictionary import get_lexicon_stats
 from khmer_verifier import (
     DEFAULT_KHMER_VERIFIER_REPO,
@@ -78,6 +78,12 @@ from video_io import (
     probe_video_dimensions,
     probe_wav_duration,
 )
+from voice_verifier import (
+    LocalVoiceVerifier,
+    VoiceVerificationError,
+    VoiceVerificationUnavailableError,
+    are_voice_verifier_models_ready,
+)
 
 SERVICE_NAME = "voxcpm-media-studio"
 DEFAULT_PORT = 8810
@@ -88,6 +94,7 @@ MAX_DUB_CLIP_BYTES = 25 * 1024 * 1024
 MAX_DUB_TOTAL_BYTES = 200 * 1024 * 1024
 MAX_DUB_METADATA_CHARS = 64 * 1024
 MAX_DUB_SUBTITLES_CHARS = 512 * 1024
+MAX_VOICE_VERIFY_BYTES = 25 * 1024 * 1024
 DUB_TIMESTAMP_TOLERANCE_SECONDS = 0.05
 MIN_WAV_BYTES = 44
 UPLOAD_CHUNK_BYTES = 1024 * 1024
@@ -281,6 +288,7 @@ class MediaServices:
     transcriber: Any
     diarizer: Any
     translator: Any
+    voice_verifier: Any = None
 
 
 def build_default_services(job_dir: Path = DEFAULT_JOB_DIR) -> MediaServices:
@@ -290,6 +298,7 @@ def build_default_services(job_dir: Path = DEFAULT_JOB_DIR) -> MediaServices:
         transcriber=LocalTranscriber(),
         diarizer=LocalDiarizer(),
         translator=LocalTranslator(),
+        voice_verifier=LocalVoiceVerifier(),
     )
 
 
@@ -463,15 +472,9 @@ def _run_audio_verifier(transcriber: Any, wav_path: Path, language: str) -> tupl
     return heard, DEFAULT_KHMER_VERIFIER_REPO if language == "km" else DEFAULT_WHISPER_REPO
 
 
-def _execute_verify_speech_pipeline(
-    services: MediaServices,
-    job: MediaJobPaths,
-    expected_text: str,
-    language: str,
-) -> dict[str, Any]:
-    """Extract 16 kHz mono WAV, run Whisper verification ASR, and score similarity against `expected_text`."""
-    extract_audio_16k_wav(job.source_video, job.audio_wav)
-    heard_text, used_model = _run_audio_verifier(services.transcriber, job.audio_wav, language)
+def _build_speech_check(transcriber: Any, wav_path: Path, expected_text: str, language: str) -> dict[str, Any]:
+    """Decode candidate speech via the verifier ASR and compare it against the expected script."""
+    heard_text, used_model = _run_audio_verifier(transcriber, wav_path, language)
     score = compare_khmer_speech_texts(expected_text, heard_text)
     return {
         "verdict": score.verdict,
@@ -483,6 +486,56 @@ def _execute_verify_speech_pipeline(
         "language": language,
         "missingTerms": list(score.missing_terms),
     }
+
+
+def _execute_verify_speech_pipeline(
+    services: MediaServices,
+    job: MediaJobPaths,
+    expected_text: str,
+    language: str,
+) -> dict[str, Any]:
+    """Extract 16 kHz mono WAV, run Whisper verification ASR, and score similarity against `expected_text`."""
+    extract_audio_16k_wav(job.source_video, job.audio_wav)
+    return _build_speech_check(services.transcriber, job.audio_wav, expected_text, language)
+
+
+def _execute_verify_voice_pipeline(
+    services: MediaServices,
+    job: MediaJobPaths,
+    reference_upload: Path,
+    candidate_upload: Path,
+    expected_text: str,
+    language: str,
+    check_words: bool,
+) -> dict[str, Any]:
+    """Extract both uploads to 16 kHz WAV, run optional word QA, and score the locked voice match."""
+    verifier = services.voice_verifier
+    if verifier is None:
+        raise VoiceVerificationUnavailableError("Voice verification is not available on this server.")
+    reference_wav = job.root / "reference_16k.wav"
+    candidate_wav = job.root / "candidate_16k.wav"
+    extract_audio_16k_wav(reference_upload, reference_wav)
+    extract_audio_16k_wav(candidate_upload, candidate_wav)
+    speech_check = (
+        _build_speech_check(services.transcriber, candidate_wav, expected_text, language)
+        if check_words and expected_text
+        else None
+    )
+    return verifier.verify_pair(
+        reference_wav,
+        candidate_wav,
+        expected_text=expected_text,
+        speech_check=speech_check,
+    ).to_dict()
+
+
+def _resolve_voice_upload_path(job: MediaJobPaths, upload: UploadFile, stem: str) -> Path:
+    """Resolve a validated upload destination inside the temporary voice verification job."""
+    try:
+        extension = resolve_video_extension(upload.filename or f"{stem}.wav")
+    except InvalidMediaInputError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return job.root / f"{stem}{extension}"
 
 
 def _build_silent_video_transcribe_result(job: MediaJobPaths, opts: TranscribeFormOptions) -> dict[str, Any]:
@@ -777,6 +830,7 @@ def create_app(services: MediaServices | None = None) -> FastAPI:
             "startedAt": started_at,
             "burnInSupported": check_burnin_support(),
             "diarizationReady": are_diarization_models_ready(),
+            "voiceVerificationReady": are_voice_verifier_models_ready(),
             "models": inspect_model_readiness(),
             "whisperModel": DEFAULT_WHISPER_REPO,
             "khmerWhisperModel": DEFAULT_KHMER_WHISPER_REPO,
@@ -837,6 +891,67 @@ def create_app(services: MediaServices | None = None) -> FastAPI:
         except Exception as exc:
             _log_json(logging.ERROR, req_id, "Unexpected speech verification error", {"error": str(exc)})
             raise HTTPException(status_code=500, detail="Speech verification failed unexpectedly.") from exc
+        finally:
+            if job is not None:
+                shutil.rmtree(job.root, ignore_errors=True)
+
+    @app.post("/verify-voice")
+    async def verify_voice(
+        request: Request,
+        reference_file: UploadFile = File(...),
+        candidate_file: UploadFile = File(...),
+        expected_text: str = Form(""),
+        language: str = Form("km"),
+        check_words: bool = Form(False),
+    ) -> dict[str, Any]:
+        req_id = getattr(request.state, "request_id", "-")
+        clean_expected = (expected_text or "").strip()
+        if len(clean_expected) > MAX_VERIFY_TEXT_CHARS:
+            raise HTTPException(status_code=400, detail=f"Expected script exceeds {MAX_VERIFY_TEXT_CHARS} characters.")
+        clean_lang = (language or "km").strip().lower() or "km"
+        job: MediaJobPaths | None = None
+        try:
+            if active_services.voice_verifier is None:
+                raise HTTPException(status_code=503, detail="Voice verification is not available on this server.")
+            job = _create_job_safe(active_services.job_store, reference_file.filename or "reference.wav")
+            reference_upload = _resolve_voice_upload_path(job, reference_file, "reference-upload")
+            candidate_upload = _resolve_voice_upload_path(job, candidate_file, "candidate-upload")
+            await _save_bounded_upload(
+                reference_file,
+                reference_upload,
+                max_bytes=MAX_VOICE_VERIFY_BYTES,
+                upload_label="Reference audio",
+            )
+            await _save_bounded_upload(
+                candidate_file,
+                candidate_upload,
+                max_bytes=MAX_VOICE_VERIFY_BYTES,
+                upload_label="Candidate audio",
+            )
+            return await asyncio.to_thread(
+                _execute_verify_voice_pipeline,
+                active_services,
+                job,
+                reference_upload,
+                candidate_upload,
+                clean_expected,
+                clean_lang,
+                bool(check_words),
+            )
+        except HTTPException:
+            raise
+        except VoiceVerificationUnavailableError as exc:
+            _log_json(logging.WARNING, req_id, "Voice verification model unavailable", {"error": str(exc)})
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        except MediaProcessingError as exc:
+            _log_json(logging.ERROR, req_id, "Media processing failed during voice verification", {"error": str(exc)})
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except VoiceVerificationError as exc:
+            _log_json(logging.WARNING, req_id, "Voice verification failed", {"error": str(exc)})
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except Exception as exc:
+            _log_json(logging.ERROR, req_id, "Unexpected voice verification error", {"error": str(exc)})
+            raise HTTPException(status_code=500, detail="Voice verification failed unexpectedly.") from exc
         finally:
             if job is not None:
                 shutil.rmtree(job.root, ignore_errors=True)

@@ -5,6 +5,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { formatTime, readPlaybackDuration, readPlaybackSeconds } from '../../domain/audioValidation.js';
 import { formatVerificationSummary } from '../../domain/speechVerification.js';
+import { formatVoiceMatchSummary } from '../../domain/voiceConsistency.js';
 import { useStudioServices } from '../StudioContext.jsx';
 import { useRecordingMedia } from '../hooks/useRecordingMedia.js';
 import { getSpeechProgressMessage, getSpeechStageDetails } from '../speechWorkflowPresentation.js';
@@ -546,6 +547,17 @@ export function AudioPlayer({
     <section className="playback" data-has-audio={media.url ? 'true' : 'false'} aria-labelledby="playback-title">
       <PlaybackInfo status={status} busyMeta={busyMeta} mode={mode}
         workflowRun={workflowRun} recording={recording} />
+      {recording?.voiceVerification && (() => {
+        const summary = formatVoiceMatchSummary(recording.voiceVerification);
+        return (
+          <div className={`voice-match-summary is-${summary.tone}`} role="status">
+            <span className={`voice-match-badge is-${summary.tone}`}>{summary.label}</span>
+            {recording.voiceVerification.verdict === 'fail' && (
+              <span className="voice-match-hint">Try locking a clearer 3–10 second sample or checking its transcript.</span>
+            )}
+          </div>
+        );
+      })()}
       <PlaybackControls media={media} recording={recording} activeCharacter={activeCharacter}
         activeAnchor={activeAnchor} verification={verification} onSeek={handleSeek}
         previewVolumePercent={previewVolumePercent} onPreviewVolumeChange={handlePreviewVolumeChange}

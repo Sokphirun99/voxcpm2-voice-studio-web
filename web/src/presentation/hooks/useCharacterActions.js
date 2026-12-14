@@ -9,15 +9,17 @@ import { useStudioServices } from '../StudioContext.jsx';
 
 /**
  * Resolves the seed passed to VoxCPM2 based on explicit input, locked character seed, anchor state, and reset history.
- * @param {{ rawSeed: string, character: object, hasAnchor: boolean, rerolledIds: Set<string>, lockedSeed?: number|string|null }} spec - Seed context.
+ * @param {{ rawSeed: string, character: object, hasAnchor: boolean, rerolledIds: Set<string>, lockedSeed?: number|string|null, anchorSeed?: number|string|null }} spec - Seed context.
  * @returns {string|number} Seed value or blank for automatic randomization.
  */
-export function resolveEffectiveSeed({ rawSeed, character, hasAnchor, rerolledIds, lockedSeed = null }) {
+export function resolveEffectiveSeed({ rawSeed, character, hasAnchor, rerolledIds, lockedSeed = null, anchorSeed = null }) {
   if (rawSeed !== '' && rawSeed !== null && rawSeed !== undefined) return rawSeed;
+  if (rerolledIds.has(character.id)) return '';
   if (lockedSeed !== null && lockedSeed !== undefined && lockedSeed !== '' && !rerolledIds.has(character.id)) {
     return lockedSeed;
   }
-  if (hasAnchor || rerolledIds.has(character.id)) return '';
+  if (anchorSeed !== null && anchorSeed !== undefined && anchorSeed !== '') return anchorSeed;
+  if (hasAnchor) return '';
   return character.defaultSeed ?? '';
 }
 
@@ -145,7 +147,10 @@ async function pinCurrentTakeForCharacter(recordingArg, ctx) {
     task: async () => {
       await anchorApi.pinCharacterAnchor({
         characterId: activeCharacter.id, label: activeCharacter.name, blob: sourceBlob,
-        source: 'generated', takeId: rec.id, promptText: rec.anchorTranscript || rec.transcript || '',
+        source: 'generated', takeId: rec.id,
+        promptText: (rec.anchorTranscript || rec.transcript || '').trim(),
+        exactClone: Boolean((rec.anchorTranscript || rec.transcript || '').trim()),
+        seed: rec.seed ?? null,
       });
       setCachedUploadEntry(uploadedRefsRef, activeCharacter.id, null);
       rerolledIdsRef.current.delete(activeCharacter.id);
@@ -221,8 +226,12 @@ async function deleteCharacterWithAnchor(id, ctx) {
     }
   } catch (error) {
     ctx.logger?.error?.('useCharacterActions.handleDeleteCharacter.referenceCheck', error, { id });
+    const detail = typeof error?.message === 'string'
+      ? error.message.split(/\r\n|\r|\n/, 1)[0]
+        .replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 160)
+      : '';
     reportStatus({
-      message: 'Could not verify whether a project uses this voice. Nothing was deleted; resolve project or recovery storage issues and try again.',
+      message: `Could not verify whether a project uses this voice. Nothing was deleted; ${detail || 'resolve project or recovery storage issues and try again.'}`,
       error: true,
     });
     return false;

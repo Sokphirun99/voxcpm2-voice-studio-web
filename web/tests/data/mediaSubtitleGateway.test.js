@@ -96,6 +96,48 @@ test('mediaSubtitleGateway surfaces HTTP error details and cancellation cleanly'
   }
 });
 
+test('mediaSubtitleGateway verifies voice identity with multipart files and preserves errors and cancellation', async () => {
+  const calls = [];
+  const result = {
+    verdict: 'pass', speakerSimilarity: 0.9, speakerVerdict: 'pass',
+    audioHealth: {}, speechCheck: null, combinedScore: 0.91, reasons: [], model: 'CAM++',
+  };
+  const gateway = createMediaSubtitleGateway({
+    fetchImpl: async (url, init) => {
+      calls.push({ url, init });
+      return new Response(JSON.stringify(result), { status: 200 });
+    },
+  });
+  const response = await gateway.verifyVoice({
+    referenceBlob: new Blob(['reference'], { type: 'audio/wav' }),
+    candidateBlob: new Blob(['candidate'], { type: 'audio/wav' }),
+    expectedText: 'សួស្តី', language: 'km', checkWords: false,
+  });
+  assert.deepEqual(response, result);
+  assert.equal(calls[0].url, '/media_api/verify-voice');
+  assert.equal(calls[0].init.method, 'POST');
+  assert.equal(calls[0].init.body.get('reference_file').name, 'voice-reference.wav');
+  assert.equal(calls[0].init.body.get('candidate_file').name, 'voice-candidate.wav');
+  assert.equal(calls[0].init.body.get('expected_text'), 'សួស្តី');
+  assert.equal(calls[0].init.body.get('language'), 'km');
+  assert.equal(calls[0].init.body.get('check_words'), 'false');
+
+  const errorGateway = createMediaSubtitleGateway({
+    fetchImpl: async () => new Response(JSON.stringify({ detail: 'CAM++ model unavailable.' }), { status: 503 }),
+  });
+  await assert.rejects(
+    () => errorGateway.verifyVoice({ referenceBlob: new Blob(['r']), candidateBlob: new Blob(['c']) }),
+    error => error instanceof SynthesisError && /CAM\+\+ model unavailable/.test(error.message)
+  );
+  const abortGateway = createMediaSubtitleGateway({
+    fetchImpl: async () => { throw new DOMException('Aborted', 'AbortError'); },
+  });
+  await assert.rejects(
+    () => abortGateway.verifyVoice({ referenceBlob: new Blob(['r']), candidateBlob: new Blob(['c']) }),
+    SynthesisCancelledError
+  );
+});
+
 test('mediaSubtitleGateway exportDubbedVideo uploads multipart metadata + WAV clips and handles errors/cancellation', async () => {
   const calls = [];
   const gateway = createMediaSubtitleGateway({
@@ -158,13 +200,13 @@ test('mediaSubtitleGateway exportDubbedVideo uploads multipart metadata + WAV cl
   );
 });
 
-test('both Vite dev proxy and Nginx allowlist expose /media_api/dub while blocking unknown paths', async () => {
+test('both Vite dev proxy and Nginx allowlist expose media verification while blocking unknown paths', async () => {
   const { readFile } = await import('node:fs/promises');
   const viteSource = await readFile(new URL('../../vite.config.js', import.meta.url), 'utf8');
   const viteLiteral = /const ALLOWED_MEDIA_PATH = (\/.+\/);/.exec(viteSource)?.[1];
   assert.ok(viteLiteral, 'ALLOWED_MEDIA_PATH not found in vite.config.js');
   const vitePattern = new RegExp(viteLiteral.slice(1, -1));
-  for (const path of ['/media_api/health', '/media_api/transcribe', '/media_api/translate', '/media_api/burn', '/media_api/verify-speech', '/media_api/dub']) {
+  for (const path of ['/media_api/health', '/media_api/transcribe', '/media_api/translate', '/media_api/burn', '/media_api/verify-speech', '/media_api/verify-voice', '/media_api/dub']) {
     assert.equal(vitePattern.test(path), true, `vite should allow ${path}`);
   }
   assert.equal(vitePattern.test('/media_api/admin'), false);
@@ -173,7 +215,7 @@ test('both Vite dev proxy and Nginx allowlist expose /media_api/dub while blocki
   const nginxMatch = /location ~ "(\^\/media_api\/[^"]+)"/.exec(nginxSource)?.[1];
   assert.ok(nginxMatch, 'media_api location regex not found in nginx.conf');
   const nginxPattern = new RegExp(nginxMatch);
-  for (const path of ['/media_api/health', '/media_api/transcribe', '/media_api/translate', '/media_api/burn', '/media_api/verify-speech', '/media_api/dub']) {
+  for (const path of ['/media_api/health', '/media_api/transcribe', '/media_api/translate', '/media_api/burn', '/media_api/verify-speech', '/media_api/verify-voice', '/media_api/dub']) {
     assert.equal(nginxPattern.test(path), true, `nginx should allow ${path}`);
   }
   assert.equal(nginxPattern.test('/media_api/admin'), false);

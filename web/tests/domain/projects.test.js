@@ -331,17 +331,26 @@ test('domain projects: voice profile reference detection covers nested and cycli
       settings: { voiceId: 'char-pisey' },
       subtitleOptions: { speakerVoiceMap: { speaker1: 'char-speaker-only' } },
       segments: [{
+        voiceId: 'char-segment',
         voiceOverrideId: 'char-explicit',
-        takes: [{ voiceId: 'char-generated-take', metadata: { characterId: 'char-malis' } }],
+        characterId: 'char-character',
+        takes: [{
+          voiceId: 'char-generated-take',
+          settings: { voiceId: 'char-generated-settings' },
+          metadata: { characterId: 'char-malis' },
+        }],
       }],
     },
   };
   project.payload.parent = project;
   assert.equal(projectReferencesVoiceProfile(project, 'char-pisey'), true);
-  assert.equal(projectReferencesVoiceProfile(project, 'char-malis'), true);
+  assert.equal(projectReferencesVoiceProfile(project, 'char-segment'), true);
   assert.equal(projectReferencesVoiceProfile(project, 'char-explicit'), true);
-  assert.equal(projectReferencesVoiceProfile(project, 'char-generated-take'), true);
+  assert.equal(projectReferencesVoiceProfile(project, 'char-character'), true);
   assert.equal(projectReferencesVoiceProfile(project, 'char-speaker-only'), true);
+  assert.equal(projectReferencesVoiceProfile(project, 'char-generated-take'), false);
+  assert.equal(projectReferencesVoiceProfile(project, 'char-generated-settings'), false);
+  assert.equal(projectReferencesVoiceProfile(project, 'char-malis'), false);
   assert.equal(projectReferencesVoiceProfile(project, 'char-missing'), false);
   assert.equal(projectReferencesVoiceProfile(null, 'char-pisey'), false);
   assert.equal(projectReferencesVoiceProfile(project, ''), false);

@@ -18,7 +18,7 @@ function createMemoryStorage() {
 
 test('createDockerVoiceAnchorRepository migrates local anchors once, syncs audio, and propagates delete', async () => {
   const localMap = new Map([
-    ['char-nisa', { characterId: 'char-nisa', label: 'Nisa', source: 'generated', fileName: 'nisa.wav', mimeType: 'audio/wav', promptText: 'សួស្តី', exactClone: false, blob: new Blob(['RIFFlegacy']) }],
+    ['char-nisa', { characterId: 'char-nisa', label: 'Nisa', source: 'generated', fileName: 'nisa.wav', mimeType: 'audio/wav', promptText: 'សួស្តី', exactClone: true, seed: 555, blob: new Blob(['RIFFlegacy']) }],
   ]);
   const localRepo = {
     loadAllAnchors: async () => Object.fromEntries(localMap.entries()),
@@ -63,6 +63,8 @@ test('createDockerVoiceAnchorRepository migrates local anchors once, syncs audio
   const loaded = await repo.loadAllAnchors();
   assert.ok(loaded['char-malis'].blob instanceof Blob);
   assert.ok(loaded['char-nisa'].blob instanceof Blob);
+  assert.equal(loaded['char-nisa'].seed, 555);
+  assert.equal(remoteAnchors.get('char-nisa').seed, 555);
   assert.equal(remoteAnchors.has('char-nisa'), true);
 
   // Reset deletes both remote & local; reload after migration flag does not resurrect stale IndexedDB copy
@@ -202,7 +204,7 @@ test('strict voice-reference inventory requires readable local storage and rejec
   await assert.rejects(repository.loadProjectReferenceInventory(), /unreadable project inventory/);
 });
 
-test('strict voice-reference inventory validates mixed server and local-only pagination', async () => {
+test('strict voice-reference inventory validates active server and local-only pagination', async () => {
   const remoteIds = Array.from({ length: 201 }, (_, index) => (
     `10000000-0000-4000-8000-${String(index + 1).padStart(12, '0')}`
   ));
@@ -225,7 +227,8 @@ test('strict voice-reference inventory validates mixed server and local-only pag
   ];
   const storage = createMemoryStorage();
   storage.setItem('voxcpm.projects.v1', JSON.stringify(Object.fromEntries(localOnly.map(project => [project.id, project]))));
-  const pageOffsets = [];
+  const pageUrls = [];
+  const detailUrls = [];
   const detailIds = [];
   const repository = createHttpProjectRepository({
     storage,
@@ -233,7 +236,7 @@ test('strict voice-reference inventory validates mixed server and local-only pag
       const url = new URL(rawUrl, 'http://voice-studio.test');
       if (url.pathname === '/api/v1/projects') {
         const offset = Number(url.searchParams.get('offset'));
-        pageOffsets.push(offset);
+        pageUrls.push(url.pathname + url.search);
         const items = remoteSummaries.slice(offset, offset + 200);
         return new Response(JSON.stringify({
           data: { items },
@@ -243,12 +246,13 @@ test('strict voice-reference inventory validates mixed server and local-only pag
       }
       const id = decodeURIComponent(url.pathname.split('/').at(-1));
       detailIds.push(id);
+      detailUrls.push(url.pathname + url.search);
       return new Response(JSON.stringify({
         data: {
           project: {
             id,
             title: `Project ${id}`,
-            deletedAt: id === remoteIds[200] ? '2026-12-01T00:00:00.000Z' : null,
+            deletedAt: null,
             payload: { voiceId: id === remoteIds[200] ? 'char-pisey' : 'char-other' },
           },
         },
@@ -259,12 +263,52 @@ test('strict voice-reference inventory validates mixed server and local-only pag
   });
 
   const inventory = await repository.loadProjectReferenceInventory();
-  assert.equal(inventory.length, 203);
-  assert.deepEqual(pageOffsets, [0, 200]);
+  assert.equal(inventory.length, 202);
+  assert.deepEqual(pageUrls, [
+    '/api/v1/projects?limit=200&offset=0',
+    '/api/v1/projects?limit=200&offset=200',
+  ]);
   assert.equal(detailIds.length, 201);
   assert.equal(inventory.some(project => project.id === 'local-only-active'), true);
-  assert.equal(inventory.some(project => project.id === 'local-only-deleted'), true);
-  assert.equal(inventory.find(project => project.id === remoteIds[200]).deletedAt !== null, true);
+  assert.equal(inventory.some(project => project.id === 'local-only-deleted'), false);
+  assert.equal(inventory.find(project => project.id === remoteIds[200]).deletedAt, null);
+  assert.ok(detailUrls.every(url => !url.includes('includeDeleted')));
+});
+
+test('strict voice-reference inventory keeps paired remote and local-only snapshots for verification', async () => {
+  const projectId = '20000000-0000-4000-8000-000000000001';
+  const localCopy = {
+    id: projectId,
+    title: 'Offline project copy',
+    payload: { voiceId: 'char-local' },
+    localOnly: true,
+    deletedAt: null,
+  };
+  const storage = createMemoryStorage();
+  storage.setItem('voxcpm.projects.v1', JSON.stringify({ [projectId]: localCopy }));
+  const repository = createHttpProjectRepository({
+    storage,
+    fetchImpl: async rawUrl => {
+      const url = new URL(rawUrl, 'http://voice-studio.test');
+      if (url.pathname === '/api/v1/projects') {
+        return new Response(JSON.stringify({
+          data: { items: [{ id: projectId, title: 'Server project' }] },
+          error: null,
+          meta: { total: 1, limit: 200, offset: 0, hasMore: false },
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      return new Response(JSON.stringify({
+        data: { project: { id: projectId, title: 'Server project', payload: { voiceId: 'char-remote' } } },
+        error: null,
+        meta: {},
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    },
+  });
+
+  const inventory = await repository.loadProjectReferenceInventory();
+  assert.equal(inventory.length, 2);
+  assert.equal(inventory.find(project => project.localOnly === false).payload.voiceId, 'char-remote');
+  assert.equal(inventory.find(project => project.localOnly === true).payload.voiceId, 'char-local');
 });
 
 test('strict voice-reference inventory fails closed on misleading pagination and detail verification failures', async () => {

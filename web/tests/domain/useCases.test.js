@@ -186,9 +186,93 @@ test('synthesizeSpeech chunks long single-character scripts and auto-anchors chu
   assert.equal(calls[0].instruction, CHAR_NISA.description);
   assert.deepEqual(calls[1].referenceFile, { path: '/tmp/auto-anchor.wav', orig_name: uploads[0].fileName });
   assert.equal(calls[1].instruction, '');
+  assert.equal(calls[1].usePromptText, true);
+  assert.equal(calls[1].promptText, result.recording.chunks[0].text);
   const info = inspectWavBuffer(await result.recording.blob.arrayBuffer());
   assert.equal(info.sampleRate, 48000);
   assert.ok(result.recording.anchorBlob instanceof Blob);
+});
+
+test('voice consistency accepts a passing first candidate and retries failing candidates with deterministic seeds', async () => {
+  const referenceBlob = makePcmWavBlob([5, 6]);
+  const calls = [];
+  const generated = [];
+  const speechGateway = {
+    async uploadReferenceAudio() { return { path: '/tmp/reference.wav' }; },
+    async synthesize(params) {
+      calls.push(params);
+      const blob = makePcmWavBlob([calls.length, calls.length + 1]);
+      generated.push(blob);
+      return { blob, seed: params.seed };
+    },
+  };
+  const verifier = {
+    async verifyVoice() {
+      return { verdict: 'pass', speakerSimilarity: 0.88, speakerVerdict: 'pass', combinedScore: 0.89, audioHealth: {}, reasons: [], model: 'CAM++' };
+    },
+  };
+  const useCase = createSynthesizeSpeechUseCase({ speechGateway, voiceVerifier: verifier });
+  const pass = await useCase.execute({
+    script: 'សួស្តី', character: CHAR_NISA,
+    anchor: { characterId: CHAR_NISA.id, blob: referenceBlob, exactClone: false },
+    guidance: 2, steps: 10, seed: 21, styleMode: 'natural', masterAudio: false,
+  });
+  assert.equal(calls.length, 1);
+  assert.equal(pass.recording.voiceVerification.verdict, 'pass');
+  assert.equal(pass.recording.voiceVerification.attempts, 1);
+
+  calls.length = 0;
+  generated.length = 0;
+  const scores = [0.4, 0.91, 0.7];
+  let verifyCalls = 0;
+  const retryUseCase = createSynthesizeSpeechUseCase({
+    speechGateway,
+    voiceVerifier: {
+      async verifyVoice() {
+        const combinedScore = scores[verifyCalls++];
+        return { verdict: 'fail', speakerSimilarity: combinedScore, combinedScore, audioHealth: {} };
+      },
+    },
+  });
+  const progress = [];
+  const retried = await retryUseCase.execute({
+    script: 'សួស្តី', character: CHAR_NISA,
+    anchor: { characterId: CHAR_NISA.id, blob: referenceBlob, exactClone: false },
+    guidance: 2, steps: 10, seed: 5, styleMode: 'natural', masterAudio: false,
+    onProgress: item => progress.push(item),
+  });
+  assert.deepEqual(calls.map(item => item.seed), [5, 6, 7]);
+  assert.equal(retried.recording.chunks[0].blob, generated[1]);
+  assert.equal(retried.recording.seed, 6);
+  assert.equal(retried.recording.voiceVerification.attempts, 3);
+  assert.equal(retried.recording.voiceVerification.speakerSimilarity, 0.91);
+  assert.equal(progress.filter(item => item.voiceConsistencyRetry).length, 2);
+  assert.equal(progress.find(item => item.voiceConsistencyRetry).voiceConsistencyRetry, true);
+});
+
+test('voice consistency degrades cleanly when the optional verification service is unavailable', async () => {
+  const calls = [];
+  const warnings = [];
+  const useCase = createSynthesizeSpeechUseCase({
+    speechGateway: {
+      async uploadReferenceAudio() { return { path: '/tmp/reference.wav' }; },
+      async synthesize(params) {
+        calls.push(params);
+        return { blob: makePcmWavBlob([10, 20]), seed: params.seed };
+      },
+    },
+    voiceVerifier: { async verifyVoice() { throw new SynthesisError('503 offline'); } },
+    logger: { warn: (...args) => warnings.push(args) },
+  });
+  const result = await useCase.execute({
+    script: 'សួស្តី', character: CHAR_NISA,
+    anchor: { characterId: CHAR_NISA.id, blob: makePcmWavBlob([1, 2]) },
+    guidance: 2, steps: 10, seed: 123, styleMode: 'natural', masterAudio: false,
+  });
+  assert.equal(calls.length, 1);
+  assert.ok(result.recording.blob instanceof Blob);
+  assert.equal(result.recording.voiceVerification, undefined);
+  assert.equal(warnings.length, 1);
 });
 
 test('synthesizeSpeech exposes ordered chunk metadata with text, seeds, blobs, and durations', async () => {
@@ -362,33 +446,48 @@ test('voiceLibrary use cases create, list, and delete custom characters via Voic
   assert.equal(remaining.length, 0);
 });
 
-test('voice project reference lookup scans the strict inventory including soft-deleted snapshots', async () => {
+test('voice project reference lookup ignores soft-deleted snapshots and verifies active project sources', async () => {
   const inventoryCalls = [];
+  let inventory = [
+    {
+      id: 'deleted-remote',
+      title: 'Deleted dub',
+      deletedAt: '2026-12-01T00:00:00.000Z',
+      payload: { voiceId: 'char-pisey' },
+    },
+    {
+      id: 'deleted-local',
+      title: 'Deleted offline copy',
+      deletedAt: '2026-12-01T00:00:00.000Z',
+      localOnly: true,
+      payload: { voiceId: 'char-pisey' },
+    },
+    { id: 'active-other', title: 'No match', deletedAt: null, payload: { voiceId: 'char-other' } },
+  ];
   const useCase = createVoiceProjectReferenceUseCase({
     projectRepository: {
       async loadProjectReferenceInventory() {
         inventoryCalls.push(true);
-        return [
-          { id: 'first', title: 'No match', deletedAt: null, payload: { voiceId: 'char-other' } },
-          {
-            id: 'second',
-            title: 'Recoverable dub',
-            deletedAt: '2026-12-01T00:00:00.000Z',
-            payload: { subtitleOptions: { speakerVoiceMap: { speaker1: 'char-pisey' } } },
-          },
-          { id: 'local-project', title: 'Offline dub', localOnly: true, payload: { voiceId: 'char-other' } },
-        ];
+        return inventory;
       },
     },
   });
 
+  assert.equal(await useCase.execute('char-pisey'), null);
+  inventory = [{ id: 'active-remote', title: 'Saved dub', deletedAt: null, payload: { voiceId: 'char-pisey' } }];
   assert.deepEqual(await useCase.execute('char-pisey'), {
-    id: 'second',
-    title: 'Recoverable dub',
-    deletedAt: '2026-12-01T00:00:00.000Z',
+    id: 'active-remote',
+    title: 'Saved dub',
+    deletedAt: null,
   });
-  assert.equal(inventoryCalls.length, 1);
-  assert.equal(await useCase.execute('char-missing'), null);
+  inventory = [{ id: 'active-local', title: 'Offline dub', localOnly: true, payload: { voiceId: 'char-pisey' } }];
+  assert.deepEqual(await useCase.execute('char-pisey'), {
+    id: 'active-local',
+    title: 'Offline dub',
+    deletedAt: null,
+    localOnly: true,
+  });
+  assert.equal(inventoryCalls.length, 3);
 });
 
 test('voice project reference lookup identifies local-only project references', async () => {
@@ -410,6 +509,25 @@ test('voice project reference lookup identifies local-only project references', 
     deletedAt: null,
     localOnly: true,
   });
+});
+
+test('voice project reference lookup checks paired remote and local-only copies independently', async () => {
+  let inventory = [
+    { id: 'shared-project', title: 'Saved dub', localOnly: false, payload: { voiceId: 'char-other' } },
+    { id: 'shared-project', title: 'Offline dub', localOnly: true, payload: { voiceId: 'char-pisey' } },
+  ];
+  const useCase = createVoiceProjectReferenceUseCase({
+    projectRepository: { async loadProjectReferenceInventory() { return inventory; } },
+  });
+
+  assert.deepEqual(await useCase.execute('char-pisey'), {
+    id: 'shared-project',
+    title: 'Offline dub',
+    deletedAt: null,
+    localOnly: true,
+  });
+  inventory = inventory.map(project => ({ ...project, payload: { voiceId: 'char-other' } }));
+  assert.equal(await useCase.execute('char-pisey'), null);
 });
 
 test('voice project reference lookup blocks deletion for an otherwise unlisted local recovery draft', async () => {
@@ -476,6 +594,10 @@ test('voice project reference lookup fails closed when inventory verification fa
 test('voice project reference lookup fails closed for duplicate or incomplete inventory snapshots', async () => {
   for (const inventory of [
     [{ id: 'same', payload: {} }, { id: 'same', payload: {} }],
+    [
+      { id: 'same', localOnly: true, payload: {} },
+      { id: 'same', localOnly: true, payload: {} },
+    ],
     [{ id: 'no-payload' }],
   ]) {
     const useCase = createVoiceProjectReferenceUseCase({
@@ -497,16 +619,18 @@ test('voiceAnchor use cases validate, pin, update, load, and unpin character anc
   await assert.rejects(() => anchors.pinCharacter({ characterId: '', label: 'Nisa', blob: new Blob(['x']) }), ValidationError);
   const pinned = await anchors.pinCharacter({
     characterId: 'char-nisa', label: 'Nisa', blob: new Blob(['ID3'], { type: 'audio/mpeg' }),
-    fileName: 'pisey-sample.mp3', source: 'upload', promptText: 'Hello',
+    fileName: 'pisey-sample.mp3', source: 'upload', promptText: 'Hello', seed: 123,
   });
   assert.equal(pinned.exactClone, false);
   assert.equal(pinned.fileName, 'pisey-sample.mp3');
   assert.equal(pinned.mimeType, 'audio/mpeg');
+  assert.equal(pinned.seed, 123);
   assert.equal((await anchors.loadAll())['char-nisa'].label, 'Nisa');
 
-  const updated = await anchors.updateAnchor('char-nisa', { exactClone: true, promptText: 'Updated' });
+  const updated = await anchors.updateAnchor('char-nisa', { exactClone: true, promptText: 'Updated', seed: 456 });
   assert.equal(updated.exactClone, true);
   assert.equal(updated.promptText, 'Updated');
+  assert.equal(updated.seed, 456);
 
   await anchors.unpinCharacter('char-nisa');
   assert.deepEqual(await anchors.loadAll(), {});

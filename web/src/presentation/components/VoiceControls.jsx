@@ -59,9 +59,32 @@ function CharacterSelector({ characters, anchors, selectedId, onSelectId, onNewC
  * @param {{ anchor: object, disabled: boolean, transcriptRef: object, onUpdateAnchor: (patch: object) => void }} props - Exact match props.
  * @returns {React.ReactElement|null} Transcript controls or null.
  */
-function UploadedTranscriptMatch({ anchor, disabled, transcriptRef, onUpdateAnchor }) {
+function UploadedTranscriptMatch({ anchor, disabled, transcriptRef, onUpdateAnchor, mediaSubtitleGateway = null }) {
+  const [transcribing, setTranscribing] = useState(false);
+  const [transcribeError, setTranscribeError] = useState('');
   if (!anchor?.blob) return null;
   const isExact = Boolean(anchor.exactClone);
+  const canTranscribe = anchor.source === 'upload' && !String(anchor.promptText || '').trim()
+    && typeof mediaSubtitleGateway?.transcribeVideo === 'function';
+  const handleTranscribe = async () => {
+    if (!canTranscribe || transcribing) return;
+    setTranscribing(true);
+    setTranscribeError('');
+    try {
+      const sampleName = anchor.fileName || 'voice-sample.wav';
+      const sampleFile = typeof File === 'function' && !(anchor.blob instanceof File)
+        ? new File([anchor.blob], sampleName, { type: anchor.mimeType || anchor.blob.type || 'audio/wav' })
+        : anchor.blob;
+      const result = await mediaSubtitleGateway.transcribeVideo({ file: sampleFile, language: 'auto', diarize: false });
+      const promptText = (result?.segments || []).map(segment => String(segment?.text || '').trim()).filter(Boolean).join(' ').trim();
+      if (!promptText) throw new Error('No transcript was detected in this sample.');
+      onUpdateAnchor({ promptText, exactClone: true });
+    } catch (error) {
+      setTranscribeError(error?.message || 'Could not transcribe this voice sample.');
+    } finally {
+      setTranscribing(false);
+    }
+  };
   return (
     <div className="locked-voice-options">
       <label className="locked-checkbox">
@@ -75,6 +98,13 @@ function UploadedTranscriptMatch({ anchor, disabled, transcriptRef, onUpdateAnch
           value={anchor.promptText || ''}
           onChange={event => onUpdateAnchor({ promptText: event.target.value })} />
       )}
+      {canTranscribe && (
+        <button type="button" className="button subtle-button transcribe-anchor-button" id="transcribe-anchor-btn"
+          disabled={disabled || transcribing} aria-busy={transcribing || undefined} onClick={() => void handleTranscribe()}>
+          {transcribing ? 'Transcribing…' : 'Auto-transcribe sample'}
+        </button>
+      )}
+      {transcribeError && <p className="voice-warning" role="alert">{transcribeError}</p>}
     </div>
   );
 }
@@ -152,7 +182,7 @@ function CharacterCardHeader({ character, hasAnchor, detailsOpen, onToggleDetail
  * @param {object} props - Details panel props.
  * @returns {React.ReactElement} Collapsible details block.
  */
-function CharacterDetailsPanel({ character, anchor, busy, detailsOpen, transcriptRef, onUpdateAnchor }) {
+function CharacterDetailsPanel({ character, anchor, busy, detailsOpen, transcriptRef, onUpdateAnchor, mediaSubtitleGateway }) {
   const lockDetail = anchor?.source === 'upload'
     ? `Locked sample: ${anchor.fileName}`
     : 'Locked from 1st generated take';
@@ -162,7 +192,8 @@ function CharacterDetailsPanel({ character, anchor, busy, detailsOpen, transcrip
       {character.traits && <span className="character-traits">{character.traits}</span>}
       <p className="character-description-note">{character.description}</p>
       {anchor?.blob && <p className="character-lock-source">{lockDetail}</p>}
-      <UploadedTranscriptMatch anchor={anchor} disabled={busy} transcriptRef={transcriptRef} onUpdateAnchor={onUpdateAnchor} />
+      <UploadedTranscriptMatch anchor={anchor} disabled={busy} transcriptRef={transcriptRef} onUpdateAnchor={onUpdateAnchor}
+        mediaSubtitleGateway={mediaSubtitleGateway} />
     </div>
   );
 }
@@ -172,7 +203,7 @@ function CharacterDetailsPanel({ character, anchor, busy, detailsOpen, transcrip
  * @param {object} props - Card props.
  * @returns {React.ReactElement} Character card.
  */
-function CharacterIdentityCard({ character, anchor, busy, transcriptRef, onUploadSample, onResetVoice, onUpdateAnchor, mode = 'advanced' }) {
+function CharacterIdentityCard({ character, anchor, busy, transcriptRef, onUploadSample, onResetVoice, onUpdateAnchor, mediaSubtitleGateway, mode = 'advanced' }) {
   const [detailsOpen, setDetailsOpen] = useState(false);
   const hasAnchor = Boolean(anchor?.blob);
   return (
@@ -189,7 +220,7 @@ function CharacterIdentityCard({ character, anchor, busy, transcriptRef, onUploa
           <CharacterVoiceActions hasAnchor={hasAnchor} disabled={busy}
             onUploadSample={onUploadSample} onResetVoice={onResetVoice} />
           <CharacterDetailsPanel character={character} anchor={anchor} busy={busy} detailsOpen={detailsOpen}
-            transcriptRef={transcriptRef} onUpdateAnchor={onUpdateAnchor} />
+            transcriptRef={transcriptRef} onUpdateAnchor={onUpdateAnchor} mediaSubtitleGateway={mediaSubtitleGateway} />
       </div>
     </div>
   );
@@ -323,6 +354,11 @@ function AdvancedToggles({ options, onChange }) {
           onChange={event => onChange('verifyAudio', event.currentTarget.checked)} />
         <span>Auto-check Khmer words after speech (Whisper)</span>
       </label>
+      <label className="locked-checkbox advanced-checkbox">
+        <input type="checkbox" id="verify-voice-consistency" checked={options.verifyVoiceConsistency !== false}
+          onChange={event => onChange('verifyVoiceConsistency', event.currentTarget.checked)} />
+        <span>Auto-verify locked voice match (CAM++)</span>
+      </label>
     </>
   );
 }
@@ -378,6 +414,7 @@ export function VoiceControls({
   onOpenTerminology = null,
   terminologySummary = null,
   onGlossarySaved = null,
+  mediaSubtitleGateway = null,
 }) {
   const isExactClone = Boolean(activeAnchor?.blob && activeAnchor?.exactClone);
   const termCountLabel = terminologySummary?.approved > 0 ? ` (${terminologySummary.approved})` : '';
@@ -389,7 +426,7 @@ export function VoiceControls({
         showNewCharacter={mode === 'advanced'} />
       <CharacterIdentityCard character={activeCharacter} anchor={activeAnchor} busy={busy} transcriptRef={transcriptRef}
         onUploadSample={actions.onUploadSample} onResetVoice={actions.onResetVoice}
-        onUpdateAnchor={actions.onUpdateAnchor} mode={mode} />
+        onUpdateAnchor={actions.onUpdateAnchor} mediaSubtitleGateway={mediaSubtitleGateway} mode={mode} />
       <div className="voice-advanced-controls" hidden={mode !== 'advanced'}>
           {onOpenTerminology && (
             <div className="advanced terminology-trigger-wrap">

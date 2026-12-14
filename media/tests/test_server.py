@@ -8,11 +8,18 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 import pytest
 
+from diarizer import load_mono_16k_float32
 from jobs import MediaJobStore
 from model_cache import MODEL_CACHE_REPOS, inspect_model_readiness
 from server import MediaServices, create_app
 from subtitles import SpeakerTurn
 from video_io import has_audio_stream, probe_video_dimensions, resolve_ffmpeg_bin
+from voice_verifier import (
+    VoiceVerificationResult,
+    VoiceVerificationUnavailableError,
+    analyze_audio_health,
+    score_voice_match,
+)
 
 
 def test_run_transcriber_does_not_retry_internal_type_error() -> None:
@@ -65,6 +72,44 @@ class _FakeTranslator:
         return [f"[{target_lang}] {line}" for line in lines]
 
 
+class _FakeVoiceVerifier:
+    """Score real extracted candidate audio deterministically without loading ONNX models."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[Path, Path, str, dict | None]] = []
+
+    def verify_pair(
+        self,
+        reference_wav: Path,
+        candidate_wav: Path,
+        expected_text: str = "",
+        speech_check: dict | None = None,
+    ) -> VoiceVerificationResult:
+        assert reference_wav.is_file() and candidate_wav.is_file()
+        self.calls.append((reference_wav, candidate_wav, expected_text, speech_check))
+        health = analyze_audio_health(load_mono_16k_float32(candidate_wav), 16000, expected_text)
+        return score_voice_match(0.82, health, speech_check)
+
+
+class _UnavailableVoiceVerifier:
+    """Simulate a server whose CAM++ embedding model is not cached locally."""
+
+    def verify_pair(self, *args: object, **kwargs: object) -> VoiceVerificationResult:
+        raise VoiceVerificationUnavailableError("Speaker verification model is not cached locally yet.")
+
+
+def _make_voice_client(tmp_path: Path, voice_verifier: object) -> TestClient:
+    """Build a TestClient wired to an injected voice verifier and isolated job store."""
+    services = MediaServices(
+        job_store=MediaJobStore(tmp_path / "voice-jobs"),
+        transcriber=_FakeTranscriber(),
+        diarizer=_FakeDiarizer(),
+        translator=_FakeTranslator(),
+        voice_verifier=voice_verifier,
+    )
+    return TestClient(create_app(services))
+
+
 def _make_sample_mp4(path: Path) -> None:
     """Generate a tiny 2-second 640x360 MP4 with silent AAC audio using ffmpeg-full."""
     ffmpeg = resolve_ffmpeg_bin()
@@ -108,6 +153,18 @@ def test_health_endpoint_reports_capabilities(tmp_path: Path) -> None:
     assert body["burnInSupported"] is True
     assert "whisperModel" in body
     assert body["khmerVerifierModel"] == "seanghay/whisper-small-khmer-v2"
+
+
+def test_health_endpoint_reports_voice_verification_readiness(tmp_path: Path, monkeypatch) -> None:
+    """GET /health exposes offline voice verification readiness alongside all existing fields."""
+    monkeypatch.setattr("server.are_voice_verifier_models_ready", lambda: True)
+
+    body = _make_client(tmp_path).get("/health").json()
+
+    assert body["voiceVerificationReady"] is True
+    assert body["ok"] is True
+    assert "diarizationReady" in body
+    assert "burnInSupported" in body
 
 
 def test_health_reports_all_models_cached_from_local_cache(tmp_path: Path, monkeypatch) -> None:
@@ -644,6 +701,137 @@ def test_transcribe_double_check_and_verify_speech_endpoint(tmp_path: Path) -> N
         data={"expected_text": "សួស្តី", "language": "km"},
     )
     assert bad_ext.status_code == 400
+
+
+def test_verify_voice_returns_voice_health_schema_and_cleans_job_dir(tmp_path: Path) -> None:
+    """POST /verify-voice returns the full camelCase payload and removes its temp job directory."""
+    verifier = _FakeVoiceVerifier()
+    client = _make_voice_client(tmp_path, verifier)
+    payload = _make_wav_bytes(1.0, 16000)
+
+    res = client.post(
+        "/verify-voice",
+        files={
+            "reference_file": ("reference.wav", payload, "audio/wav"),
+            "candidate_file": ("candidate.wav", payload, "audio/wav"),
+        },
+        data={"expected_text": "", "language": "en", "check_words": "false"},
+    )
+
+    assert res.status_code == 200, res.text
+    body = res.json()
+    assert set(body) == {
+        "verdict",
+        "speakerSimilarity",
+        "speakerVerdict",
+        "audioHealth",
+        "speechCheck",
+        "combinedScore",
+        "reasons",
+        "model",
+    }
+    assert set(body["audioHealth"]) == {
+        "durationSec",
+        "speechRatio",
+        "peakAbs",
+        "rmsDb",
+        "isTooShort",
+        "isMostlySilent",
+        "isClipped",
+        "durationAnomaly",
+    }
+    assert body["verdict"] == "pass"
+    assert body["speakerVerdict"] == "pass"
+    assert body["speakerSimilarity"] == 0.82
+    assert body["combinedScore"] == 0.82
+    assert body["speechCheck"] is None
+    assert body["model"] == "3dspeaker-campplus-zh-en-16k"
+    assert body["audioHealth"]["durationSec"] == pytest.approx(1.0, abs=0.05)
+    assert body["audioHealth"]["isMostlySilent"] is False
+    assert verifier.calls[0][2] == ""
+    assert verifier.calls[0][3] is None
+    assert [path for path in (tmp_path / "voice-jobs").iterdir() if path.is_dir()] == []
+
+
+def test_verify_voice_check_words_includes_speech_check(tmp_path: Path) -> None:
+    """POST /verify-voice with check_words=true blends round-trip ASR word accuracy into the verdict."""
+    class _VerifyingTranscriber(_FakeTranscriber):
+        def verify_audio(self, wav_path: Path, language: str = "km") -> tuple[str, str]:
+            assert wav_path.is_file() and wav_path.stat().st_size > 100
+            return "សួស្តី កម្ពុជា", "seanghay/whisper-small-khmer-v2"
+
+    verifier = _FakeVoiceVerifier()
+    services = MediaServices(
+        job_store=MediaJobStore(tmp_path / "voice-jobs"),
+        transcriber=_VerifyingTranscriber(),
+        diarizer=_FakeDiarizer(),
+        translator=_FakeTranslator(),
+        voice_verifier=verifier,
+    )
+    client = TestClient(create_app(services))
+    payload = _make_wav_bytes(1.0, 16000)
+
+    res = client.post(
+        "/verify-voice",
+        files={
+            "reference_file": ("reference.wav", payload, "audio/wav"),
+            "candidate_file": ("candidate.wav", payload, "audio/wav"),
+        },
+        data={"expected_text": "សួស្តីកម្ពុជា", "language": "km", "check_words": "true"},
+    )
+
+    assert res.status_code == 200, res.text
+    body = res.json()
+    speech = body["speechCheck"]
+    assert speech["verdict"] == "pass"
+    assert speech["similarity"] == 1.0
+    assert speech["expectedText"] == "សួស្តីកម្ពុជា"
+    assert speech["heardText"] == "សួស្តី កម្ពុជា"
+    assert speech["language"] == "km"
+    assert verifier.calls[0][3] == speech
+    assert body["verdict"] == "pass"
+    assert body["combinedScore"] == pytest.approx(round(0.65 * 0.82 + 0.35 * 1.0, 4))
+
+
+def test_verify_voice_rejects_empty_oversized_and_unavailable_inputs(tmp_path: Path, monkeypatch) -> None:
+    """Empty uploads and oversized scripts fail with 400, oversize streams with 413, missing models with 503."""
+    from khmer_verifier import MAX_VERIFY_TEXT_CHARS
+
+    client = _make_voice_client(tmp_path, _FakeVoiceVerifier())
+    payload = _make_wav_bytes(0.5, 16000)
+    files = {
+        "reference_file": ("reference.wav", payload, "audio/wav"),
+        "candidate_file": ("candidate.wav", payload, "audio/wav"),
+    }
+
+    empty_candidate = client.post(
+        "/verify-voice",
+        files={
+            "reference_file": files["reference_file"],
+            "candidate_file": ("candidate.wav", b"", "audio/wav"),
+        },
+    )
+    assert empty_candidate.status_code == 400
+
+    oversized_text = client.post(
+        "/verify-voice",
+        files=files,
+        data={"expected_text": "x" * (MAX_VERIFY_TEXT_CHARS + 1)},
+    )
+    assert oversized_text.status_code == 400
+
+    with monkeypatch.context() as context:
+        context.setattr("server.MAX_VOICE_VERIFY_BYTES", 32)
+        oversized_upload = client.post("/verify-voice", files=files)
+    assert oversized_upload.status_code == 413
+
+    no_verifier = _make_client(tmp_path).post("/verify-voice", files=files)
+    assert no_verifier.status_code == 503
+
+    raising_client = _make_voice_client(tmp_path, _UnavailableVoiceVerifier())
+    missing_model = raising_client.post("/verify-voice", files=files)
+    assert missing_model.status_code == 503
+    assert "not cached" in missing_model.json()["detail"]
 
 
 def _make_wav_bytes(duration_seconds: float = 0.35, sample_rate: int = 48000) -> bytes:

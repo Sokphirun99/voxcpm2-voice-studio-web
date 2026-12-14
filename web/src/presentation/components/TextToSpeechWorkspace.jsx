@@ -81,6 +81,7 @@ const INITIAL_OPTIONS = {
   denoiseReference: false,
   masterAudio: true,
   verifyAudio: false,
+  verifyVoiceConsistency: true,
 };
 
 /**
@@ -108,13 +109,16 @@ function isApplePlatform() {
 
 async function pinFirstTakeAnchor({ submittedCharacter, recording, actions, anchorApi, logger }) {
   try {
+    const promptText = String(recording.anchorTranscript || '').trim();
     await anchorApi.pinCharacterAnchor({
       characterId: submittedCharacter.id,
       label: submittedCharacter.name,
       blob: recording.anchorBlob,
       source: 'generated',
       takeId: recording.id,
-      promptText: recording.anchorTranscript || '',
+      promptText,
+      exactClone: Boolean(promptText),
+      seed: recording.seed ?? null,
     });
     actions.rerolledIdsRef.current.delete(submittedCharacter.id);
     return `Audio ready · Locked 1-person voice for ${submittedCharacter.name} (${submittedCharacter.id})`;
@@ -178,6 +182,7 @@ function buildSubmissionRequest(spec) {
     hasAnchor: Boolean(submittedAnchor),
     rerolledIds: actions.rerolledIdsRef.current,
     lockedSeed,
+    anchorSeed: options.lockSeed !== false ? (submittedAnchor?.seed ?? null) : null,
   });
   return {
     script,
@@ -192,6 +197,7 @@ function buildSubmissionRequest(spec) {
     customStyle: options.customStyle || '',
     denoiseReference: options.denoiseReference,
     masterAudio: options.masterAudio !== false,
+    verifyVoiceConsistency: options.verifyVoiceConsistency !== false,
     ...(terminology !== undefined ? { terminology } : {}),
     ...(projectTerminology !== undefined ? { projectTerminology } : {}),
     ...(sourceLanguage ? { sourceLanguage } : {}),
@@ -418,6 +424,7 @@ function TtsSpeechForm({ state, ctrl, voiceActions, onOpenLibrary, presentationM
           mode={presentationMode}
           options={state.options} lastSeed={ctrl.synthesis.lastSeed} lockedSeed={state.lockedSeeds[ctrl.activeCharacter.id] ?? null}
           transcriptRef={state.transcriptRef} actions={voiceActions} glossaryRepository={ctrl.glossaryRepository}
+          mediaSubtitleGateway={ctrl.mediaSubtitleGateway}
           onOpenTerminology={() => state.setTerminologyModalOpen(true)}
           terminologySummary={ctrl.terminologyCtrl.counts}
           onGlossarySaved={() => void ctrl.terminologyCtrl.reload?.()} />
@@ -802,27 +809,52 @@ function useTextToSpeechWorkspace({ shared, hidden, actionsRef, externalScript: 
     const voiceId = target.voiceId || activeCharacter.id;
     const character = findCharacterById(library.allVoices, voiceId) || activeCharacter;
     const anchor = anchorApi.anchors[character.id] || null;
-    const rev = anchorApi.getRevision(character.id) || 1;
+    const submittedRevision = anchorApi.getRevision(character.id);
+    const rev = submittedRevision || 1;
     const cachedUpload = characterActions.uploadedRefsRef.current[character.id] || null;
+    const seed = resolveEffectiveSeed({
+      rawSeed: options.seed,
+      character,
+      hasAnchor: Boolean(anchor),
+      rerolledIds: characterActions.rerolledIdsRef.current,
+      lockedSeed: options.lockSeed !== false ? lockedSeeds[character.id] : null,
+      anchorSeed: options.lockSeed !== false ? (anchor?.seed ?? null) : null,
+    });
     const onCompleted = async result => {
+      const isSameRevision = anchorApi.getRevision(character.id) === submittedRevision;
+      if (result.uploadedFileData && isSameRevision) characterActions.setCachedUpload(character.id, result.uploadedFileData);
       await uploadAndAttachSegmentTake({
         assetRepository, setSegments, segmentId, result,
         characterId: character.id, anchorRevision: rev,
         options, projectId, logger,
         pronunciationSignature: terminologyCtrl.pronunciationSignature,
       });
+      if (options.lockSeed !== false && result.recording?.seed != null && isSameRevision) {
+        setLockedSeeds(prev => ({ ...prev, [character.id]: result.recording.seed }));
+      }
+      if (isSameRevision && !anchorApi.hasAnchor(character.id) && result.recording?.anchorBlob) {
+        await pinFirstTakeAnchor({
+          submittedCharacter: character,
+          recording: result.recording,
+          actions: characterActions,
+          anchorApi,
+          logger,
+        });
+      }
     };
     await synthesis.generateSegment({
       segment: target, character, anchor, cachedUpload,
       options: {
         ...options,
+        seed,
         terminology: terminologyCtrl.effectiveTerms,
         projectTerminology,
+        verifyVoiceConsistency: options.verifyVoiceConsistency !== false,
         ...(projectSourceLanguage ? { sourceLanguage: projectSourceLanguage } : {}),
       },
       onCompleted,
     });
-  }, [segments, synthesis, activeCharacter, library.allVoices, anchorApi, characterActions, assetRepository, options, projectId, logger, terminologyCtrl.effectiveTerms, terminologyCtrl.pronunciationSignature, projectTerminology, projectSourceLanguage]);
+  }, [segments, synthesis, activeCharacter, library.allVoices, anchorApi, characterActions, assetRepository, options, lockedSeeds, setLockedSeeds, projectId, logger, terminologyCtrl.effectiveTerms, terminologyCtrl.pronunciationSignature, projectTerminology, projectSourceLanguage]);
 
   const handleTogglePlaySegment = useCallback(segmentId => {
     const clearState = () => { setPlayingSegmentId(null); setPlayingTakeId(null); };
@@ -1247,7 +1279,7 @@ function useTextToSpeechWorkspace({ shared, hidden, actionsRef, externalScript: 
     charactersRef, libraryModal, setLibraryModal,
   };
   const ctrl = {
-    logger, glossaryRepository, assetRepository, projectId, projectTitle,
+    logger, glossaryRepository, assetRepository, mediaSubtitleGateway: services.mediaSubtitleGateway, projectId, projectTitle,
     terminologyCtrl, projectTerminology, projectSourceLanguage, exportHistory,
     synthesis, activeCharacter, activeAnchor, actions: characterActions,
     count, isOverLimit, generateDisabled, autosave: autosaveWithConflictResolution, recovery,

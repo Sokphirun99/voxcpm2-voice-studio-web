@@ -500,7 +500,7 @@ test('mounted Studio auto-locks takes and shares profile selection between My Vo
     assert.equal(synthCalls[1].referenceFile.path, '/tmp/nisa-take1.wav');
     assert.match(container.querySelector('#generation-status').textContent, /Audio ready · \d+(?:ms|s) · \d+ B/);
 
-    // Take 3 automatically expands Khmer currency/time and infers writing-format style cue even when locked
+    // Take 3 automatically expands Khmer currency/time while keeping automatic style neutral on the locked voice
     await act(async () => {
       setControlledText(scriptInput, 'តម្លៃ $25 ម៉ោង 10:30 អស្ចារ្យ!', 30);
     });
@@ -510,7 +510,7 @@ test('mounted Studio auto-locks takes and shares profile selection between My Vo
     });
     assert.equal(synthCalls.length, 3);
     assert.equal(synthCalls[2].text, 'តម្លៃ ម្ភៃប្រាំដុល្លារ ម៉ោង ដប់ម៉ោងសាមសិបនាទី អស្ចារ្យ!');
-    assert.match(synthCalls[2].instruction, /energetic upbeat/i);
+    assert.equal(synthCalls[2].instruction, '');
 
     const audioElement = container.querySelector('#audio');
     const audioSource = audioElement.getAttribute('src');

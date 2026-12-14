@@ -710,7 +710,14 @@ function useVoiceSynthesisActions(ctx) {
           if (signal.aborted) throw new SynthesisCancelledError();
           if (!isCurrent()) throw new StaleSubtitleInputError();
           if (!session.anchor && res.recording?.anchorBlob) {
-            session.anchor = { characterId: character.id, blob: res.recording.anchorBlob, exactClone: false };
+            const promptText = String(res.recording.anchorTranscript || text || '').trim();
+            session.anchor = {
+              characterId: character.id,
+              blob: res.recording.anchorBlob,
+              promptText,
+              exactClone: Boolean(promptText),
+              seed: res.recording.seed ?? null,
+            };
             session.upload = res.uploadedFileData || session.upload;
           }
           const clipRecord = await resolveSynthesizedClipRecord({
@@ -1132,7 +1139,14 @@ async function synthesizeTrackedSubtitleTarget(ctx, target) {
   if (signal?.aborted) throw new SynthesisCancelledError();
   if (!ctx.isCurrent()) throw new StaleSubtitleInputError();
   if (!voiceSession.anchor && res.recording?.anchorBlob) {
-    voiceSession.anchor = { characterId: character.id, blob: res.recording.anchorBlob, exactClone: false };
+    const promptText = String(res.recording.anchorTranscript || text || '').trim();
+    voiceSession.anchor = {
+      characterId: character.id,
+      blob: res.recording.anchorBlob,
+      promptText,
+      exactClone: Boolean(promptText),
+      seed: res.recording.seed ?? null,
+    };
     voiceSession.upload = res.uploadedFileData || voiceSession.upload;
   }
   const durationSeconds = await resolveRecordingDuration(res.recording);

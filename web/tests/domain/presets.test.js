@@ -126,7 +126,7 @@ test('validateGenerationInput supports Exact transcript match for uploaded sampl
   assert.equal(exact.instruction, '');
 });
 
-test('inferScriptStyleInstruction, resolveStyleInstruction, and autoFormatKhmer guide locked voices from writing format', () => {
+test('automatic style is neutral for locked voices while explicit styles and unlocked inference remain available', () => {
   assert.equal(inferScriptStyleInstruction('សួស្តីអ្នកទាំងអស់គ្នា'), '');
   assert.match(inferScriptStyleInstruction('តើអ្នកសុខសប្បាយជាទេ?'), /inquisitive tone/i);
   assert.match(inferScriptStyleInstruction('អបអរសាទរខ្លាំងណាស់!'), /energetic upbeat/i);
@@ -148,7 +148,30 @@ test('inferScriptStyleInstruction, resolveStyleInstruction, and autoFormatKhmer 
     styleMode: STYLE_MODES.AUTO,
   });
   assert.equal(lockedStyled.text, 'តម្លៃ ម្ភៃប្រាំដុល្លារ សម្រាប់ថ្ងៃនេះ!');
-  assert.match(lockedStyled.instruction, /energetic upbeat/i);
+  assert.equal(lockedStyled.instruction, '');
+
+  const explicitlyStyled = validateGenerationInput({
+    script: 'តម្លៃ $25 សម្រាប់ថ្ងៃនេះ!',
+    character: SAMPLE_CHARACTER,
+    guidance: 2,
+    steps: 10,
+    seed: '10',
+    hasLockedAudio: true,
+    exactClone: false,
+    styleMode: STYLE_MODES.FORMAL,
+  });
+  assert.match(explicitlyStyled.instruction, /news broadcast/i);
+
+  const inferredUnlocked = validateGenerationInput({
+    script: 'តម្លៃ $25 សម្រាប់ថ្ងៃនេះ!',
+    character: SAMPLE_CHARACTER,
+    guidance: 2,
+    steps: 10,
+    seed: '10',
+    hasLockedAudio: false,
+    styleMode: STYLE_MODES.AUTO,
+  });
+  assert.match(inferredUnlocked.instruction, /energetic upbeat/i);
 
   const exactOverridesStyle = validateGenerationInput({
     script: 'អបអរសាទរ!',

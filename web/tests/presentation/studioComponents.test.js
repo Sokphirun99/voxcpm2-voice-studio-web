@@ -177,6 +177,25 @@ test('simple AudioPlayer shows plain-language progress and keeps cache details o
   });
 });
 
+test('AudioPlayer renders the accessible voice match badge and failed match guidance', async () => {
+  await withViteSsr(async vite => {
+    const { StudioProvider } = await vite.ssrLoadModule('/src/presentation/StudioContext.jsx');
+    const { AudioPlayer } = await vite.ssrLoadModule('/src/presentation/components/AudioPlayer.jsx');
+    const html = renderToStaticMarkup(React.createElement(
+      StudioProvider,
+      { services: createStubServices() },
+      React.createElement(AudioPlayer, {
+        mode: 'simple',
+        recording: { id: 'take-fail', voiceVerification: { verdict: 'fail', speakerSimilarity: 0.44, attempts: 3 } },
+        activeCharacter: CHAR_NISA,
+        status: { message: 'Audio ready', error: false },
+      })
+    ));
+    assert.match(html, /class="voice-match-badge is-fail"[^>]*>Voice match · 44% \(retried 2×\)/);
+    assert.match(html, /clearer 3–10 second sample or checking its transcript/);
+  });
+});
+
 test('VoiceControls displays locked dropdown label, uploaded filename, anchor warning, and busy guards', async () => {
   await withViteSsr(async vite => {
     const { VoiceControls } = await vite.ssrLoadModule('/src/presentation/components/VoiceControls.jsx');
@@ -243,6 +262,20 @@ test('VoiceControls displays locked dropdown label, uploaded filename, anchor wa
     assert.match(generatedHtml, /id="master-audio"[^>]*checked=""/);
     assert.match(generatedHtml, /id="auto-format-khmer"[^>]*checked=""/);
     assert.match(generatedHtml, /id="lock-seed"[^>]*checked=""/);
+    assert.ok(generatedHtml.includes('id="verify-voice-consistency"'));
+
+    const transcribeHtml = renderToStaticMarkup(React.createElement(VoiceControls, {
+      characters: BUILT_IN_VOICES,
+      anchors: { [CHAR_NISA.id]: { characterId: CHAR_NISA.id, source: 'upload', promptText: '', blob: new Blob(['RIFF']) } },
+      activeCharacter: CHAR_NISA,
+      activeAnchor: { characterId: CHAR_NISA.id, source: 'upload', promptText: '', blob: new Blob(['RIFF']) },
+      anchorWarning: null, busy: false,
+      options: { guidance: 2, steps: 10, seed: '' }, lastSeed: null, transcriptRef: { current: null },
+      mediaSubtitleGateway: { transcribeVideo: async () => ({ segments: [] }) },
+      actions: { onSelectCharacter() {}, onOpenNewCharacter() {}, onUploadSample() {}, onResetVoice() {}, onUpdateAnchor() {}, onChangeOption() {} },
+    }));
+    assert.match(transcribeHtml, /id="transcribe-anchor-btn"/);
+    assert.match(transcribeHtml, /Auto-transcribe sample/);
 
     const customStyleHtml = renderToStaticMarkup(
       React.createElement(VoiceControls, {
@@ -456,7 +489,7 @@ test('finalizeCharacterGeneration pins first take and guards against mid-flight 
     const logger = { error() {} };
     const result = {
       uploadedFileData: { path: '/tmp/u.wav' },
-      recording: { id: 'take-1', anchorBlob: new Blob(['RIFF']), anchorTranscript: 'សួស្តី' },
+      recording: { id: 'take-1', anchorBlob: new Blob(['RIFF']), anchorTranscript: ' សួស្តី ', seed: 58 },
     };
 
     const pinnedCalls = [];
@@ -481,6 +514,9 @@ test('finalizeCharacterGeneration pins first take and guards against mid-flight 
       logger,
     });
     assert.equal(pinnedCalls.length, 1);
+    assert.equal(pinnedCalls[0].promptText, 'សួស្តី');
+    assert.equal(pinnedCalls[0].exactClone, true);
+    assert.equal(pinnedCalls[0].seed, 58);
     assert.equal(cachedCalls.length, 1);
     assert.equal(actions.rerolledIdsRef.current.has(CHAR_NISA.id), false);
     assert.match(msg, /Locked 1-person voice for Nisa \(char-nisa\)/);
@@ -524,6 +560,8 @@ test('resolveEffectiveSeed uses character defaultSeed only before locking or res
     const { resolveEffectiveSeed } = await vite.ssrLoadModule('/src/presentation/hooks/useCharacterActions.js');
     assert.equal(resolveEffectiveSeed({ rawSeed: '', character: CHAR_NISA, hasAnchor: false, rerolledIds: new Set() }), CHAR_NISA.defaultSeed);
     assert.equal(resolveEffectiveSeed({ rawSeed: '', character: CHAR_NISA, hasAnchor: true, rerolledIds: new Set() }), '');
+    assert.equal(resolveEffectiveSeed({ rawSeed: '', character: CHAR_NISA, hasAnchor: true, rerolledIds: new Set(), anchorSeed: 888 }), 888);
+    assert.equal(resolveEffectiveSeed({ rawSeed: '', character: CHAR_NISA, hasAnchor: true, rerolledIds: new Set(), lockedSeed: 777, anchorSeed: 888 }), 777);
     assert.equal(resolveEffectiveSeed({ rawSeed: '', character: CHAR_NISA, hasAnchor: true, rerolledIds: new Set(), lockedSeed: 777 }), 777);
     assert.equal(resolveEffectiveSeed({ rawSeed: '', character: CHAR_NISA, hasAnchor: true, rerolledIds: new Set([CHAR_NISA.id]), lockedSeed: 777 }), '');
     assert.equal(resolveEffectiveSeed({ rawSeed: '', character: CHAR_NISA, hasAnchor: false, rerolledIds: new Set([CHAR_NISA.id]) }), '');
@@ -716,7 +754,9 @@ test('character actions handle onUpdateAnchor errors, prevent false delete succe
       onMutationLockChange: state => mutationLockStates.push(state),
       findVoiceProjectReference: async () => {
         if (projectLookupGate) await projectLookupGate;
-        if (projectLookupShouldThrow) throw new Error('Project storage is unavailable.');
+        if (projectLookupShouldThrow) {
+          throw new Error('Project storage is unavailable.\r\nError stack details\r\n at storage.js:1');
+        }
         if (injectEditorReferenceAfterLookup) {
           currentProjectSnapshots = [{ id: 'new-editor-ref', title: 'Changed during check', payload: { voiceId: customChar.id } }];
           injectEditorReferenceAfterLookup = false;
@@ -786,7 +826,8 @@ test('character actions handle onUpdateAnchor errors, prevent false delete succe
     projectLookupShouldThrow = true;
     await handlers.handleDeleteCharacter(customChar.id);
     assert.equal(deleteAttempts, 0);
-    assert.match(statuses.at(-1).message, /Nothing was deleted/);
+    assert.match(statuses.at(-1).message, /Could not verify whether a project uses this voice\. Nothing was deleted; Project storage is unavailable\./);
+    assert.doesNotMatch(statuses.at(-1).message, /Error stack details|storage\.js|[\r\n]/);
     projectLookupShouldThrow = false;
 
     // The editor is checked again after saved-project verification, immediately before delete.

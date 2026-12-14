@@ -3,6 +3,7 @@
  */
 
 import { StorageError } from '../domain/errors.js';
+import { MAX_SEED } from '../domain/presets.js';
 import { ensureAudioWavBlob } from '../domain/wavCodec.js';
 import { StorageUnavailableError, buildStorageApiUrl, requestStorageJson } from './httpStorageClient.js';
 
@@ -10,6 +11,14 @@ const ANCHOR_PAGE_LIMIT = 200;
 const MIGRATED_STORAGE_KEY = 'voxcpm.dockerAnchorsMigrated.v2';
 const DEFAULT_AUDIO_MIME = 'audio/wav';
 const OCTET_STREAM_MIME = 'application/octet-stream';
+
+function normalizeAnchorSeed(value) {
+  if (value === null || value === undefined || value === '') return null;
+  const clean = typeof value === 'string' ? value.trim() : value;
+  if (clean === '') return null;
+  const seed = typeof clean === 'string' ? Number(clean) : clean;
+  return Number.isInteger(seed) && seed >= 0 && seed <= MAX_SEED ? seed : null;
+}
 
 /**
  * Strips MIME parameters and treats generic binary octet-stream as unspecified so audio defaults apply.
@@ -101,6 +110,7 @@ async function uploadRemoteAnchor({ fetchImpl, baseUrl, characterId, anchor }) {
     fileName,
     promptText: anchor.promptText || '',
     exactClone: Boolean(anchor.exactClone),
+    seed: normalizeAnchorSeed(anchor.seed),
   }));
   formData.set('audio', audioFile);
   const url = buildStorageApiUrl(baseUrl, `/anchors/${encodeURIComponent(characterId)}`);

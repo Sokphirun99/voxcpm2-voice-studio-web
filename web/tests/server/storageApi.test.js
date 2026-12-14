@@ -110,12 +110,13 @@ test('storage API persists characters, anchors, binary audio across store restar
     // Upload WAV anchor via multipart/form-data
     const wavBytes = createValidWavBytes([100, -200, 300, -400]);
     const form = new FormData();
-    form.set('metadata', JSON.stringify({ label: 'Sokha Host', source: 'generated', fileName: 'sokha.wav', promptText: 'សួស្តី', exactClone: true }));
+    form.set('metadata', JSON.stringify({ label: 'Sokha Host', source: 'generated', fileName: 'sokha.wav', promptText: 'សួស្តី', exactClone: true, seed: 123456 }));
     form.set('audio', new File([wavBytes], 'sokha.wav', { type: 'audio/wav' }));
     const putAnchor = await invokeApp(handler, { method: 'PUT', urlPath: '/api/v1/anchors/char-video-1', body: form });
     assert.equal(putAnchor.status, 200);
     assert.equal(putAnchor.json().data.anchor.sizeBytes, wavBytes.byteLength);
     assert.equal(putAnchor.json().data.anchor.exactClone, true);
+    assert.equal(putAnchor.json().data.anchor.seed, 123456);
 
     // Stream binary audio and verify security headers
     const audioRes = await invokeApp(handler, { urlPath: '/api/v1/anchors/char-video-1/audio' });
@@ -141,6 +142,16 @@ test('storage API persists characters, anchors, binary audio across store restar
     });
     assert.equal(patchRes.status, 200);
     assert.equal(patchRes.json().data.anchor.exactClone, false);
+    assert.equal(patchRes.json().data.anchor.seed, 123456);
+
+    const seedPatch = await invokeApp(handler, {
+      method: 'PATCH',
+      urlPath: '/api/v1/anchors/char-video-1',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ seed: 789 }),
+    });
+    assert.equal(seedPatch.status, 200);
+    assert.equal(seedPatch.json().data.anchor.seed, 789);
 
     // Soft-delete character hides both character and anchor
     const delRes = await invokeApp(handler, { method: 'DELETE', urlPath: '/api/v1/characters/char-video-1' });

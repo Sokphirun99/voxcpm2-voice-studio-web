@@ -41,7 +41,10 @@ function handleGenerationFailure(error, { setStatus, onFailure, onValidationFiel
  * @param {{ completed: number, total: number, characterName?: string }} progress - Chunk progress info.
  * @returns {string} Human-readable progress message.
  */
-function formatProgressMessage({ completed, total, characterName }) {
+function formatProgressMessage({ completed, total, characterName, voiceConsistencyRetry, attempt, maxAttempts }) {
+  if (voiceConsistencyRetry) {
+    return `Voice match is below target. Retrying part ${completed + 1} (${attempt + 1}/${maxAttempts})…`;
+  }
   if (total <= 1) return 'Generating speech. The first request may take longer while the model loads.';
   if (characterName) return `Generating part ${completed + 1} of ${total} (${characterName})…`;
   return `Generating part ${completed + 1} of ${total} with the same character voice…`;

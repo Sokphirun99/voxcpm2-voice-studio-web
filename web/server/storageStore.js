@@ -210,10 +210,19 @@ function toPublicAnchor(record) {
     sha256: record.sha256,
     promptText: record.promptText || '',
     exactClone: Boolean(record.exactClone),
+    seed: normalizeAnchorSeed(record.seed),
     created_at: record.created_at,
     updated_at: record.updated_at,
     audioUrl: `/api/v1/anchors/${encodeURIComponent(record.characterId)}/audio`,
   };
+}
+
+function normalizeAnchorSeed(value) {
+  if (value === null || value === undefined || value === '') return null;
+  const clean = typeof value === 'string' ? value.trim() : value;
+  if (clean === '') return null;
+  const seed = typeof clean === 'string' ? Number(clean) : clean;
+  return Number.isInteger(seed) && seed >= 0 && seed <= 4294967295 ? seed : null;
 }
 
 /**
@@ -261,6 +270,7 @@ function buildAnchorRow({ id, meta, mimeType, sizeBytes, sha256, audioFile, exis
     sha256,
     promptText: typeof meta?.promptText === 'string' ? meta.promptText : '',
     exactClone: Boolean(meta?.exactClone),
+    seed: normalizeAnchorSeed(meta?.seed === undefined ? existing?.seed : meta.seed),
     audioFile,
     created_at: isCreated ? nowIso : existing.created_at,
     updated_at: nowIso,
@@ -364,6 +374,7 @@ function patchAnchorRecord(ctx, rawId, patch) {
       ...existing,
       ...(patch?.promptText !== undefined ? { promptText: String(patch.promptText) } : {}),
       ...(patch?.exactClone !== undefined ? { exactClone: Boolean(patch.exactClone) } : {}),
+      ...(patch?.seed !== undefined ? { seed: normalizeAnchorSeed(patch.seed) } : {}),
       updated_at: new Date().toISOString(),
     };
     catalog.anchors[id] = updated;

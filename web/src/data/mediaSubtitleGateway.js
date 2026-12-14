@@ -9,6 +9,7 @@ const TRANSCRIBE_ENDPOINT = '/media_api/transcribe';
 const TRANSLATE_ENDPOINT = '/media_api/translate';
 const BURN_ENDPOINT = '/media_api/burn';
 const VERIFY_SPEECH_ENDPOINT = '/media_api/verify-speech';
+const VERIFY_VOICE_ENDPOINT = '/media_api/verify-voice';
 const DUB_ENDPOINT = '/media_api/dub';
 const HEALTH_TIMEOUT_MS = 3000;
 const MODEL_READINESS_DEFAULTS = Object.freeze({
@@ -111,6 +112,21 @@ function buildVerifySpeechFormData({ blob, expectedText, language = 'km', fileNa
   return form;
 }
 
+/**
+ * Builds the multipart form payload for locked voice identity and audio-health verification.
+ * @param {object} spec - Reference/candidate audio and verification options.
+ * @returns {FormData} Multipart payload for `/media_api/verify-voice`.
+ */
+function buildVerifyVoiceFormData({ referenceBlob, candidateBlob, expectedText = '', language = 'km', checkWords = false }) {
+  const form = new FormData();
+  form.append('reference_file', referenceBlob, 'voice-reference.wav');
+  form.append('candidate_file', candidateBlob, 'voice-candidate.wav');
+  form.append('expected_text', String(expectedText || ''));
+  form.append('language', language || 'km');
+  form.append('check_words', String(Boolean(checkWords)));
+  return form;
+}
+
 function appendOptionalDubMixFields(form, mixSettings) {
   if (!mixSettings || typeof mixSettings !== 'object') return;
   const { originalVolume, dubVolume, duckVolume } = mixSettings;
@@ -173,7 +189,7 @@ function buildDubVideoFormData({
 /**
  * Creates the local Video Subtitle Gateway backed by `/media_api`.
  * Inputs: optional `{ fetchImpl, logger }`.
- * Outputs: `{ checkHealth, transcribeVideo, translateSegments, burnSubtitles, verifySpeech, exportDubbedVideo }`.
+ * Outputs: `{ checkHealth, transcribeVideo, translateSegments, burnSubtitles, verifySpeech, verifyVoice, exportDubbedVideo }`.
  * Side effects: performs HTTP multipart/JSON calls against `/media_api`.
  * Failure modes: throws SynthesisCancelledError on abort or SynthesisError on network/server failure.
  * @param {{ fetchImpl?: typeof fetch, logger?: { error?: Function, warn?: Function } }} [deps] - Gateway dependencies.
@@ -295,6 +311,23 @@ export function createMediaSubtitleGateway({ fetchImpl = globalThis.fetch, logge
         if (err instanceof SynthesisError) throw err;
         logger?.error?.('mediaSubtitleGateway.verifySpeech', err);
         throw new SynthesisError('Could not reach the local speech verification service on port 8810.');
+      }
+    },
+
+    async verifyVoice({ referenceBlob, candidateBlob, expectedText = '', language = 'km', checkWords = false, signal }) {
+      try {
+        const res = await fetchImpl(VERIFY_VOICE_ENDPOINT, {
+          method: 'POST',
+          body: buildVerifyVoiceFormData({ referenceBlob, candidateBlob, expectedText, language, checkWords }),
+          signal,
+        });
+        if (!res.ok) throw new SynthesisError(await readHttpErrorDetail(res, 'Could not verify locked voice match'), { status: res.status });
+        return await res.json();
+      } catch (err) {
+        if (isAbortError(err)) throw new SynthesisCancelledError('Voice verification cancelled.');
+        if (err instanceof SynthesisError) throw err;
+        logger?.error?.('mediaSubtitleGateway.verifyVoice', err);
+        throw new SynthesisError('Could not reach the local voice verification service on port 8810.');
       }
     },
 

@@ -4093,6 +4093,45 @@ a {
   background: color-mix(in srgb, var(--error) 14%, transparent);
 }
 
+.voice-match-summary {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 8px 0;
+}
+
+.voice-match-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.voice-match-badge.is-pass {
+  color: var(--online);
+  background: color-mix(in srgb, var(--online) 14%, transparent);
+}
+
+.voice-match-badge.is-warn {
+  color: var(--offline);
+  background: color-mix(in srgb, var(--offline) 16%, transparent);
+}
+
+.voice-match-badge.is-fail {
+  color: var(--error);
+  background: color-mix(in srgb, var(--error) 14%, transparent);
+}
+
+.voice-match-hint {
+  color: var(--muted);
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
+}
+
 .speech-verify-copy {
   color: var(--text);
   overflow-wrap: anywhere;

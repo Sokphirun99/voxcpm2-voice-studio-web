@@ -99,6 +99,13 @@ test('subtitleTts resolves active speech text, Khmer auto-formatting, signatures
   assert.equal(enCmd.autoFormatKhmer, false);
   assert.equal(enCmd.seed, '');
 
+  const anchoredSeedCmd = buildSubtitleSynthesisCommand({
+    text: 'Good morning.',
+    character: { id: 'char-nisa', name: 'Nisa', defaultSeed: 12345 },
+    anchor: { blob: new Blob(['x']), exactClone: false, seed: 6789 },
+  });
+  assert.equal(anchoredSeedCmd.seed, 6789);
+
   assert.equal(buildVoiceoverDownloadFilename({ name: 'clip.mp4' }, '-frame-01'), 'clip-frame-01.wav');
   assert.equal(buildVoiceoverDownloadFilename(null, '-voiceover'), 'subtitle-voiceover.wav');
 });

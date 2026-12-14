@@ -351,7 +351,9 @@ export function isSubtitleVoiceoverTargetCurrent({
  */
 export function buildSubtitleSynthesisCommand({ text, character, anchor = null, cachedUpload = null, seed = '', pronunciationRules, terminology, sourceLanguage }) {
   const cleanText = String(text || '').trim();
-  const effectiveSeed = seed != null && seed !== '' ? seed : (!anchor && character?.defaultSeed != null ? character.defaultSeed : '');
+  const effectiveSeed = seed != null && seed !== ''
+    ? seed
+    : (anchor?.seed != null ? anchor.seed : (!anchor && character?.defaultSeed != null ? character.defaultSeed : ''));
   const command = {
     script: cleanText,
     character,

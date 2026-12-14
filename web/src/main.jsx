@@ -87,6 +87,8 @@ function createStudioServices() {
       synthesisCache,
       glossaryRepository,
       terminologyRepository,
+      voiceVerifier: mediaSubtitleGateway,
+      logger,
     }),
     lockReferenceAudio: createLockReferenceAudioUseCase(),
     voiceLibrary: createVoiceLibraryUseCases({ voiceRepository: localVoices, remoteRepository: remoteVoices }),
