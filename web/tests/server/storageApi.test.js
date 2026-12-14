@@ -827,3 +827,48 @@ test('verifyStorageIntegrity rejects malformed or invalid terminology.json docum
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('storage store persists and returns versioned voiceVerification metadata on synthesis cache entries', async () => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), 'voxcpm-cache-verify-'));
+  try {
+    const store = createStorageStore({ dataDir });
+    const cacheKey = 'a'.repeat(64);
+    const wavBytes = new Uint8Array([
+      0x52, 0x49, 0x46, 0x46, 0x24, 0x00, 0x00, 0x00,
+      0x57, 0x41, 0x56, 0x45, 0x66, 0x6d, 0x74, 0x20,
+    ]);
+    const saved = await store.putCacheEntry({
+      key: cacheKey,
+      bytes: wavBytes,
+      mimeType: 'audio/wav',
+      metadata: {
+        characterId: 'char-nisa',
+        seed: 777,
+        voiceVerification: {
+          version: 1,
+          policyVersion: 1,
+          status: 'verified',
+          verdict: 'pass',
+          speakerSimilarity: 0.88,
+          speakerVerdict: 'pass',
+          combinedScore: 0.88,
+          attempts: 1,
+          audioHealth: { isTooShort: false, isMostlySilent: false, isClipped: false, durationAnomaly: false },
+          reasons: [],
+          model: '3dspeaker-campplus-zh-en-16k',
+        },
+      },
+    });
+    assert.equal(saved.voiceVerification.version, 1);
+    assert.equal(saved.voiceVerification.policyVersion, 1);
+    assert.equal(saved.voiceVerification.status, 'verified');
+    assert.equal(saved.voiceVerification.speakerSimilarity, 0.88);
+
+    const loaded = await store.getCacheEntry(cacheKey);
+    assert.equal(loaded.voiceVerification.status, 'verified');
+    assert.equal(loaded.voiceVerification.version, 1);
+    assert.equal(loaded.voiceVerification.speakerSimilarity, 0.88);
+  } finally {
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});

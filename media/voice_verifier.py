@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import math
 import threading
+from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -20,6 +22,10 @@ from diarizer import (
 )
 
 VOICE_VERIFIER_MODEL_ID = "3dspeaker-campplus-zh-en-16k"
+VOICE_VERIFICATION_SCHEMA_VERSION = 1
+VOICE_VERIFICATION_POLICY_VERSION = 1
+DEFAULT_REFERENCE_CACHE_SIZE = 64
+FILE_HASH_CHUNK_BYTES = 65536
 SAMPLE_RATE = 16000
 MIN_EMBEDDING_SAMPLES = 4800
 EMBEDDING_THREADS = 2
@@ -218,10 +224,15 @@ class VoiceVerificationResult:
     combined_score: float
     reasons: tuple[str, ...]
     model: str = VOICE_VERIFIER_MODEL_ID
+    schema_version: int = VOICE_VERIFICATION_SCHEMA_VERSION
+    policy_version: int = VOICE_VERIFICATION_POLICY_VERSION
+    reference_cache_hit: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize the result using frontend camelCase JSON keys."""
         return {
+            "version": self.schema_version,
+            "policyVersion": self.policy_version,
             "verdict": self.verdict,
             "speakerSimilarity": self.speaker_similarity,
             "speakerVerdict": self.speaker_verdict,
@@ -239,6 +250,11 @@ class VoiceVerificationResult:
             "combinedScore": self.combined_score,
             "reasons": list(self.reasons),
             "model": self.model,
+            "referenceCacheHit": self.reference_cache_hit,
+            "thresholds": {
+                "passSimilarity": SPEAKER_PASS_SIMILARITY,
+                "warnSimilarity": SPEAKER_WARN_SIMILARITY,
+            },
         }
 
 
@@ -275,6 +291,7 @@ def score_voice_match(
     similarity: float,
     health: AudioHealthMetrics,
     speech_check: dict[str, Any] | None = None,
+    reference_cache_hit: bool = False,
 ) -> VoiceVerificationResult:
     """Combine speaker similarity, audio health, and optional word accuracy into one verdict."""
     speaker_similarity = _clamp_similarity(similarity)
@@ -304,7 +321,23 @@ def score_voice_match(
         speech_check=speech_check,
         combined_score=combined_score,
         reasons=reasons,
+        reference_cache_hit=reference_cache_hit,
     )
+
+
+def hash_audio_file(path: Path) -> str:
+    """Compute a deterministic SHA-256 hex digest over an audio file's raw bytes."""
+    digest = hashlib.sha256()
+    with open(Path(path), "rb") as handle:
+        while chunk := handle.read(FILE_HASH_CHUNK_BYTES):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def hash_audio_samples(samples: np.ndarray) -> str:
+    """Compute a deterministic SHA-256 hex digest over normalized float32 waveform samples."""
+    contiguous = np.ascontiguousarray(samples, dtype=np.float32)
+    return hashlib.sha256(contiguous.tobytes()).hexdigest()
 
 
 def _load_wav_samples(wav_path: Path) -> np.ndarray:
@@ -318,11 +351,59 @@ def _load_wav_samples(wav_path: Path) -> np.ndarray:
 class LocalVoiceVerifier:
     """Thread-safe lazy sherpa-onnx CAM++ speaker embedding extractor for locked voices."""
 
-    def __init__(self, cache_dir: Path = DEFAULT_DIARIZATION_DIR, auto_download: bool = False) -> None:
+    def __init__(
+        self,
+        cache_dir: Path = DEFAULT_DIARIZATION_DIR,
+        auto_download: bool = False,
+        max_reference_cache_entries: int = DEFAULT_REFERENCE_CACHE_SIZE,
+    ) -> None:
         self._cache_dir = Path(cache_dir)
         self._auto_download = bool(auto_download)
         self._lock = threading.Lock()
         self._extractor: Any = None
+        self._max_reference_cache_entries = max(1, int(max_reference_cache_entries))
+        self._reference_cache: OrderedDict[str, np.ndarray] = OrderedDict()
+        self._reference_cache_hits = 0
+        self._reference_cache_misses = 0
+
+    def get_cached_reference_embedding(self, cache_key: str) -> np.ndarray | None:
+        """Return a cached L2-normalized reference embedding by key, updating LRU recency."""
+        if not cache_key:
+            return None
+        with self._lock:
+            cached = self._reference_cache.get(cache_key)
+            if cached is None:
+                return None
+            self._reference_cache.move_to_end(cache_key)
+            self._reference_cache_hits += 1
+            return cached
+
+    def cache_reference_embedding(self, cache_key: str, embedding: np.ndarray) -> None:
+        """Store a normalized reference embedding in the bounded thread-safe LRU cache."""
+        if not cache_key:
+            return
+        with self._lock:
+            self._reference_cache[cache_key] = embedding
+            self._reference_cache.move_to_end(cache_key)
+            while len(self._reference_cache) > self._max_reference_cache_entries:
+                self._reference_cache.popitem(last=False)
+
+    def reference_cache_stats(self) -> dict[str, int]:
+        """Return reference embedding cache hit/miss counts and occupancy."""
+        with self._lock:
+            return {
+                "hits": self._reference_cache_hits,
+                "misses": self._reference_cache_misses,
+                "size": len(self._reference_cache),
+                "maxSize": self._max_reference_cache_entries,
+            }
+
+    def clear_reference_cache(self) -> None:
+        """Evict all cached reference embeddings and reset cache counters."""
+        with self._lock:
+            self._reference_cache.clear()
+            self._reference_cache_hits = 0
+            self._reference_cache_misses = 0
 
     def is_ready(self) -> bool:
         """Return True when the CAM++ embedding ONNX model is cached locally."""
@@ -378,19 +459,58 @@ class LocalVoiceVerifier:
         """Load a PCM WAV clip and return its L2-normalized CAM++ voice embedding."""
         return self._embed_samples(_load_wav_samples(Path(wav_path)))
 
+    def verify_with_reference_embedding(
+        self,
+        reference_embedding: np.ndarray,
+        candidate_wav: Path,
+        expected_text: str = "",
+        speech_check: dict[str, Any] | None = None,
+        reference_cache_hit: bool = True,
+    ) -> VoiceVerificationResult:
+        """Score a candidate clip against a precomputed reference embedding without re-embedding reference."""
+        candidate_samples = _load_wav_samples(Path(candidate_wav))
+        health = analyze_audio_health(candidate_samples, SAMPLE_RATE, expected_text)
+        if candidate_samples.size < MIN_EMBEDDING_SAMPLES:
+            return score_voice_match(0.0, health, speech_check, reference_cache_hit=reference_cache_hit)
+        similarity = compute_cosine_similarity(reference_embedding, self._embed_samples(candidate_samples))
+        return score_voice_match(similarity, health, speech_check, reference_cache_hit=reference_cache_hit)
+
+    def _resolve_reference_embedding(
+        self,
+        reference_wav: Path,
+        reference_cache_key: str | None = None,
+    ) -> tuple[np.ndarray, bool]:
+        """Load or reuse the L2-normalized reference embedding for `reference_wav`."""
+        if reference_cache_key:
+            cached = self.get_cached_reference_embedding(reference_cache_key)
+            if cached is not None:
+                return cached, True
+        reference_samples = _load_wav_samples(Path(reference_wav))
+        sample_key = reference_cache_key or hash_audio_samples(reference_samples)
+        if not reference_cache_key:
+            cached = self.get_cached_reference_embedding(sample_key)
+            if cached is not None:
+                return cached, True
+        with self._lock:
+            self._reference_cache_misses += 1
+        embedding = self._embed_samples(reference_samples)
+        self.cache_reference_embedding(sample_key, embedding)
+        return embedding, False
+
     def verify_pair(
         self,
         reference_wav: Path,
         candidate_wav: Path,
         expected_text: str = "",
         speech_check: dict[str, Any] | None = None,
+        reference_cache_key: str | None = None,
     ) -> VoiceVerificationResult:
         """Compare a candidate TTS clip against a locked reference voice and audio-health rules."""
-        reference_samples = _load_wav_samples(Path(reference_wav))
-        candidate_samples = _load_wav_samples(Path(candidate_wav))
-        ref_embedding = self._embed_samples(reference_samples)
-        health = analyze_audio_health(candidate_samples, SAMPLE_RATE, expected_text)
-        if candidate_samples.size < MIN_EMBEDDING_SAMPLES:
-            return score_voice_match(0.0, health, speech_check)
-        similarity = compute_cosine_similarity(ref_embedding, self._embed_samples(candidate_samples))
-        return score_voice_match(similarity, health, speech_check)
+        ref_embedding, cache_hit = self._resolve_reference_embedding(reference_wav, reference_cache_key)
+        return self.verify_with_reference_embedding(
+            ref_embedding,
+            candidate_wav,
+            expected_text=expected_text,
+            speech_check=speech_check,
+            reference_cache_hit=cache_hit,
+        )

@@ -721,6 +721,8 @@ def test_verify_voice_returns_voice_health_schema_and_cleans_job_dir(tmp_path: P
     assert res.status_code == 200, res.text
     body = res.json()
     assert set(body) == {
+        "version",
+        "policyVersion",
         "verdict",
         "speakerSimilarity",
         "speakerVerdict",
@@ -729,6 +731,8 @@ def test_verify_voice_returns_voice_health_schema_and_cleans_job_dir(tmp_path: P
         "combinedScore",
         "reasons",
         "model",
+        "referenceCacheHit",
+        "thresholds",
     }
     assert set(body["audioHealth"]) == {
         "durationSec",

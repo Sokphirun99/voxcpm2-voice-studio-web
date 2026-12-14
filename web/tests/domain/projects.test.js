@@ -348,9 +348,9 @@ test('domain projects: voice profile reference detection covers nested and cycli
   assert.equal(projectReferencesVoiceProfile(project, 'char-explicit'), true);
   assert.equal(projectReferencesVoiceProfile(project, 'char-character'), true);
   assert.equal(projectReferencesVoiceProfile(project, 'char-speaker-only'), true);
-  assert.equal(projectReferencesVoiceProfile(project, 'char-generated-take'), false);
-  assert.equal(projectReferencesVoiceProfile(project, 'char-generated-settings'), false);
-  assert.equal(projectReferencesVoiceProfile(project, 'char-malis'), false);
+  assert.equal(projectReferencesVoiceProfile(project, 'char-generated-take'), true);
+  assert.equal(projectReferencesVoiceProfile(project, 'char-generated-settings'), true);
+  assert.equal(projectReferencesVoiceProfile(project, 'char-malis'), true);
   assert.equal(projectReferencesVoiceProfile(project, 'char-missing'), false);
   assert.equal(projectReferencesVoiceProfile(null, 'char-pisey'), false);
   assert.equal(projectReferencesVoiceProfile(project, ''), false);

@@ -611,7 +611,6 @@ export function projectReferencesVoiceProfile(project, voiceId) {
     visited.add(value);
     if (Array.isArray(value)) return value.some(visit);
     return Object.entries(value).some(([key, nested]) => {
-      if (key === 'takes') return false;
       const isVoiceReferenceField = key === 'voiceId' || key === 'voiceOverrideId' || key === 'characterId';
       const isSpeakerVoiceAssignment = key === 'speakerVoiceMap'
         && nested !== null

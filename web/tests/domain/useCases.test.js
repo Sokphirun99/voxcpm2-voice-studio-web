@@ -271,7 +271,10 @@ test('voice consistency degrades cleanly when the optional verification service 
   });
   assert.equal(calls.length, 1);
   assert.ok(result.recording.blob instanceof Blob);
-  assert.equal(result.recording.voiceVerification, undefined);
+  assert.equal(result.recording.voiceVerification.status, 'unavailable');
+  assert.equal(result.recording.voiceVerification.verdict, 'unavailable');
+  assert.equal(result.recording.voiceVerification.version, 1);
+  assert.deepEqual(result.recording.voiceVerification.reasons, ['503 offline']);
   assert.equal(warnings.length, 1);
 });
 
@@ -446,20 +449,13 @@ test('voiceLibrary use cases create, list, and delete custom characters via Voic
   assert.equal(remaining.length, 0);
 });
 
-test('voice project reference lookup ignores soft-deleted snapshots and verifies active project sources', async () => {
+test('voice project reference lookup preserves soft-deleted remote, soft-deleted local-only, and active project safeguards', async () => {
   const inventoryCalls = [];
   let inventory = [
     {
       id: 'deleted-remote',
       title: 'Deleted dub',
       deletedAt: '2026-12-01T00:00:00.000Z',
-      payload: { voiceId: 'char-pisey' },
-    },
-    {
-      id: 'deleted-local',
-      title: 'Deleted offline copy',
-      deletedAt: '2026-12-01T00:00:00.000Z',
-      localOnly: true,
       payload: { voiceId: 'char-pisey' },
     },
     { id: 'active-other', title: 'No match', deletedAt: null, payload: { voiceId: 'char-other' } },
@@ -473,21 +469,32 @@ test('voice project reference lookup ignores soft-deleted snapshots and verifies
     },
   });
 
-  assert.equal(await useCase.execute('char-pisey'), null);
+  assert.deepEqual(await useCase.execute('char-pisey'), {
+    id: 'deleted-remote',
+    title: 'Deleted dub',
+    deletedAt: '2026-12-01T00:00:00.000Z',
+  });
+  inventory = [{
+    id: 'deleted-local',
+    title: 'Deleted offline copy',
+    deletedAt: '2026-12-01T00:00:00.000Z',
+    localOnly: true,
+    payload: { segments: [{ takes: [{ id: 'take-1', settings: { voiceId: 'char-pisey' } }] }] },
+  }];
+  assert.deepEqual(await useCase.execute('char-pisey'), {
+    id: 'deleted-local',
+    title: 'Deleted offline copy',
+    deletedAt: '2026-12-01T00:00:00.000Z',
+    localOnly: true,
+  });
   inventory = [{ id: 'active-remote', title: 'Saved dub', deletedAt: null, payload: { voiceId: 'char-pisey' } }];
   assert.deepEqual(await useCase.execute('char-pisey'), {
     id: 'active-remote',
     title: 'Saved dub',
     deletedAt: null,
   });
-  inventory = [{ id: 'active-local', title: 'Offline dub', localOnly: true, payload: { voiceId: 'char-pisey' } }];
-  assert.deepEqual(await useCase.execute('char-pisey'), {
-    id: 'active-local',
-    title: 'Offline dub',
-    deletedAt: null,
-    localOnly: true,
-  });
-  assert.equal(inventoryCalls.length, 3);
+  assert.equal(await useCase.execute('char-unused'), null);
+  assert.equal(inventoryCalls.length, 4);
 });
 
 test('voice project reference lookup identifies local-only project references', async () => {
@@ -511,8 +518,8 @@ test('voice project reference lookup identifies local-only project references', 
   });
 });
 
-test('voice project reference lookup checks paired remote and local-only copies independently', async () => {
-  let inventory = [
+test('voice project reference lookup fails closed on conflicting remote and local-only project IDs', async () => {
+  const inventory = [
     { id: 'shared-project', title: 'Saved dub', localOnly: false, payload: { voiceId: 'char-other' } },
     { id: 'shared-project', title: 'Offline dub', localOnly: true, payload: { voiceId: 'char-pisey' } },
   ];
@@ -520,14 +527,7 @@ test('voice project reference lookup checks paired remote and local-only copies 
     projectRepository: { async loadProjectReferenceInventory() { return inventory; } },
   });
 
-  assert.deepEqual(await useCase.execute('char-pisey'), {
-    id: 'shared-project',
-    title: 'Offline dub',
-    deletedAt: null,
-    localOnly: true,
-  });
-  inventory = inventory.map(project => ({ ...project, payload: { voiceId: 'char-other' } }));
-  assert.equal(await useCase.execute('char-pisey'), null);
+  await assert.rejects(useCase.execute('char-pisey'), /duplicate project snapshot/);
 });
 
 test('voice project reference lookup blocks deletion for an otherwise unlisted local recovery draft', async () => {

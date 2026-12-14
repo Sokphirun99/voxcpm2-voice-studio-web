@@ -204,7 +204,7 @@ test('strict voice-reference inventory requires readable local storage and rejec
   await assert.rejects(repository.loadProjectReferenceInventory(), /unreadable project inventory/);
 });
 
-test('strict voice-reference inventory validates active server and local-only pagination', async () => {
+test('strict voice-reference inventory validates active, soft-deleted, and local-only pagination', async () => {
   const remoteIds = Array.from({ length: 201 }, (_, index) => (
     `10000000-0000-4000-8000-${String(index + 1).padStart(12, '0')}`
   ));
@@ -252,7 +252,7 @@ test('strict voice-reference inventory validates active server and local-only pa
           project: {
             id,
             title: `Project ${id}`,
-            deletedAt: null,
+            deletedAt: id === remoteIds[200] ? '2026-12-01T00:00:00.000Z' : null,
             payload: { voiceId: id === remoteIds[200] ? 'char-pisey' : 'char-other' },
           },
         },
@@ -263,19 +263,19 @@ test('strict voice-reference inventory validates active server and local-only pa
   });
 
   const inventory = await repository.loadProjectReferenceInventory();
-  assert.equal(inventory.length, 202);
+  assert.equal(inventory.length, 203);
   assert.deepEqual(pageUrls, [
-    '/api/v1/projects?limit=200&offset=0',
-    '/api/v1/projects?limit=200&offset=200',
+    '/api/v1/projects?limit=200&offset=0&includeDeleted=true',
+    '/api/v1/projects?limit=200&offset=200&includeDeleted=true',
   ]);
   assert.equal(detailIds.length, 201);
   assert.equal(inventory.some(project => project.id === 'local-only-active'), true);
-  assert.equal(inventory.some(project => project.id === 'local-only-deleted'), false);
-  assert.equal(inventory.find(project => project.id === remoteIds[200]).deletedAt, null);
-  assert.ok(detailUrls.every(url => !url.includes('includeDeleted')));
+  assert.equal(inventory.some(project => project.id === 'local-only-deleted'), true);
+  assert.equal(inventory.find(project => project.id === remoteIds[200]).deletedAt, '2026-12-01T00:00:00.000Z');
+  assert.ok(detailUrls.every(url => url.includes('includeDeleted=true')));
 });
 
-test('strict voice-reference inventory keeps paired remote and local-only snapshots for verification', async () => {
+test('strict voice-reference inventory fails closed on conflicting remote and local-only project IDs', async () => {
   const projectId = '20000000-0000-4000-8000-000000000001';
   const localCopy = {
     id: projectId,
@@ -305,10 +305,7 @@ test('strict voice-reference inventory keeps paired remote and local-only snapsh
     },
   });
 
-  const inventory = await repository.loadProjectReferenceInventory();
-  assert.equal(inventory.length, 2);
-  assert.equal(inventory.find(project => project.localOnly === false).payload.voiceId, 'char-remote');
-  assert.equal(inventory.find(project => project.localOnly === true).payload.voiceId, 'char-local');
+  await assert.rejects(repository.loadProjectReferenceInventory(), /conflicting local-only project/);
 });
 
 test('strict voice-reference inventory fails closed on misleading pagination and detail verification failures', async () => {

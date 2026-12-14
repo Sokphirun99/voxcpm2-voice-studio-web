@@ -193,6 +193,44 @@ test('AudioPlayer renders the accessible voice match badge and failed match guid
     ));
     assert.match(html, /class="voice-match-badge is-fail"[^>]*>Voice match · 44% \(retried 2×\)/);
     assert.match(html, /clearer 3–10 second sample or checking its transcript/);
+
+    const unavailableHtml = renderToStaticMarkup(React.createElement(
+      StudioProvider,
+      { services: createStubServices() },
+      React.createElement(AudioPlayer, {
+        mode: 'simple',
+        recording: { id: 'take-unavail', voiceVerification: { version: 1, status: 'unavailable', verdict: 'unavailable', attempts: 1 } },
+        activeCharacter: CHAR_NISA,
+        status: { message: 'Audio ready', error: false },
+      })
+    ));
+    assert.match(unavailableHtml, /data-verification-status="unavailable"/);
+    assert.match(unavailableHtml, /Voice match · Unavailable/);
+
+    const skippedDisabledHtml = renderToStaticMarkup(React.createElement(
+      StudioProvider,
+      { services: createStubServices() },
+      React.createElement(AudioPlayer, {
+        mode: 'simple',
+        recording: { id: 'take-skip', voiceVerification: { version: 1, status: 'skipped', verdict: 'skipped', skipReason: 'disabled', attempts: 1 } },
+        activeCharacter: CHAR_NISA,
+        status: { message: 'Audio ready', error: false },
+      })
+    ));
+    assert.match(skippedDisabledHtml, /data-verification-status="skipped"/);
+    assert.match(skippedDisabledHtml, /Voice match · Skipped/);
+
+    const skippedNoRefHtml = renderToStaticMarkup(React.createElement(
+      StudioProvider,
+      { services: createStubServices() },
+      React.createElement(AudioPlayer, {
+        mode: 'simple',
+        recording: { id: 'take-noref', voiceVerification: { version: 1, status: 'skipped', verdict: 'skipped', skipReason: 'no_reference_audio', attempts: 1 } },
+        activeCharacter: CHAR_NISA,
+        status: { message: 'Audio ready', error: false },
+      })
+    ));
+    assert.doesNotMatch(skippedNoRefHtml, /voice-match-badge/);
   });
 });
 

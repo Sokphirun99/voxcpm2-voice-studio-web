@@ -549,11 +549,15 @@ export function AudioPlayer({
         workflowRun={workflowRun} recording={recording} />
       {recording?.voiceVerification && (() => {
         const summary = formatVoiceMatchSummary(recording.voiceVerification);
+        if (!summary.visible) return null;
         return (
-          <div className={`voice-match-summary is-${summary.tone}`} role="status">
+          <div className={`voice-match-summary is-${summary.tone}`} data-verification-status={summary.status} role="status">
             <span className={`voice-match-badge is-${summary.tone}`}>{summary.label}</span>
-            {recording.voiceVerification.verdict === 'fail' && (
+            {summary.status === 'failed' && (
               <span className="voice-match-hint">Try locking a clearer 3–10 second sample or checking its transcript.</span>
+            )}
+            {summary.status === 'unavailable' && (
+              <span className="voice-match-hint">Voice verification service is currently offline; audio was kept unverified.</span>
             )}
           </div>
         );

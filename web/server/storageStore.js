@@ -437,6 +437,27 @@ async function evictOverflowCacheEntries(ctx, entries, maxEntries) {
   }
 }
 
+function sanitizeCachedVoiceVerification(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const version = Number.isInteger(raw.version) && raw.version > 0 ? raw.version : null;
+  const status = typeof raw.status === 'string' && raw.status.trim() ? raw.status.trim() : null;
+  if (!version || !status) return null;
+  return {
+    version,
+    policyVersion: Number.isInteger(raw.policyVersion) && raw.policyVersion > 0 ? raw.policyVersion : null,
+    status,
+    verdict: typeof raw.verdict === 'string' ? raw.verdict : status,
+    ...(typeof raw.skipReason === 'string' && raw.skipReason ? { skipReason: raw.skipReason } : {}),
+    speakerSimilarity: Number.isFinite(Number(raw.speakerSimilarity)) && raw.speakerSimilarity !== null ? Number(raw.speakerSimilarity) : null,
+    speakerVerdict: typeof raw.speakerVerdict === 'string' ? raw.speakerVerdict : null,
+    combinedScore: Number.isFinite(Number(raw.combinedScore)) && raw.combinedScore !== null ? Number(raw.combinedScore) : null,
+    attempts: Number.isInteger(raw.attempts) && raw.attempts > 0 ? raw.attempts : 1,
+    audioHealth: raw.audioHealth && typeof raw.audioHealth === 'object' && !Array.isArray(raw.audioHealth) ? raw.audioHealth : null,
+    reasons: Array.isArray(raw.reasons) ? raw.reasons.slice(0, 10).map(item => String(item).slice(0, 240)) : [],
+    model: typeof raw.model === 'string' ? raw.model : null,
+  };
+}
+
 /**
  * Formats a cached synthesis entry for public API metadata responses.
  * @param {object} record - Cache index entry.
@@ -451,6 +472,7 @@ function toPublicCacheEntry(record) {
     sizeBytes: record.sizeBytes,
     created_at: record.created_at,
     audioUrl: `/api/v1/cache/${record.key}/audio`,
+    ...(record.voiceVerification ? { voiceVerification: record.voiceVerification } : {}),
   };
 }
 
@@ -468,10 +490,12 @@ function saveCacheRecord(ctx, { key: rawKey, bytes, mimeType, metadata }) {
     await writeAtomicFile(resolveSafeAnchorPath(ctx.cacheDir, `${key}.wav`), bytes);
     const index = await loadCacheIndex(ctx.cacheIndexPath);
     const nowMs = Date.now();
+    const voiceVerification = sanitizeCachedVoiceVerification(metadata?.voiceVerification);
     const row = {
       key,
       characterId: typeof metadata?.characterId === 'string' ? metadata.characterId : null,
       seed: Number.isFinite(Number(metadata?.seed)) ? Number(metadata.seed) : null,
+      ...(voiceVerification ? { voiceVerification } : {}),
       mimeType: validMime,
       sizeBytes: bytes.byteLength,
       created_at: new Date(nowMs).toISOString(),

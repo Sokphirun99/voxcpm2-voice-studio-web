@@ -83,6 +83,7 @@ from voice_verifier import (
     VoiceVerificationError,
     VoiceVerificationUnavailableError,
     are_voice_verifier_models_ready,
+    hash_audio_file,
 )
 
 SERVICE_NAME = "voxcpm-media-studio"
@@ -499,6 +500,15 @@ def _execute_verify_speech_pipeline(
     return _build_speech_check(services.transcriber, job.audio_wav, expected_text, language)
 
 
+def _verify_pair_accepts_cache_key(verifier: Any) -> bool:
+    """Check whether `verifier.verify_pair` accepts the optional `reference_cache_key` kwarg."""
+    try:
+        params = inspect.signature(verifier.verify_pair).parameters
+    except (TypeError, ValueError):
+        return False
+    return "reference_cache_key" in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
 def _execute_verify_voice_pipeline(
     services: MediaServices,
     job: MediaJobPaths,
@@ -508,25 +518,40 @@ def _execute_verify_voice_pipeline(
     language: str,
     check_words: bool,
 ) -> dict[str, Any]:
-    """Extract both uploads to 16 kHz WAV, run optional word QA, and score the locked voice match."""
+    """Extract uploads to 16 kHz WAV (reusing cached reference embeddings), run optional word QA, and score match."""
     verifier = services.voice_verifier
     if verifier is None:
         raise VoiceVerificationUnavailableError("Voice verification is not available on this server.")
-    reference_wav = job.root / "reference_16k.wav"
     candidate_wav = job.root / "candidate_16k.wav"
-    extract_audio_16k_wav(reference_upload, reference_wav)
     extract_audio_16k_wav(candidate_upload, candidate_wav)
     speech_check = (
         _build_speech_check(services.transcriber, candidate_wav, expected_text, language)
         if check_words and expected_text
         else None
     )
-    return verifier.verify_pair(
-        reference_wav,
-        candidate_wav,
-        expected_text=expected_text,
-        speech_check=speech_check,
-    ).to_dict()
+    ref_cache_key = hash_audio_file(reference_upload)
+    cached_embedding = (
+        verifier.get_cached_reference_embedding(ref_cache_key)
+        if hasattr(verifier, "get_cached_reference_embedding")
+        else None
+    )
+    if cached_embedding is not None and hasattr(verifier, "verify_with_reference_embedding"):
+        return verifier.verify_with_reference_embedding(
+            cached_embedding,
+            candidate_wav,
+            expected_text=expected_text,
+            speech_check=speech_check,
+            reference_cache_hit=True,
+        ).to_dict()
+    reference_wav = job.root / "reference_16k.wav"
+    extract_audio_16k_wav(reference_upload, reference_wav)
+    pair_kwargs: dict[str, Any] = {
+        "expected_text": expected_text,
+        "speech_check": speech_check,
+    }
+    if _verify_pair_accepts_cache_key(verifier):
+        pair_kwargs["reference_cache_key"] = ref_cache_key
+    return verifier.verify_pair(reference_wav, candidate_wav, **pair_kwargs).to_dict()
 
 
 def _resolve_voice_upload_path(job: MediaJobPaths, upload: UploadFile, stem: str) -> Path:

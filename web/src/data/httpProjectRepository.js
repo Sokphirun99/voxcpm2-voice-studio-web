@@ -219,16 +219,13 @@ function readProjectReferenceLocalInventory(ctx) {
     }
   }
 
-  const localOnlyEntries = Object.values(projects).filter(project => project.localOnly === true);
+  const localOnlyProjects = Object.values(projects).filter(project => project.localOnly === true);
   const seenIds = new Set();
-  for (const project of localOnlyEntries) {
+  for (const project of localOnlyProjects) {
     if (seenIds.has(project.id)) {
       throw new Error('Local project storage returned a duplicate local-only project.');
     }
     seenIds.add(project.id);
-  }
-  const localOnlyProjects = localOnlyEntries.filter(project => !project.deletedAt);
-  for (const project of localOnlyProjects) {
     if (!project.payload || typeof project.payload !== 'object' || Array.isArray(project.payload)) {
       throw new Error('A local-only project snapshot is incomplete and cannot be checked safely.');
     }
@@ -254,9 +251,9 @@ function assertCompleteProjectSnapshot(project, expectedId) {
 }
 
 async function getProjectForReferenceVerification(ctx, id) {
-  const url = buildStorageApiUrl(ctx.baseUrl, `/projects/${encodeURIComponent(id)}`);
+  const url = buildStorageApiUrl(ctx.baseUrl, `/projects/${encodeURIComponent(id)}?includeDeleted=true`);
   const { data } = await requestStorageJson({ fetchImpl: ctx.fetchImpl, url });
-  return { ...assertCompleteProjectSnapshot(data?.project, id), localOnly: false };
+  return assertCompleteProjectSnapshot(data?.project, id);
 }
 
 async function loadProjectReferenceInventory(ctx) {
@@ -270,6 +267,7 @@ async function loadProjectReferenceInventory(ctx) {
     const params = new URLSearchParams({
       limit: String(MAX_PAGE_LIMIT),
       offset: String(offset),
+      includeDeleted: 'true',
     });
     const url = buildStorageApiUrl(ctx.baseUrl, `/projects?${params}`);
     const { data, meta } = await requestStorageJson({ fetchImpl: ctx.fetchImpl, url });
@@ -309,12 +307,11 @@ async function loadProjectReferenceInventory(ctx) {
     offset = nextOffset;
   }
 
-  const seenLocalOnlyIds = new Set();
   for (const project of localInventory.projects) {
-    if (seenLocalOnlyIds.has(project.id)) {
-      throw new Error(`Project storage returned a duplicate local-only project (${project.id}).`);
+    if (seenIds.has(project.id)) {
+      throw new Error(`Project storage returned a conflicting local-only project (${project.id}).`);
     }
-    seenLocalOnlyIds.add(project.id);
+    seenIds.add(project.id);
   }
 
   const remoteSnapshots = [];

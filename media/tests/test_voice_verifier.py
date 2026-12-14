@@ -167,6 +167,8 @@ def test_voice_verification_result_to_dict_uses_camel_case_schema() -> None:
     health = analyze_audio_health(_tone(), 16000)
     payload = score_voice_match(0.8, health, {"verdict": "pass", "similarity": 1.0}).to_dict()
     assert set(payload) == {
+        "version",
+        "policyVersion",
         "verdict",
         "speakerSimilarity",
         "speakerVerdict",
@@ -175,6 +177,8 @@ def test_voice_verification_result_to_dict_uses_camel_case_schema() -> None:
         "combinedScore",
         "reasons",
         "model",
+        "referenceCacheHit",
+        "thresholds",
     }
     assert set(payload["audioHealth"]) == {
         "durationSec",

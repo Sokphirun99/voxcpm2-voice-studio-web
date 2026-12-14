@@ -5,7 +5,7 @@
 import { ensureAudioWavBlob } from '../domain/wavCodec.js';
 import { StorageUnavailableError, buildStorageApiUrl, requestStorageJson } from './httpStorageClient.js';
 
-const CACHE_VERSION = 2;
+const CACHE_VERSION = 3;
 
 const SHA256_INIT = new Uint32Array([
   0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
@@ -153,6 +153,8 @@ async function computeSynthesisCacheKey(spec) {
     steps: Number(spec.steps),
     seed: Number(spec.seed),
     masterAudio: Boolean(spec.masterAudio),
+    verifyVoiceConsistency: Boolean(spec.verifyVoiceConsistency),
+    verificationPolicyVersion: spec.verificationPolicyVersion ?? null,
   });
   return sha256Hex(canonical);
 }
@@ -170,7 +172,11 @@ async function fetchCachedEntry({ baseUrl, fetchImpl, key, signal, logger }) {
     const audioUrl = data.entry.audioUrl || buildStorageApiUrl(baseUrl, `/cache/${encodeURIComponent(key)}/audio`);
     const audioRes = await fetchImpl(audioUrl, { signal });
     if (!audioRes.ok) return null;
-    return { blob: ensureAudioWavBlob(await audioRes.blob()), seed: data.entry.seed ?? null };
+    return {
+      blob: ensureAudioWavBlob(await audioRes.blob()),
+      seed: data.entry.seed ?? null,
+      ...(data.entry.voiceVerification ? { voiceVerification: data.entry.voiceVerification } : {}),
+    };
   } catch (error) {
     if (error?.name === 'AbortError') throw error;
     if (!(error instanceof StorageUnavailableError)) logger?.debug?.('httpSynthesisCache.get', error?.message || 'Cache miss');
