@@ -33,6 +33,18 @@ ACTIVE_PROJECT_REPOS: frozenset[tuple[str, str]] = frozenset({
     ("model", "seanghay/whisper-small-khmer-v2"),
 })
 
+ACTIVE_ONNX_CACHE_PATHS: frozenset[tuple[str, str]] = frozenset({
+    ("diarization", "sherpa-onnx-pyannote-segmentation-3-0/model.onnx"),
+    ("diarization", "3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx"),
+    ("diarization", "gtcrn_simple.onnx"),
+    ("vad", "silero_vad.onnx"),
+})
+
+
+def select_active_onnx_paths() -> frozenset[tuple[str, str]]:
+    """Return active local ONNX cache `(subdir, relative_path)` entries protected from unused cleanup."""
+    return ACTIVE_ONNX_CACHE_PATHS
+
 
 def select_target_repos(scope: str) -> frozenset[tuple[str, str]]:
     """Return allowed `(repo_type, repo_id)` pairs for `unused` or `all` scope."""

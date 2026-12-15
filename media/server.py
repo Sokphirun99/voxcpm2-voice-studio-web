@@ -44,6 +44,7 @@ from subtitles import (
     align_segments_with_speakers,
     build_ass,
     build_srt,
+    snap_segments_to_scene_cuts,
 )
 from terminology import (
     apply_spelling_to_segments,
@@ -51,6 +52,7 @@ from terminology import (
     translate_segments_with_terminology,
 )
 from translator import DEFAULT_NLLB_MODEL_ID, LocalTranslator
+from vad import VAD_MODEL_ID, is_vad_model_ready
 from video_io import (
     DEFAULT_DUB_VOLUME,
     DEFAULT_ORIGINAL_VOLUME,
@@ -70,6 +72,7 @@ from video_io import (
     burn_ass_subtitles,
     canonicalize_dub_audio_mode,
     check_burnin_support,
+    detect_scene_cuts,
     extract_audio_16k_wav,
     has_audio_stream,
     has_video_stream,
@@ -256,6 +259,7 @@ class TranscribeFormOptions:
     translate_to: str
     double_check: bool = False
     terminology: list[dict[str, Any]] = field(default_factory=list)
+    snap_scene_cuts: bool = True
 
 
 def _parse_transcribe_options(
@@ -265,6 +269,7 @@ def _parse_transcribe_options(
     translate_to: str = Form(""),
     double_check: bool = Form(False),
     terminology: str = Form(""),
+    snap_scene_cuts: bool = Form(True),
 ) -> TranscribeFormOptions:
     """Parse multipart form fields into an immutable option object."""
     try:
@@ -278,6 +283,7 @@ def _parse_transcribe_options(
         translate_to=(translate_to or "").strip(),
         double_check=bool(double_check),
         terminology=parsed_terminology,
+        snap_scene_cuts=bool(snap_scene_cuts),
     )
 
 
@@ -567,6 +573,7 @@ def _build_silent_video_transcribe_result(job: MediaJobPaths, opts: TranscribeFo
     """Return a clean 0-segment job descriptor for silent videos (`hasAudioStream=False`) so burn-in and replacement dubbing work."""
     duration = probe_media_duration(job.source_video)
     width, height = probe_video_dimensions(job.source_video)
+    scene_cuts = detect_scene_cuts(job.source_video) if opts.snap_scene_cuts else []
     lang = opts.language if (opts.language and opts.language != "auto") else "en"
     return {
         "jobId": job.job_id,
@@ -579,6 +586,7 @@ def _build_silent_video_transcribe_result(job: MediaJobPaths, opts: TranscribeFo
         "hasAudioStream": False,
         "videoSize": {"width": width, "height": height},
         "assColorMap": {},
+        "sceneCuts": scene_cuts,
         "verificationSummary": {"checked": 0, "fallbackApplied": 0, "suggestions": 0, "model": ""},
     }
 
@@ -597,10 +605,13 @@ def _execute_transcribe_pipeline(
     extract_audio_16k_wav(job.source_video, job.audio_wav)
     duration = probe_wav_duration(job.audio_wav) or probe_media_duration(job.source_video)
     width, height = probe_video_dimensions(job.source_video) if has_video else (0, 0)
+    scene_cuts = detect_scene_cuts(job.source_video) if (has_video and opts.snap_scene_cuts) else []
     turns = _run_diarization_safe(services, job.audio_wav, opts.num_speakers, request_id) if opts.diarize else []
     transcript = _run_transcriber(services.transcriber, job.audio_wav, opts.language, turns, opts.double_check)
     detected_lang = str(transcript.get("language") or opts.language or "en")
     aligned = align_segments_with_speakers(transcript.get("segments") or [], turns)
+    if scene_cuts:
+        aligned = snap_segments_to_scene_cuts(aligned, scene_cuts)
     if opts.terminology:
         aligned = apply_spelling_to_segments(aligned, opts.terminology, detected_lang)
     translations = _maybe_translate_aligned(services, aligned, detected_lang, opts.translate_to, opts.terminology)
@@ -617,6 +628,7 @@ def _execute_transcribe_pipeline(
         "hasAudioStream": has_audio,
         "videoSize": {"width": width, "height": height} if has_video else None,
         "assColorMap": _build_ass_color_map(speakers),
+        "sceneCuts": scene_cuts,
         "verificationSummary": summary,
     }
 
@@ -855,12 +867,14 @@ def create_app(services: MediaServices | None = None) -> FastAPI:
             "startedAt": started_at,
             "burnInSupported": check_burnin_support(),
             "diarizationReady": are_diarization_models_ready(),
+            "vadReady": is_vad_model_ready(),
             "voiceVerificationReady": are_voice_verifier_models_ready(),
             "models": inspect_model_readiness(),
             "whisperModel": DEFAULT_WHISPER_REPO,
             "khmerWhisperModel": DEFAULT_KHMER_WHISPER_REPO,
             "khmerVerifierModel": DEFAULT_KHMER_VERIFIER_REPO,
             "translatorModel": DEFAULT_NLLB_MODEL_ID,
+            "vadModel": VAD_MODEL_ID,
             "khmerLexicon": get_lexicon_stats(),
         }
 
