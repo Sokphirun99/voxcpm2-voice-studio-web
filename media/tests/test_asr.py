@@ -20,10 +20,21 @@ from asr import (
     prepare_speech_turns,
 )
 from subtitles import SpeakerTurn
+from vad import VadUnavailableError
 
 
-def test_prepare_speech_turns_vad_skips_silence_and_splits_pauses() -> None:
-    """When diarization is off (turns=None), VAD detects active speech intervals and skips silence."""
+def _force_rms_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Force asr._build_fallback_turns onto the RMS fallback without touching network or local VAD cache."""
+
+    def _raise_offline(*args: object, **kwargs: object) -> list[SpeakerTurn]:
+        raise VadUnavailableError("offline")
+
+    monkeypatch.setattr("asr.detect_speech_turns", _raise_offline)
+
+
+def test_prepare_speech_turns_vad_skips_silence_and_splits_pauses(monkeypatch: pytest.MonkeyPatch) -> None:
+    """When diarization is off (turns=None), RMS fallback detects active intervals when neural VAD is offline."""
+    _force_rms_fallback(monkeypatch)
     audio = np.zeros(SAMPLE_RATE * 6, dtype=np.float32)
     # Speech burst 1: 1.0s .. 2.2s
     audio[int(SAMPLE_RATE * 1.0) : int(SAMPLE_RATE * 2.2)] = 0.2
@@ -38,8 +49,9 @@ def test_prepare_speech_turns_vad_skips_silence_and_splits_pauses() -> None:
     assert 4.95 <= turns[1].end <= 5.2
 
 
-def test_prepare_speech_turns_handles_silent_and_near_end_split() -> None:
+def test_prepare_speech_turns_handles_silent_and_near_end_split(monkeypatch: pytest.MonkeyPatch) -> None:
     """Silent audio returns [] and near-end split points never crash or yield NaN."""
+    _force_rms_fallback(monkeypatch)
     assert prepare_speech_turns(np.zeros(SAMPLE_RATE * 2, dtype=np.float32), turns=None) == []
     assert prepare_speech_turns(np.zeros(0, dtype=np.float32), turns=None) == []
 
@@ -67,8 +79,9 @@ def test_khmer_transcriber_batches_qwen_chunks_above_batch_size(tmp_path: Path) 
     assert all(seg["text"] == "សួស្តី" for seg in segments)
 
 
-def test_vad_captures_sparse_speech_loud_sfx_and_quiet_rms_turns() -> None:
-    """VAD captures brief speech (<5% of clip), preserves speech alongside loud spikes, and transcribes quiet RMS speech."""
+def test_vad_captures_sparse_speech_loud_sfx_and_quiet_rms_turns(monkeypatch: pytest.MonkeyPatch) -> None:
+    """RMS fallback captures brief speech, preserves speech alongside loud spikes, and transcribes quiet RMS speech."""
+    _force_rms_fallback(monkeypatch)
     # 1. Brief 1.2s speech inside a 40s silent clip (<5% of duration)
     sparse = np.zeros(SAMPLE_RATE * 40, dtype=np.float32)
     sparse[SAMPLE_RATE * 10 : int(SAMPLE_RATE * 11.2)] = 0.2
@@ -240,3 +253,16 @@ def test_local_transcriber_does_not_retry_internal_type_error(tmp_path: Path) ->
     with pytest.raises(TypeError, match="Khmer inference failed internally"):
         local._transcribe_khmer(tmp_path / "audio.wav", None, double_check=True)
     assert calls == [True]
+
+
+def test_prepare_speech_turns_prefers_neural_vad_when_available(monkeypatch: pytest.MonkeyPatch) -> None:
+    """prepare_speech_turns uses Silero detect_speech_turns when available and splits turns exceeding MAX_TURN_SEC."""
+    audio = np.zeros(SAMPLE_RATE * 16, dtype=np.float32)
+    monkeypatch.setattr(
+        "asr.detect_speech_turns",
+        lambda *_args, **_kwargs: [SpeakerTurn(start=0.5, end=14.5, speaker="0")],
+    )
+    turns = prepare_speech_turns(audio, turns=None)
+    assert len(turns) == 2
+    assert turns[0].start == 0.5 and turns[-1].end == 14.5
+    assert all((t.end - t.start) <= 11.0 for t in turns)

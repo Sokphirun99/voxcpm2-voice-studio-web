@@ -22,6 +22,7 @@ from khmer_verifier import (
 )
 from model_cache import resolve_hf_model_path
 from subtitles import SpeakerTurn
+from vad import VadError, detect_speech_turns
 
 logger = logging.getLogger(__name__)
 
@@ -153,8 +154,12 @@ def _detect_vad_turns(audio: np.ndarray, max_sec: float = VAD_MAX_TURN_SEC) -> l
 
 
 def _build_fallback_turns(audio: np.ndarray, max_sec: float = VAD_MAX_TURN_SEC) -> list[SpeakerTurn]:
-    """Build speech-aware turns via energy VAD when diarization turns are unavailable."""
-    return _detect_vad_turns(audio, max_sec=max_sec)
+    """Build speech-aware turns via Silero VAD, falling back to RMS energy VAD when offline."""
+    try:
+        return detect_speech_turns(audio, sample_rate=SAMPLE_RATE, max_speech_sec=max_sec)
+    except (VadError, OSError, RuntimeError) as exc:
+        logger.warning("Silero VAD unavailable; falling back to RMS energy VAD: %s", exc)
+        return _detect_vad_turns(audio, max_sec=max_sec)
 
 
 def prepare_speech_turns(audio: np.ndarray, turns: list[SpeakerTurn] | None = None) -> list[SpeakerTurn]:

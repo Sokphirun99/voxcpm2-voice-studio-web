@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Final
 
 from diarizer import are_diarization_models_ready
+from vad import is_vad_model_ready
 
 MODEL_CACHE_REPOS: Final[dict[str, str]] = {
     "whisper": "mlx-community/whisper-large-v3-turbo",
@@ -40,12 +41,13 @@ def inspect_model_readiness(cache_dir: Path | None = None) -> dict[str, bool]:
     """Report cached readiness for each project model strictly from local disk.
 
     Inputs: optional HuggingFace cache root (defaults to `HF_HUB_CACHE`/`HF_HOME`).
-    Outputs: `{whisper, khmerAsr, translator, diarization}` booleans.
+    Outputs: `{whisper, khmerAsr, translator, diarization, vad}` booleans.
     Side effects: none; performs only local directory checks and no network I/O.
     """
     root = Path(cache_dir) if cache_dir is not None else _default_hf_cache_dir()
     readiness = {key: _repo_is_cached(root, repo) for key, repo in MODEL_CACHE_REPOS.items()}
     readiness["diarization"] = are_diarization_models_ready()
+    readiness["vad"] = is_vad_model_ready()
     return readiness
 
 
