@@ -7609,6 +7609,7 @@ a {
   grid-template-columns: minmax(190px, 240px) minmax(0, 1fr);
 }
 
+.studio-page .playback > .player { grid-column: 1 / -1; }
 .studio-page .audio-format { color: var(--muted); }
 .studio-page .waveform { overflow: visible; }
 
