@@ -878,7 +878,7 @@ function resolveSafeTrimSeconds(segments, idx, mediaDuration, targetDurationSec)
 
 /**
  * Coordinates per-frame and multi-selected subtitle Text-to-Speech synthesis, inline audio playback, combined WAV downloads, and time-aligned dubbed MP4 export.
- * Inputs: `{ segments, useTranslation, videoFile, jobId, isAudioOnly, voiceCatalog, onStatus, onNotify, onUnlockSound, onEngineFailure }`.
+ * Inputs: `{ segments, useTranslation, videoFile, jobId, vocalSeparationJobId, isAudioOnly, voiceCatalog, onStatus, onNotify, onUnlockSound, onEngineFailure }`.
  * Outputs: selection state, character state, per-frame clip map, combined voiceover clip, playback, synthesis, and dub export handlers.
  * Side effects: invokes `services.synthesizeSpeech` and `services.mediaSubtitleGateway.exportDubbedVideo`, plays browser audio, and manages/revokes `blob:` URLs.
  * Failure modes: surfaces validation, cancellation, and engine errors cleanly via status/toasts without discarding prior clips.
@@ -1267,6 +1267,7 @@ export function useSubtitleVoiceover({
   videoFile = null,
   videoFileName = '',
   jobId = '',
+  vocalSeparationJobId = '',
   isAudioOnly = false,
   hasAudioStream = true,
   burnInSupported = true,
@@ -1735,6 +1736,7 @@ export function useSubtitleVoiceover({
     projectRevision,
     hasRevisionConflict: Boolean(hasRevisionConflict),
     jobId,
+    vocalSeparationJobId,
     sourceAssetId,
     sourceMediaFingerprint,
     videoFile,
@@ -1764,13 +1766,13 @@ export function useSubtitleVoiceover({
       exportControllerRef.current?.abort();
     }
   }, [
-    projectId, projectRevision, hasRevisionConflict, jobId, sourceAssetId, sourceMediaFingerprint,
+    projectId, projectRevision, hasRevisionConflict, jobId, vocalSeparationJobId, sourceAssetId, sourceMediaFingerprint,
     videoFile, segments, selectedIds, segmentClips, useTranslation, dubNarrationScope,
     normalizedSpeakerVoiceMap, activeCharacter.id, dubAudioMode, dubSubtitleMode, dubMixSettings,
     subtitleContext, sourceLanguage, audioLanguage, speechLanguage,
   ]);
   const dubActionCtx = useMemo(() => ({
-    mediaSubtitleGateway, logger, jobId, isAudioOnly, hasAudioStream, burnInSupported,
+    mediaSubtitleGateway, logger, jobId, vocalSeparationJobId, isAudioOnly, hasAudioStream, burnInSupported,
     videoFile: effectiveNameSource, mediaDuration: effectiveTotalDuration,
     projectId, projectRevision, hasRevisionConflict: Boolean(hasRevisionConflict), sourceAssetId, sourceMediaFingerprint,
     segments, selectedIds, segmentClips, spillApprovals, exportMismatchReport, allDurationMismatches,
@@ -1781,7 +1783,7 @@ export function useSubtitleVoiceover({
     abortRef, exportControllerRef, exportIdentityRef, activeDubExportIdentityRef, mountedRef, dubBusy, voiceBusy, setDubBusy,
     triggerFileDownload, onStatus, onNotify, onUnlockSound, onMediaJobExpired, onExportRecorded,
   }), [
-    mediaSubtitleGateway, logger, jobId, isAudioOnly, hasAudioStream, burnInSupported,
+    mediaSubtitleGateway, logger, jobId, vocalSeparationJobId, isAudioOnly, hasAudioStream, burnInSupported,
     effectiveNameSource, effectiveTotalDuration, projectId, projectRevision, Boolean(hasRevisionConflict), sourceAssetId, sourceMediaFingerprint,
     segments, selectedIds, segmentClips, spillApprovals, exportMismatchReport, allDurationMismatches,
     Boolean(useTranslation), dubNarrationScope, isClipStale, normalizedSpeakerVoiceMap, activeCharacter.id,

@@ -775,6 +775,7 @@ export function VideoSubtitleWorkspace({
     videoFile: state.videoFile,
     videoFileName: state.videoFileName,
     jobId: state.jobId,
+    vocalSeparationJobId: state.vocalSeparationJobId || '',
     isAudioOnly: state.isAudioOnly,
     hasAudioStream: state.hasAudioStream,
     burnInSupported: health.burnInSupported,

@@ -2920,6 +2920,55 @@ a {
   line-height: 1.4;
 }
 
+.subtitle-vocal-separation {
+  display: grid;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--control);
+  overflow: hidden;
+}
+
+.subtitle-vocal-separation-meta {
+  display: grid;
+  justify-items: start;
+  gap: 5px;
+  padding: 0 12px 10px;
+}
+
+.subtitle-vocal-separation-badge {
+  display: inline-flex;
+  align-items: center;
+  min-height: 20px;
+  padding: 1px 8px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  color: var(--muted);
+  background: var(--control-hover);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: .01em;
+}
+
+.subtitle-vocal-separation-badge.is-ready {
+  color: var(--online);
+  border-color: color-mix(in srgb, var(--online) 45%, var(--line));
+  background: color-mix(in srgb, var(--online) 10%, var(--control));
+}
+
+.subtitle-vocal-separation-badge.is-not_cached,
+.subtitle-vocal-separation-badge.is-offline {
+  color: var(--offline);
+  border-color: color-mix(in srgb, var(--offline) 45%, var(--line));
+  background: color-mix(in srgb, var(--offline) 8%, var(--control));
+}
+
+.subtitle-vocal-separation-meta p {
+  margin: 0;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
 .subtitle-model-hints p {
   margin: 0;
 }

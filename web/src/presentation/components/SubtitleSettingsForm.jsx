@@ -19,6 +19,7 @@ import {
   SUBTITLE_STYLE_PRESETS,
   resolveSubtitleStylePresetId,
 } from '../../domain/subtitleStylePresets.js';
+import { resolveVocalSeparatorStatus } from '../../domain/vocalSeparation.js';
 import { Icon } from './Icon.jsx';
 
 const SPEAKER_COUNT_OPTIONS = Object.freeze([
@@ -108,7 +109,7 @@ function BurnStyleControls({ subtitleStyle, busy, onChangeStyle, onApplyPreset }
   );
 }
 
-function SubtitleToggleRow({ id, label, checked, disabled, hidden = false, onChange }) {
+function SubtitleToggleRow({ id, label, checked, disabled, hidden = false, describedBy = '', onChange }) {
   const labelId = `${id}-label`;
   return (
     <div className="subtitle-toggle-row" hidden={hidden} data-disabled={disabled ? 'true' : undefined}>
@@ -119,10 +120,40 @@ function SubtitleToggleRow({ id, label, checked, disabled, hidden = false, onCha
         type="checkbox"
         role="switch"
         aria-labelledby={labelId}
+        aria-describedby={describedBy || undefined}
         checked={checked}
         disabled={disabled}
         onChange={e => onChange(e.target.checked)}
       />
+    </div>
+  );
+}
+
+function VocalSeparationControl({ ctrl, busy }) {
+  const status = ctrl.vocalSeparatorStatus || resolveVocalSeparatorStatus(ctrl.health);
+  const selected = Boolean(ctrl.state.options.separateVocals);
+  const checked = selected && status.ready;
+  return (
+    <div className="subtitle-vocal-separation" data-state={status.state} data-feature="vocal-separation">
+      <SubtitleToggleRow
+        id="subtitle-separate-vocals"
+        label="Preserve background music (vocal separation)"
+        checked={checked}
+        disabled={busy || !status.ready}
+        describedBy="subtitle-vocal-separation-help"
+        onChange={next => ctrl.updateOption('separateVocals', next)}
+      />
+      <div className="subtitle-vocal-separation-meta">
+        <span
+          id="subtitle-vocal-separator-status"
+          className={`subtitle-vocal-separation-badge is-${status.state}`}
+          role="status"
+          aria-live="polite"
+        >
+          {status.label}
+        </span>
+        <p id="subtitle-vocal-separation-help">{status.detail}</p>
+      </div>
     </div>
   );
 }
@@ -210,6 +241,7 @@ export function SubtitleSettingsForm({ ctrl, modelHints = [], onTranslate = () =
           onChange={checked => ctrl.updateOption('includeSpeaker', checked)}
         />
       </div>
+      <VocalSeparationControl ctrl={ctrl} busy={busy} />
       {modelHints.length > 0 && (
         <div className="subtitle-model-hints" aria-label="First-time model downloads">
           {modelHints.map(hint => <p key={hint}>{hint}</p>)}

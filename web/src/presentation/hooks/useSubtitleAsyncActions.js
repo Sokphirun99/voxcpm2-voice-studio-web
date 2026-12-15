@@ -14,6 +14,7 @@ import {
 } from '../../domain/subtitles.js';
 import { ValidationError } from '../../domain/errors.js';
 import { assertFeatureOfflineReady } from '../../domain/offlineReadiness.js';
+import { resolveTranscribeVocalSeparation } from '../../domain/vocalSeparation.js';
 import {
   EXPORT_PRESET_IDS,
   VIDEO_AUDIO_MODES,
@@ -65,6 +66,10 @@ export function useSubtitleAsyncActions({ state, stateRef, setState, setBusyMeta
       && !isSameSubtitleLanguage(live.options.sourceLanguage, targetLanguage);
     const diarize = Boolean(live.options.detectSpeakers) && live.options.speakerCount !== '1';
     const numSpeakers = diarize ? (Number(live.options.speakerCount) || 0) : 1;
+    const separateVocals = !relinkingProject && resolveTranscribeVocalSeparation({
+      requested: live.options.separateVocals,
+      health,
+    });
     await runSubtitleTask({
       abortRef, setState, setBusyMeta, busyAction: 'extract',
       baseMessage: relinkingProject
@@ -91,6 +96,7 @@ export function useSubtitleAsyncActions({ state, stateRef, setState, setBusyMeta
           doubleCheck: relinkingProject ? false : Boolean(live.options.doubleCheckKhmer),
           translateTo: relinkingProject ? '' : shouldTranslate ? targetLanguage : '',
           translateToKhmer: !relinkingProject && shouldTranslate && targetLanguage === 'khm_Khmr',
+          separateVocals,
           terminology: relinkingProject ? null : toMediaTerminologyPayload(effectiveTermsRef?.current),
           signal,
         });
@@ -106,6 +112,7 @@ export function useSubtitleAsyncActions({ state, stateRef, setState, setBusyMeta
           setState(prev => ({
             ...prev,
             jobId: res.jobId || '',
+            vocalSeparationJobId: '',
             relinkSourceMedia: false,
             sourceMediaChanged: false,
             hasAudioStream: res.hasAudioStream !== false,
@@ -119,11 +126,13 @@ export function useSubtitleAsyncActions({ state, stateRef, setState, setBusyMeta
           return;
         }
         bumpTranscriptEpoch?.();
-        setState(prev => applyExtractedSubtitleResult(prev, res, shouldTranslate ? targetLanguage : '', elapsed, emptySpillApprovals));
+        setState(prev => applyExtractedSubtitleResult(prev, res, shouldTranslate ? targetLanguage : '', elapsed, emptySpillApprovals, {
+          vocalSeparationJobId: separateVocals ? res.jobId || '' : '',
+        }));
         onNotify?.({ kind: 'success', title: 'Subtitles ready', message: buildExtractSummary(segs.length, spkCount, elapsed, res.verificationSummary) });
       },
     });
-  }, [state.videoFile, state.jobId, state.segments.length, state.options, state.hasTranslation, state.translatedLanguage, stateRef, gateway, abortRef, setState, setBusyMeta, setActiveSegmentId, setMediaDuration, bumpTranscriptEpoch, refreshHealth, markOnline, onNotify, onUnlockSound]);
+  }, [state.videoFile, state.jobId, state.segments.length, state.options, state.hasTranslation, state.translatedLanguage, stateRef, gateway, abortRef, setState, setBusyMeta, setActiveSegmentId, setMediaDuration, bumpTranscriptEpoch, refreshHealth, markOnline, onNotify, onUnlockSound, health]);
 
   const translateNow = useCallback(async () => {
     const requestState = stateRef.current;
@@ -398,7 +407,7 @@ export function useSubtitleAsyncActions({ state, stateRef, setState, setBusyMeta
           });
         } catch (burnErr) {
           if (burnErr?.status === 404) {
-            setState(prev => (prev.jobId ? { ...prev, jobId: '' } : prev));
+            setState(prev => (prev.jobId ? { ...prev, jobId: '', vocalSeparationJobId: '' } : prev));
           }
           throw burnErr;
         }

@@ -192,7 +192,7 @@ export function buildExtractSummary(segmentCount, speakerCount, elapsed, verific
   return `Extracted ${segmentCount} subtitle ${segmentLabel}${spkNote} in ${elapsed}s${suffix}.`;
 }
 
-export function applyExtractedSubtitleResult(prev, res, targetLanguage, elapsed, emptySpillApprovals) {
+export function applyExtractedSubtitleResult(prev, res, targetLanguage, elapsed, emptySpillApprovals, { vocalSeparationJobId = '' } = {}) {
   const detectedLanguage = res.language || prev.options.sourceLanguage;
   const segments = Array.isArray(res.segments) ? res.segments : [];
   const hasSegmentTranslation = hasAnyTranslatedText(segments);
@@ -205,6 +205,7 @@ export function applyExtractedSubtitleResult(prev, res, targetLanguage, elapsed,
   return {
     ...prev,
     jobId: res.jobId || '',
+    vocalSeparationJobId: vocalSeparationJobId || '',
     detectedLanguage,
     isAudioOnly: Boolean(res.isAudioOnly) || isAudioOnlyFile(prev.videoFile),
     hasAudioStream: res.hasAudioStream !== false,

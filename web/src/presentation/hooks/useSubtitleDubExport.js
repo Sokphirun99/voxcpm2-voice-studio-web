@@ -11,9 +11,10 @@ import {
 } from '../../domain/exportPresets.js';
 import { resolveLanguageDisplayMeta } from '../../domain/subtitleLanguages.js';
 import { resolveDubFilenameForModes, prepareValidatedDubExportRequest } from '../../domain/subtitleDubExport.js';
+import { resolveDubOriginalAudioSource } from '../../domain/vocalSeparation.js';
 
 const IDENTITY_FIELDS = Object.freeze([
-  'projectId', 'projectRevision', 'jobId', 'sourceAssetId', 'sourceMediaFingerprint',
+  'projectId', 'projectRevision', 'jobId', 'vocalSeparationJobId', 'sourceAssetId', 'sourceMediaFingerprint',
   'videoFile', 'segments', 'selectedIds', 'segmentClips', 'spillApprovals',
   'mediaDuration', 'isAudioOnly', 'hasAudioStream', 'burnInSupported',
 ]);
@@ -114,6 +115,11 @@ export function createSubtitleDubExportAction(ctx) {
     ctx.exportControllerRef.current = controller;
     ctx.setDubBusy(true);
     const clipWord = req.clips.length === 1 ? 'clip' : 'clips';
+    const originalAudioSource = resolveDubOriginalAudioSource({
+      jobId: ctx.jobId,
+      vocalSeparationJobId: ctx.vocalSeparationJobId,
+      audioMode: req.mode,
+    });
     const progressLabel = req.mode === VIDEO_AUDIO_MODES.ORIGINAL ? 'original audio' : `${req.clips.length} ${clipWord}`;
     ctx.onStatus?.({ message: `Exporting MP4 (${progressLabel})…`, error: false });
     try {
@@ -121,6 +127,7 @@ export function createSubtitleDubExportAction(ctx) {
         jobId: ctx.jobId,
         clips: req.clips,
         originalAudioMode: req.mode,
+        originalAudioSource,
         ...(req.cleanLang ? { audioLanguage: req.cleanLang } : {}),
         ...(hasCustomDubMixSettings(req.mix) ? { mixSettings: req.mix } : {}),
         ...(req.subMode !== VIDEO_SUBTITLE_MODES.NONE ? { subtitleMode: req.subMode, subtitles: req.subtitles } : {}),
@@ -159,7 +166,7 @@ export function createSubtitleDubExportAction(ctx) {
       }
       if (err?.status === 404) ctx.onMediaJobExpired?.();
       const message = err?.message || 'Could not export dubbed MP4. Check that the media service is running.';
-      ctx.logger?.error?.('useSubtitleVoiceover.exportDubbedVideo', err, { jobId: ctx.jobId, clipCount: req.clips.length, dubAudioMode: req.mode, dubSubtitleMode: req.subMode });
+      ctx.logger?.error?.('useSubtitleVoiceover.exportDubbedVideo', err, { jobId: ctx.jobId, clipCount: req.clips.length, dubAudioMode: req.mode, originalAudioSource, dubSubtitleMode: req.subMode });
       ctx.onStatus?.({ message, error: true });
       ctx.onNotify?.({ kind: 'error', title: 'Dubbed MP4 export failed', message });
       if (throwOnError) throw err;

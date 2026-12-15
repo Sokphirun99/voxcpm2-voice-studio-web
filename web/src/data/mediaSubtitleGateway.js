@@ -81,10 +81,10 @@ async function readHttpErrorDetail(response, fallback) {
 
 /**
  * Builds the multipart FormData payload for video transcription + speaker diarization.
- * @param {object} spec - Upload file and analysis options.
+ * @param {object} spec - Upload file and analysis options (including opt-in `separateVocals`).
  * @returns {FormData} Multipart form payload.
  */
-function buildTranscribeFormData({ file, language = 'auto', numSpeakers = 0, diarize = true, translateTo = '', translateToKhmer = false, doubleCheck = false, terminology = null }) {
+function buildTranscribeFormData({ file, language = 'auto', numSpeakers = 0, diarize = true, translateTo = '', translateToKhmer = false, doubleCheck = false, separateVocals = false, terminology = null }) {
   const form = new FormData();
   const target = String(translateTo || '').trim() || (translateToKhmer ? 'km' : '');
   form.append('file', file, file?.name || 'video.mp4');
@@ -93,6 +93,7 @@ function buildTranscribeFormData({ file, language = 'auto', numSpeakers = 0, dia
   form.append('diarize', String(Boolean(diarize)));
   form.append('translate_to', target);
   form.append('double_check', String(Boolean(doubleCheck)));
+  form.append('separate_vocals', String(Boolean(separateVocals)));
   if (Array.isArray(terminology) && terminology.length > 0) {
     form.append('terminology', JSON.stringify(terminology));
   }
@@ -152,13 +153,14 @@ function appendOptionalDubSubtitles(form, subtitleMode, subtitles) {
 
 /**
  * Builds the multipart FormData payload for time-aligned dubbed MP4 export (`/media_api/dub`).
- * @param {object} spec - Dub export inputs (`jobId`, `clips`, `originalAudioMode`, `audioLanguage`, `mixSettings`, `subtitleMode`, `subtitles`).
+ * @param {object} spec - Dub export inputs (`jobId`, `clips`, `originalAudioMode`, `originalAudioSource`, `audioLanguage`, `mixSettings`, `subtitleMode`, `subtitles`).
  * @returns {FormData} Multipart payload containing jobId, audio/subtitle modes, gains, metadata JSON, and WAV files.
  */
 function buildDubVideoFormData({
   jobId,
   clips = [],
   originalAudioMode = 'duck',
+  originalAudioSource = 'full',
   audioLanguage = '',
   mixSettings = null,
   subtitleMode = 'none',
@@ -167,6 +169,7 @@ function buildDubVideoFormData({
   const form = new FormData();
   form.append('jobId', String(jobId || ''));
   form.append('originalAudioMode', String(originalAudioMode || 'duck'));
+  form.append('originalAudioSource', String(originalAudioSource || 'full'));
   const cleanAudioLanguage = String(audioLanguage || '').trim();
   if (cleanAudioLanguage) form.append('audioLanguage', cleanAudioLanguage);
   appendOptionalDubMixFields(form, mixSettings);
@@ -208,6 +211,7 @@ export function createMediaSubtitleGateway({ fetchImpl = globalThis.fetch, logge
           online: true,
           burnInSupported: Boolean(data?.burnInSupported),
           diarizationReady: Boolean(data?.diarizationReady),
+          vocalSeparatorReady: Boolean(data?.vocalSeparatorReady),
           models: normalizeModelReadiness(data?.models),
         };
       } catch (err) {
@@ -335,6 +339,7 @@ export function createMediaSubtitleGateway({ fetchImpl = globalThis.fetch, logge
       jobId,
       clips = [],
       originalAudioMode = 'duck',
+      originalAudioSource = 'full',
       audioLanguage = '',
       mixSettings = null,
       subtitleMode = 'none',
@@ -348,6 +353,7 @@ export function createMediaSubtitleGateway({ fetchImpl = globalThis.fetch, logge
             jobId,
             clips,
             originalAudioMode,
+            originalAudioSource,
             audioLanguage,
             mixSettings,
             subtitleMode,

@@ -172,6 +172,7 @@ export function useSubtitleMediaSelection({
         isAudioOnly: audioOnly,
         hasAudioStream: true,
         jobId: '',
+        vocalSeparationJobId: '',
         detectedLanguage: prev.detectedLanguage,
         videoSize: null,
         segments: prev.segments,
@@ -181,7 +182,7 @@ export function useSubtitleMediaSelection({
         exportHistory: prev.exportHistory,
         history: prev.history,
         busyAction: '',
-        options: prev.options,
+        options: { ...prev.options, separateVocals: false },
         status: {
           message: keepExistingWork
             ? `Loaded ${file.name}. Existing subtitle text, translations, timing, speakers, takes and export history were kept; review them against this source.`

@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { captureDubExportIdentity, createSubtitleDubExportAction, isDubExportIdentityCurrent } from '../../src/presentation/hooks/useSubtitleDubExport.js';
+import { applyExtractedSubtitleResult } from '../../src/presentation/hooks/subtitleAsyncSupport.js';
 
 function deferred() {
   let resolve;
@@ -132,4 +133,69 @@ test('unchanged project exports download and record history once', async () => {
   assert.equal(context.downloads[0].filename, 'sample-original.mp4');
   assert.equal(context.history.length, 1);
   assert.equal(context.history[0].audioMode, 'original');
+});
+
+test('dub export uses the background-music stem only for the job transcribed with vocal separation', async () => {
+  const calls = [];
+  const exportDubbedVideo = async params => {
+    calls.push(params);
+    return new Blob(['mp4'], { type: 'video/mp4' });
+  };
+
+  const separated = createContext(exportDubbedVideo);
+  separated.dubAudioMode = 'duck';
+  separated.segmentClips = { 'cue-a': { blob: new Blob(['RIFF']) } };
+  separated.vocalSeparationJobId = 'media-job-a';
+  separated.exportIdentityRef.current = captureDubExportIdentity(separated);
+  await createSubtitleDubExportAction(separated)();
+  assert.equal(calls[0].originalAudioSource, 'bgm_stem', 'the separated job must dub against its background-music stem');
+
+  const unrelated = createContext(exportDubbedVideo);
+  unrelated.dubAudioMode = 'duck';
+  unrelated.segmentClips = { 'cue-a': { blob: new Blob(['RIFF']) } };
+  unrelated.vocalSeparationJobId = 'older-separated-job';
+  unrelated.exportIdentityRef.current = captureDubExportIdentity(unrelated);
+  await createSubtitleDubExportAction(unrelated)();
+  assert.equal(calls[1].originalAudioSource, 'full', 'a different job must fall back to the full original audio track');
+
+  const noAssociation = createContext(exportDubbedVideo);
+  noAssociation.dubAudioMode = 'duck';
+  noAssociation.segmentClips = { 'cue-a': { blob: new Blob(['RIFF']) } };
+  await createSubtitleDubExportAction(noAssociation)();
+  assert.equal(calls[2].originalAudioSource, 'full', 'jobs without a separation association must default to full audio');
+
+  const originalOnly = createContext(exportDubbedVideo);
+  originalOnly.vocalSeparationJobId = 'media-job-a';
+  originalOnly.exportIdentityRef.current = captureDubExportIdentity(originalOnly);
+  await createSubtitleDubExportAction(originalOnly)();
+  assert.equal(calls[3].originalAudioSource, 'full', 'original-audio-only exports never swap in the BGM stem');
+
+  assert.equal(
+    isDubExportIdentityCurrent(
+      captureDubExportIdentity({ ...separated, vocalSeparationJobId: 'media-job-a' }),
+      captureDubExportIdentity({ ...separated, vocalSeparationJobId: '' })
+    ),
+    false,
+    'changing the separation association must invalidate a stale export'
+  );
+});
+
+test('completed extraction associates vocal separation only with the job that requested it', () => {
+  const prev = {
+    options: { sourceLanguage: 'km', targetLanguage: 'en', detectSpeakers: false, includeSpeaker: false },
+    videoFile: null,
+    segments: [],
+  };
+  const res = {
+    jobId: 'job-separated',
+    language: 'km',
+    segments: [{ id: 'seg-1', start: 0, end: 1, text: 'សួស្តី' }],
+  };
+  const separated = applyExtractedSubtitleResult(prev, res, '', 1, {}, { vocalSeparationJobId: 'job-separated' });
+  assert.equal(separated.jobId, 'job-separated');
+  assert.equal(separated.vocalSeparationJobId, 'job-separated');
+
+  const plain = applyExtractedSubtitleResult(prev, res, '', 1, {});
+  assert.equal(plain.jobId, 'job-separated');
+  assert.equal(plain.vocalSeparationJobId, '', 'jobs transcribed without separation must not inherit a BGM association');
 });

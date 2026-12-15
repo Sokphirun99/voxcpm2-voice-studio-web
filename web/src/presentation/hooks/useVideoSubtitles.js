@@ -57,6 +57,7 @@ import {
   normalizeSubtitleVoiceoverGapMs,
 } from '../../domain/subtitleTts.js';
 import { assertFeatureOfflineReady } from '../../domain/offlineReadiness.js';
+import { resolveVocalSeparatorStatus } from '../../domain/vocalSeparation.js';
 import { createSubtitleProjectSnapshot } from '../../domain/projects.js';
 import {
   TERM_CATEGORIES,
@@ -95,6 +96,7 @@ const DEFAULT_OPTIONS = Object.freeze({
   detectSpeakers: false,
   speakerCount: '0',
   doubleCheckKhmer: false,
+  separateVocals: false,
   translateToKhmer: false,
   includeSpeaker: false,
   previewMode: 'original',
@@ -118,6 +120,8 @@ function normalizeRestoredSubtitleOptions(rawOpts, baseOpts) {
     dubAudioMode: normalizeVideoAudioMode(src.dubAudioMode, baseOpts.dubAudioMode),
     dubSubtitleMode: normalizeVideoSubtitleMode(src.dubSubtitleMode, baseOpts.dubSubtitleMode),
     dubMixSettings: normalizeDubMixSettings(src.dubMixSettings ?? baseOpts.dubMixSettings),
+    // Vocal separation is an explicit per-transcription opt-in; never restore it silently.
+    separateVocals: false,
     voiceId: typeof src.voiceId === 'string' ? src.voiceId : baseOpts.voiceId,
     dubbingSpeechMode: src.dubbingSpeechMode === 'original' || src.dubbingSpeechMode === 'translated'
       ? src.dubbingSpeechMode
@@ -153,7 +157,7 @@ function subscribeVisibilityRecheck(poll) {
 }
 
 function useMediaHealthState(gateway) {
-  const [health, setHealth] = useState({ checked: false, online: true, burnInSupported: true, diarizationReady: false, models: null, reason: '' });
+  const [health, setHealth] = useState({ checked: false, online: true, burnInSupported: true, diarizationReady: false, vocalSeparatorReady: false, models: null, reason: '' });
   const mountedRef = useRef(true);
   const seqRef = useRef(0);
 
@@ -171,6 +175,7 @@ function useMediaHealthState(gateway) {
       setHealth(prev => ({
         burnInSupported: prev.burnInSupported,
         diarizationReady: prev.diarizationReady,
+        vocalSeparatorReady: prev.vocalSeparatorReady,
         reason: '',
         ...next,
         checked: true,
@@ -313,6 +318,7 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
     isAudioOnly: false,
     hasAudioStream: true,
     jobId: '',
+    vocalSeparationJobId: '',
     detectedLanguage: '',
     videoSize: null,
     segments: [],
@@ -483,6 +489,7 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
       isAudioOnly: false,
       hasAudioStream: true,
       jobId: '',
+      vocalSeparationJobId: '',
       detectedLanguage: '',
       videoSize: null,
       segments: [],
@@ -496,7 +503,7 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
       projectTitle: '',
       revision: 1,
       busyAction: '',
-      options: { ...prev.options, spillApprovals: DEFAULT_OPTIONS.spillApprovals },
+      options: { ...prev.options, separateVocals: false, spillApprovals: DEFAULT_OPTIONS.spillApprovals },
       status: { message: '', error: false },
     }));
   }, [bumpTranscriptEpoch, invalidatePendingUpload, setPlaybackPosition]);
@@ -704,6 +711,7 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
         ? {
           ...prev,
           jobId: '',
+          vocalSeparationJobId: '',
           relinkSourceMedia: Boolean(prev.segments.length && prev.videoFile && !prev.sourceMediaChanged),
         }
         : prev
@@ -860,6 +868,7 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
       isAudioOnly: snapshot.sourceAsset?.kind === 'audio',
       hasAudioStream: true,
       jobId: '',
+      vocalSeparationJobId: '',
       relinkSourceMedia: Boolean(
         sourceAssetId
         && (payload.segments?.length || snapshot.segments?.length)
@@ -1257,6 +1266,7 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
   return {
     videoRef,
     health,
+    vocalSeparatorStatus: resolveVocalSeparatorStatus(health),
     refreshHealth,
     state,
     retrySourceMediaRestore,

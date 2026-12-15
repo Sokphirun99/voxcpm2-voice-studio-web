@@ -4609,3 +4609,148 @@ test('mounted VideoSubtitleWorkspace allows Undoing deletion of the last cue, sk
     dom.restore();
   }
 });
+
+test('mounted VideoSubtitleWorkspace keeps vocal separation off by default and sends separate_vocals only after opt-in', async () => {
+  const dom = createDomShim();
+  const React = (await import('react')).default;
+  const { act } = await import('react');
+  const { createRoot } = await import('react-dom/client');
+  const vite = await createServer({
+    root: WEB_ROOT,
+    server: { middlewareMode: true, hmr: false, ws: false, watch: null },
+    appType: 'custom',
+    optimizeDeps: { noDiscovery: true },
+  });
+  let root = null;
+  try {
+    const { StudioProvider } = await vite.ssrLoadModule('/src/presentation/StudioContext.jsx');
+    const { VideoSubtitleWorkspace } = await vite.ssrLoadModule('/src/presentation/components/VideoSubtitleWorkspace.jsx');
+    const transcribeCalls = [];
+    const services = {
+      logger: { debug() {}, warn() {}, error() {} },
+      projectRepository: {
+        listProjects: async () => ({ items: [] }),
+        saveProject: async (snapshot, options = {}) => ({
+          project: { ...snapshot, id: snapshot.id || '10000000-0000-4000-8000-0000000000aa', revision: (snapshot.revision || 0) + 1, ...options },
+        }),
+      },
+      assetRepository: {
+        uploadAsset: async ({ fileName, mimeType, kind, bytes }) => ({
+          asset: { id: `asset-${fileName}`, fileName, mimeType, kind, sizeBytes: bytes.size ?? bytes.length },
+        }),
+      },
+      mediaSubtitleGateway: {
+        checkHealth: async () => ({
+          online: true,
+          burnInSupported: true,
+          diarizationReady: true,
+          vocalSeparatorReady: true,
+          models: { whisper: true, khmerAsr: true, translator: true, diarization: true },
+        }),
+        transcribeVideo: async params => {
+          transcribeCalls.push(params);
+          return {
+            jobId: `sep-job-${transcribeCalls.length}`,
+            language: 'en',
+            videoSize: { width: 16, height: 9 },
+            segments: [{ id: 'seg-1', start: 0, end: 1, text: 'Hello' }],
+          };
+        },
+        translateSegments: async ({ segments }) => ({ segments }),
+        burnSubtitles: async () => new Blob(),
+      },
+    };
+
+    root = createRoot(dom.container);
+    await act(async () => {
+      root.render(React.createElement(StudioProvider, { services }, React.createElement(VideoSubtitleWorkspace, { hidden: false })));
+      await new Promise(resolve => setTimeout(resolve, 0));
+    });
+
+    const control = dom.container.querySelector('.subtitle-vocal-separation');
+    const toggle = dom.container.querySelector('#subtitle-separate-vocals');
+    assert.ok(control, 'vocal separation control renders');
+    assert.ok(toggle, 'vocal separation switch renders');
+    assert.equal(control.getAttribute('data-state'), 'ready');
+    assert.match(dom.container.querySelector('#subtitle-vocal-separator-status').textContent, /Cached offline/);
+    assert.equal(toggle.checked, false, 'vocal separation must default off');
+    assert.equal(toggle.disabled || toggle.hasAttribute('disabled'), false);
+
+    const fileInput = dom.container.querySelector('#subtitle-video-input');
+    await act(async () => {
+      fileInput.files = [new File(['mp4bytes'], 'music-video.mp4', { type: 'video/mp4' })];
+      fileInput.dispatchEvent({ type: 'change', bubbles: true });
+    });
+    await waitForMediaSelection(dom.container, act);
+
+    await act(async () => { dom.container.querySelector('#subtitle-extract-btn').click(); });
+    await waitForCondition(() => transcribeCalls.length === 1, act, 'default transcription did not run');
+    assert.equal(transcribeCalls[0].separateVocals, false, 'default extraction must not request vocal separation');
+
+    await act(async () => {
+      toggle.checked = true;
+      toggle.dispatchEvent({ type: 'click', bubbles: true, target: toggle });
+    });
+    assert.equal(toggle.checked, true, 'opted-in switch reflects the user choice');
+
+    await act(async () => { dom.container.querySelector('#subtitle-extract-btn').click(); });
+    const confirmReplacement = dom.container.querySelectorAll('button').find(button => button.textContent.includes('Generate and replace subtitles'));
+    assert.ok(confirmReplacement, 're-extraction asks before replacing existing subtitles');
+    await act(async () => { confirmReplacement.click(); });
+    await waitForCondition(() => transcribeCalls.length === 2, act, 'opted-in transcription did not run');
+    assert.equal(transcribeCalls[1].separateVocals, true, 'opted-in extraction requests separate_vocals');
+  } finally {
+    await act(async () => { root?.unmount(); });
+    await vite.close();
+    dom.restore();
+  }
+});
+
+test('mounted VideoSubtitleWorkspace disables vocal separation with cache explanation when the separator is unavailable', async () => {
+  const dom = createDomShim();
+  const React = (await import('react')).default;
+  const { act } = await import('react');
+  const { createRoot } = await import('react-dom/client');
+  const vite = await createServer({
+    root: WEB_ROOT,
+    server: { middlewareMode: true, hmr: false, ws: false, watch: null },
+    appType: 'custom',
+    optimizeDeps: { noDiscovery: true },
+  });
+  let root = null;
+  try {
+    const { StudioProvider } = await vite.ssrLoadModule('/src/presentation/StudioContext.jsx');
+    const { VideoSubtitleWorkspace } = await vite.ssrLoadModule('/src/presentation/components/VideoSubtitleWorkspace.jsx');
+    const services = {
+      logger: { debug() {}, warn() {}, error() {} },
+      mediaSubtitleGateway: {
+        checkHealth: async () => ({
+          online: true,
+          burnInSupported: true,
+          diarizationReady: true,
+          vocalSeparatorReady: false,
+          models: { whisper: true, khmerAsr: true, translator: true, diarization: true },
+        }),
+      },
+    };
+
+    root = createRoot(dom.container);
+    await act(async () => {
+      root.render(React.createElement(StudioProvider, { services }, React.createElement(VideoSubtitleWorkspace, { hidden: false })));
+      await new Promise(resolve => setTimeout(resolve, 0));
+    });
+
+    const control = dom.container.querySelector('.subtitle-vocal-separation');
+    const toggle = dom.container.querySelector('#subtitle-separate-vocals');
+    assert.equal(control.getAttribute('data-state'), 'not_cached');
+    assert.match(dom.container.querySelector('#subtitle-vocal-separator-status').textContent, /Not cached offline/);
+    assert.match(dom.container.querySelector('#subtitle-vocal-separation-help').textContent, /not cached on this Mac/);
+    assert.match(dom.container.querySelector('#subtitle-vocal-separation-help').textContent, /nothing is downloaded automatically/);
+    assert.equal(toggle.disabled || toggle.hasAttribute('disabled'), true, 'unavailable separator switch must be disabled');
+    assert.equal(toggle.checked, false, 'unavailable separator must never claim to be active');
+  } finally {
+    await act(async () => { root?.unmount(); });
+    await vite.close();
+    dom.restore();
+  }
+});
