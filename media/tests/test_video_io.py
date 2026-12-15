@@ -21,6 +21,7 @@ from video_io import (
     _resolve_clip_slot_seconds,
     burn_ass_subtitles,
     check_burnin_support,
+    check_rubberband_support,
     extract_audio_16k_wav,
     has_audio_stream,
     has_video_stream,
@@ -280,6 +281,142 @@ def test_mux_dubbed_audio_supports_duck_mute_keep_atempo_and_validation(tmp_path
     fake_fail.chmod(0o755)
     with pytest.raises(MediaProcessingError, match="Invalid filter parameter"):
         mux_dubbed_audio(sample_mp4, clips, tmp_path / "fail.mp4", ffmpeg_bin=str(fake_fail))
+
+
+def _write_fake_ffmpeg(path: Path, filters_output: str, counter: Path | None = None, exit_code: int = 0) -> Path:
+    """Create a deterministic fake FFmpeg that emits a fixed `-filters` listing and records invocations."""
+    lines = ["#!/bin/sh"]
+    if counter is not None:
+        lines.append(f"echo probe >> '{counter}'")
+    for line in filters_output.splitlines():
+        lines.append(f"printf '%s\\n' '{line}'")
+    lines.append(f"exit {exit_code}")
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+
+def test_check_rubberband_support_caches_probes_and_matches_exact_filter(tmp_path: Path) -> None:
+    check_rubberband_support.cache_clear()
+    try:
+        supported_counter = tmp_path / "supported.count"
+        supported = _write_fake_ffmpeg(
+            tmp_path / "ffmpeg-rubberband",
+            " .. anull            A->A       Pass audio unchanged\n"
+            " .. rubberband       A->A       Apply time-stretching and pitch-shifting\n",
+            counter=supported_counter,
+        )
+        assert check_rubberband_support(str(supported)) is True
+        assert check_rubberband_support(str(supported)) is True
+        assert supported_counter.read_text(encoding="utf-8").splitlines() == ["probe"]
+
+        unsupported_counter = tmp_path / "unsupported.count"
+        unsupported = _write_fake_ffmpeg(
+            tmp_path / "ffmpeg-no-rubberband",
+            " .. rubberband2      A->A       Not the real filter\n"
+            " .. anull            A->A       Description mentions rubberband\n",
+            counter=unsupported_counter,
+        )
+        assert check_rubberband_support(str(unsupported)) is False
+        assert check_rubberband_support(str(unsupported)) is False
+        assert unsupported_counter.read_text(encoding="utf-8").splitlines() == ["probe"]
+
+        failing = _write_fake_ffmpeg(
+            tmp_path / "ffmpeg-failing",
+            " .. rubberband       A->A       Listed but probe fails\n",
+            exit_code=1,
+        )
+        assert check_rubberband_support(str(failing)) is False
+        assert check_rubberband_support(str(tmp_path / "missing-ffmpeg")) is False
+    finally:
+        check_rubberband_support.cache_clear()
+
+
+def test_build_dub_filter_uses_rubberband_in_range_once_per_export(tmp_path: Path) -> None:
+    check_rubberband_support.cache_clear()
+    try:
+        counter = tmp_path / "probe.count"
+        fake_ffmpeg = _write_fake_ffmpeg(
+            tmp_path / "ffmpeg-rubberband-graph",
+            " .. rubberband       A->A       Apply time-stretching and pitch-shifting\n",
+            counter=counter,
+        )
+        clips = [
+            DubClip(wav_path=tmp_path / "a.wav", start_seconds=0.0, end_seconds=2.0),
+            DubClip(wav_path=tmp_path / "b.wav", start_seconds=3.0, end_seconds=5.0),
+        ]
+        graph = _build_dub_filter_complex(
+            clips,
+            [2.4, 1.7],  # clip/slot ratios 1.2 and 0.85, both inside 0.78–1.35
+            "duck",
+            True,
+            6.0,
+            mix_config=video_io.DubAudioMixConfig(mode="duck", dub_volume=1.1),
+            ffmpeg_bin=str(fake_ffmpeg),
+        )
+        assert graph.count("rubberband=tempo=1.2000:pitch=1.0:formant=preserved") == 1
+        assert graph.count("rubberband=tempo=0.8500:pitch=1.0:formant=preserved") == 1
+        assert "atempo=" not in graph
+        assert "adelay=3000|3000:all=1" in graph
+        assert "volume=1.1" in graph
+        assert "amix=inputs=3:duration=longest:dropout_transition=0:normalize=0" in graph
+        assert counter.read_text(encoding="utf-8").splitlines() == ["probe"]
+    finally:
+        check_rubberband_support.cache_clear()
+
+
+def test_build_dub_filter_falls_back_to_atempo_when_rubberband_unsupported(tmp_path: Path) -> None:
+    check_rubberband_support.cache_clear()
+    try:
+        fake_ffmpeg = _write_fake_ffmpeg(
+            tmp_path / "ffmpeg-no-rubberband-graph",
+            " .. anull            A->A       Pass audio unchanged\n",
+        )
+        graph = _build_dub_filter_complex(
+            [DubClip(wav_path=tmp_path / "clip.wav", start_seconds=0.25, end_seconds=2.25)],
+            [2.4],
+            "mute",
+            False,
+            3.0,
+            ffmpeg_bin=str(fake_ffmpeg),
+        )
+        assert "rubberband" not in graph
+        assert "atempo=1.2000" in graph
+        assert "adelay=250|250:all=1" in graph
+    finally:
+        check_rubberband_support.cache_clear()
+
+
+def test_build_dub_filter_falls_back_to_atempo_when_ratio_outside_safe_range(tmp_path: Path) -> None:
+    check_rubberband_support.cache_clear()
+    try:
+        fake_ffmpeg = _write_fake_ffmpeg(
+            tmp_path / "ffmpeg-rubberband-fallback",
+            " .. rubberband       A->A       Apply time-stretching and pitch-shifting\n",
+        )
+        too_fast = _build_dub_filter_complex(
+            [DubClip(wav_path=tmp_path / "long.wav", start_seconds=0.0, end_seconds=1.0)],
+            [1.5],  # ratio 1.5 > 1.35 -> existing clamped atempo fallback
+            "mute",
+            False,
+            2.0,
+            ffmpeg_bin=str(fake_ffmpeg),
+        )
+        assert "rubberband" not in too_fast
+        assert "atempo=1.2500" in too_fast
+
+        too_slow = _build_dub_filter_complex(
+            [DubClip(wav_path=tmp_path / "short.wav", start_seconds=0.0, end_seconds=2.0)],
+            [1.0],  # ratio 0.5 < 0.78 -> existing atempo fallback emits no filter
+            "mute",
+            False,
+            2.5,
+            ffmpeg_bin=str(fake_ffmpeg),
+        )
+        assert "rubberband" not in too_slow
+        assert "atempo=" not in too_slow
+    finally:
+        check_rubberband_support.cache_clear()
 
 
 def _probe_streams(media_path: Path) -> tuple[dict, list[dict]]:

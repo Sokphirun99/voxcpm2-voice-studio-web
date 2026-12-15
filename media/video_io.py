@@ -12,6 +12,7 @@ import subprocess
 import wave
 from collections.abc import Sequence
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 
 from languages import UNDETERMINED_ISO639_2, resolve_iso639_2_code
@@ -22,6 +23,7 @@ FFMPEG_FULL_BIN = Path("/opt/homebrew/opt/ffmpeg-full/bin/ffmpeg")
 FFPROBE_FULL_BIN = Path("/opt/homebrew/opt/ffmpeg-full/bin/ffprobe")
 DEFAULT_VIDEO_SIZE = (1280, 720)
 FILTER_ASS_PATTERN = re.compile(r"\bass\b")
+FILTER_RUBBERBAND_PATTERN = re.compile(r"^\s*\S+\s+rubberband(?:\s|$)", re.MULTILINE)
 FFMPEG_TIMEOUT_SECONDS = 600
 SCENE_CUT_DEFAULT_THRESHOLD = 0.35
 SCENE_CUT_MIN_THRESHOLD = 0.01
@@ -58,6 +60,8 @@ DUB_LIMITER_CEILING = 0.98
 DUB_MIN_ATEMPO = 0.85
 DUB_MAX_ATEMPO = 1.25
 DUB_ATEMPO_TOLERANCE = 0.01
+DUB_RUBBERBAND_MIN_TEMPO = 0.78
+DUB_RUBBERBAND_MAX_TEMPO = 1.35
 DUB_MIN_SLOT_SECONDS = 0.05
 DUB_SAMPLE_RATE = 48000
 DUB_AUDIO_BITRATE = "192k"
@@ -155,6 +159,17 @@ def check_burnin_support(ffmpeg_bin: str | None = None) -> bool:
     except OSError:
         return False
     return proc.returncode == 0 and bool(FILTER_ASS_PATTERN.search(proc.stdout or ""))
+
+
+@lru_cache(maxsize=None)
+def check_rubberband_support(ffmpeg_bin: str | None = None) -> bool:
+    """Verify (cached per binary) whether the FFmpeg build exposes the exact `rubberband` filter."""
+    binary = ffmpeg_bin or resolve_ffmpeg_bin()
+    try:
+        proc = subprocess.run([binary, "-hide_banner", "-filters"], capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return proc.returncode == 0 and bool(FILTER_RUBBERBAND_PATTERN.search(proc.stdout or ""))
 
 
 def _extract_rotation_degrees(stream: dict) -> int:
@@ -432,6 +447,35 @@ def _compute_clip_atempo(clip_duration: float, slot_seconds: float) -> float | N
     return round(clamped, 4)
 
 
+def _compute_rubberband_tempo(clip_duration: float, slot_seconds: float) -> float | None:
+    """Return raw clip/slot tempo when within safe Rubber Band bounds (0.78–1.35), else None."""
+    if clip_duration <= 0.0 or slot_seconds <= DUB_MIN_SLOT_SECONDS:
+        return None
+    ratio = clip_duration / slot_seconds
+    if abs(ratio - 1.0) <= DUB_ATEMPO_TOLERANCE:
+        return None
+    if DUB_RUBBERBAND_MIN_TEMPO - 1e-9 <= ratio <= DUB_RUBBERBAND_MAX_TEMPO + 1e-9:
+        return round(ratio, 4)
+    return None
+
+
+def _resolve_clip_tempo_fit(
+    clip_duration: float,
+    slot_seconds: float,
+    *,
+    allow_overflow: bool = False,
+    rubberband_supported: bool = False,
+) -> tuple[float | None, bool]:
+    """Return `(tempo, use_rubberband)` preferring Rubber Band in-range and falling back to atempo."""
+    if allow_overflow:
+        return None, False
+    if rubberband_supported:
+        tempo = _compute_rubberband_tempo(clip_duration, slot_seconds)
+        if tempo is not None:
+            return tempo, True
+    return _compute_clip_atempo(clip_duration, slot_seconds), False
+
+
 def _is_finite_timestamp(value: object) -> bool:
     """Accept finite real timestamps but reject booleans and values too large to convert safely."""
     if not isinstance(value, (int, float)) or isinstance(value, bool):
@@ -501,14 +545,24 @@ def validate_subtitle_render_spec(spec: VideoSubtitleRenderSpec | None, ffmpeg_b
     return VideoSubtitleRenderSpec(mode=mode, ass_path=spec.ass_path, srt_path=spec.srt_path, subtitle_language=spec.subtitle_language)
 
 
-def _compute_speech_duck_windows(ordered: Sequence[DubClip], clip_durations: Sequence[float]) -> list[tuple[float, float]]:
+def _compute_speech_duck_windows(
+    ordered: Sequence[DubClip],
+    clip_durations: Sequence[float],
+    *,
+    rubberband_supported: bool = False,
+) -> list[tuple[float, float]]:
     """Compute merged speech intervals `[start, end]` so background audio ducks smoothly without pumping."""
     raw_spans: list[tuple[float, float]] = []
     for idx, clip in enumerate(ordered):
         slot_sec = _resolve_clip_slot_seconds(ordered, idx)
-        atempo = None if clip.allow_overflow else _compute_clip_atempo(clip_durations[idx], slot_sec)
         raw_dur = clip_durations[idx] if idx < len(clip_durations) and clip_durations[idx] > 0 else max(0.2, clip.end_seconds - clip.start_seconds)
-        played_dur = raw_dur / atempo if atempo and atempo > 0 else raw_dur
+        tempo, _ = _resolve_clip_tempo_fit(
+            raw_dur,
+            slot_sec,
+            allow_overflow=clip.allow_overflow,
+            rubberband_supported=rubberband_supported,
+        )
+        played_dur = raw_dur / tempo if tempo and tempo > 0 else raw_dur
         start = max(0.0, clip.start_seconds - DUCK_PRE_ROLL_SECONDS)
         end = max(start + 0.05, clip.start_seconds + played_dur + DUCK_POST_ROLL_SECONDS)
         raw_spans.append((start, end))
@@ -556,14 +610,30 @@ def _build_dub_clip_filter(
     clip_idx: int,
     start_ms: int,
     atempo_and_gain: float | tuple[float | None, float] | None = None,
+    *,
+    clip_duration: float | None = None,
+    slot_seconds: float | None = None,
+    allow_overflow: bool = False,
+    rubberband_supported: bool = False,
 ) -> str:
     """Build one stereo-safe FFmpeg filter chain for a time-aligned dubbed WAV clip."""
     atempo, dub_vol = atempo_and_gain if isinstance(atempo_and_gain, tuple) else (atempo_and_gain, DEFAULT_DUB_VOLUME)
+    use_rubberband = False
+    if clip_duration is not None and slot_seconds is not None:
+        atempo, use_rubberband = _resolve_clip_tempo_fit(
+            clip_duration,
+            slot_seconds,
+            allow_overflow=allow_overflow,
+            rubberband_supported=rubberband_supported,
+        )
     parts = [f"aformat=sample_rates={DUB_SAMPLE_RATE}:channel_layouts=stereo"]
     if abs(dub_vol - DEFAULT_DUB_VOLUME) > 1e-4:
         parts.append(f"volume={dub_vol:g}")
     if atempo is not None:
-        parts.append(f"atempo={atempo:.4f}")
+        if use_rubberband:
+            parts.append(f"rubberband=tempo={atempo:.4f}:pitch=1.0:formant=preserved")
+        else:
+            parts.append(f"atempo={atempo:.4f}")
     if start_ms > 0:
         parts.append(f"adelay={start_ms}|{start_ms}:all=1")
     return f"[{input_idx}:a:0]{','.join(parts)}[dub{clip_idx}]"
@@ -599,20 +669,41 @@ def _build_dub_filter_complex(
     mix_config: DubAudioMixConfig | None = None,
     subtitle_mode: str = "none",
     primary_audio_index: int = 0,
+    ffmpeg_bin: str | None = None,
 ) -> str:
     """Construct the complete FFmpeg filter_complex graph for original, replacement, or mixed audio."""
     effective_mix = validate_dub_mix_config(mix_config or DubAudioMixConfig(mode=original_audio_mode))
+    rubberband_supported = False
+    if any(
+        not clip.allow_overflow and _resolve_clip_slot_seconds(ordered, idx) > DUB_MIN_SLOT_SECONDS
+        for idx, clip in enumerate(ordered)
+    ):
+        rubberband_supported = check_rubberband_support(ffmpeg_bin)
     chains: list[str] = []
     mix_labels: list[str] = []
     if include_original:
-        duck_windows = _compute_speech_duck_windows(ordered, clip_durations) if effective_mix.mode == "duck" else ()
+        duck_windows = (
+            _compute_speech_duck_windows(ordered, clip_durations, rubberband_supported=rubberband_supported)
+            if effective_mix.mode == "duck"
+            else ()
+        )
         chains.append(_build_original_audio_filter(effective_mix, duck_windows, primary_audio_index))
         mix_labels.append("[orig]")
     for idx, clip in enumerate(ordered):
         start_ms = max(0, int(round(clip.start_seconds * 1000)))
         slot_seconds = _resolve_clip_slot_seconds(ordered, idx)
-        atempo = None if clip.allow_overflow else _compute_clip_atempo(clip_durations[idx], slot_seconds)
-        chains.append(_build_dub_clip_filter(idx + 1, idx, start_ms, (atempo, effective_mix.dub_volume)))
+        chains.append(
+            _build_dub_clip_filter(
+                idx + 1,
+                idx,
+                start_ms,
+                (None, effective_mix.dub_volume),
+                clip_duration=clip_durations[idx],
+                slot_seconds=slot_seconds,
+                allow_overflow=clip.allow_overflow,
+                rubberband_supported=rubberband_supported,
+            )
+        )
         mix_labels.append(f"[dub{idx}]")
     pad_filter = _resolve_audio_pad_filter(video_duration, subtitle_mode)
     chains.append(_format_audio_master_tail(mix_labels, effective_mix, pad_filter))
@@ -799,6 +890,7 @@ def mux_dubbed_audio(
     filter_complex = _build_dub_filter_complex(
         ordered, clip_durations, effective_mix.mode, include_original, video_duration,
         mix_config=effective_mix, subtitle_mode=sub_spec.mode, primary_audio_index=primary_audio_idx or 0,
+        ffmpeg_bin=binary,
     )
     base_cmd, audio_tail = _build_dub_input_and_tail_args(binary, source_video, ordered, (output_mp4, audio_language, video_duration, sub_spec.mode))
     if sub_spec.mode == "burned" and sub_spec.ass_path is not None:
