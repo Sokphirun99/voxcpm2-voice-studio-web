@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import math
 import re
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Iterable, Sequence
 
 from languages import resolve_bcp47_code
@@ -12,6 +13,9 @@ from languages import resolve_bcp47_code
 DEFAULT_SPEAKER_PREFIX = "Speaker"
 NEAREST_TURN_MAX_GAP_SEC = 2.0
 WORD_TURN_MIN_OVERLAP_SEC = 0.05
+SCENE_SNAP_DEFAULT_WINDOW_SEC = 0.25
+SCENE_SNAP_MIN_CUE_SEC = 0.5
+SCENE_CUT_END_PAD_SEC = 0.08
 ZERO_WIDTH_CHARS = frozenset({"\u200b", "\u200c", "\u200d", "\ufeff"})
 KHMER_COENG = "\u17d2"
 KHMER_DEPENDENT_OR_MARK = frozenset(chr(cp) for cp in range(0x17B6, 0x17D2)) | {"\u17d3", "\u17dd"}
@@ -157,6 +161,84 @@ def align_segments_with_speakers(
                 )
             )
     return aligned
+
+
+def _normalize_scene_cuts(scene_cuts: Sequence[float]) -> list[float]:
+    """Return sorted unique positive finite scene-cut timestamps rounded to milliseconds."""
+    cuts = {
+        round(float(val), 3)
+        for val in scene_cuts
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val) and val > 0.0
+    }
+    return sorted(cuts)
+
+
+def _find_nearest_cut(timestamp: float, cuts: Sequence[float], window_sec: float) -> float | None:
+    """Return the closest scene cut within `window_sec` of `timestamp`, or None."""
+    candidates = [cut for cut in cuts if abs(cut - timestamp) <= window_sec]
+    if not candidates:
+        return None
+    return min(candidates, key=lambda cut: abs(cut - timestamp))
+
+
+def _resolve_snapped_end(
+    orig_end: float,
+    cand_start: float,
+    cuts: Sequence[float],
+    bounds: tuple[float | None, float, float],
+) -> float:
+    """Pull or extend a cue end to just before a nearby shot cut without overlaps or short cues."""
+    next_start, window_sec, min_cue_sec = bounds
+    cand_end = max(cand_start, orig_end)
+    end_cut = _find_nearest_cut(orig_end, cuts, window_sec)
+    if end_cut is None:
+        return cand_end
+    target_end = end_cut - SCENE_CUT_END_PAD_SEC
+    within_next = next_start is None or target_end <= orig_end or target_end <= next_start
+    if target_end > cand_start and (target_end - cand_start) >= min_cue_sec and within_next:
+        return target_end
+    return cand_end
+
+
+def _snap_single_segment(
+    seg: SubtitleSegment,
+    cuts: Sequence[float],
+    bounds: tuple[float, float | None, float, float],
+) -> SubtitleSegment:
+    """Snap one subtitle segment to nearby scene cuts while guaranteeing monotonic timestamps."""
+    floor_start, next_start, window_sec, min_cue_sec = bounds
+    orig_start = max(0.0, float(seg.start))
+    orig_end = max(orig_start, float(seg.end))
+    cand_start = max(orig_start, floor_start)
+    start_cut = _find_nearest_cut(orig_start, cuts, window_sec)
+    if start_cut is not None and start_cut >= floor_start and (orig_end - start_cut) >= min_cue_sec:
+        cand_start = start_cut
+    cand_end = _resolve_snapped_end(orig_end, cand_start, cuts, (next_start, window_sec, min_cue_sec))
+    final_start = max(floor_start, round(cand_start, 3))
+    final_end = max(final_start, round(cand_end, 3))
+    return replace(seg, start=final_start, end=final_end)
+
+
+def snap_segments_to_scene_cuts(
+    segments: Sequence[SubtitleSegment],
+    scene_cuts: Sequence[float],
+    *,
+    snap_window_sec: float = SCENE_SNAP_DEFAULT_WINDOW_SEC,
+    min_cue_sec: float = SCENE_SNAP_MIN_CUE_SEC,
+) -> list[SubtitleSegment]:
+    """Snap cue boundaries toward video scene cuts without introducing overlaps or short/inverted cues."""
+    if not segments:
+        return []
+    cuts = _normalize_scene_cuts(scene_cuts)
+    if not cuts or snap_window_sec <= 0.0:
+        return list(segments)
+    safe_min_cue = max(0.05, float(min_cue_sec))
+    snapped: list[SubtitleSegment] = []
+    for idx, seg in enumerate(segments):
+        floor_start = snapped[-1].end if snapped else 0.0
+        next_start = max(0.0, float(segments[idx + 1].start)) if idx + 1 < len(segments) else None
+        snapped.append(_snap_single_segment(seg, cuts, (floor_start, next_start, float(snap_window_sec), safe_min_cue)))
+    return snapped
 
 
 def resolve_speaker_label(speaker_id: str, speaker_names: dict[str, str] | None = None) -> str:

@@ -23,6 +23,12 @@ FFPROBE_FULL_BIN = Path("/opt/homebrew/opt/ffmpeg-full/bin/ffprobe")
 DEFAULT_VIDEO_SIZE = (1280, 720)
 FILTER_ASS_PATTERN = re.compile(r"\bass\b")
 FFMPEG_TIMEOUT_SECONDS = 600
+SCENE_CUT_DEFAULT_THRESHOLD = 0.35
+SCENE_CUT_MIN_THRESHOLD = 0.01
+SCENE_CUT_MAX_THRESHOLD = 0.99
+SCENE_CUT_TIMEOUT_SECONDS = 45
+_SCENE_PTS_TIME_PATTERN = re.compile(r"\bpts_time:([0-9]+(?:\.[0-9]+)?)")
+_SCENE_SCD_TIME_PATTERN = re.compile(r"lavfi\.scd\.time:\s*([0-9]+(?:\.[0-9]+)?)")
 AUDIO_ONLY_EXTS = frozenset({".mp3", ".wav", ".m4a", ".aac", ".ogg", ".flac"})
 DUB_AUDIO_MODES = frozenset({"duck", "mute", "keep", "replace", "mix", "original"})
 CANONICAL_AUDIO_MODES = {
@@ -211,6 +217,45 @@ def probe_video_dimensions(video_path: Path, ffprobe_bin: str | None = None) -> 
         return (w, h)
     except (ValueError, TypeError, json.JSONDecodeError):
         return DEFAULT_VIDEO_SIZE
+
+
+def _clamp_scene_threshold(threshold: float) -> float:
+    """Normalize scene-cut sensitivity threshold into [0.01, 0.99], defaulting to 0.35."""
+    if not _is_finite_timestamp(threshold):
+        return SCENE_CUT_DEFAULT_THRESHOLD
+    return min(SCENE_CUT_MAX_THRESHOLD, max(SCENE_CUT_MIN_THRESHOLD, float(threshold)))
+
+
+def _parse_scene_cut_timestamps(stderr: str) -> list[float]:
+    """Extract sorted, unique positive scene-cut timestamps (seconds) from FFmpeg stderr."""
+    matches = _SCENE_PTS_TIME_PATTERN.findall(stderr) or _SCENE_SCD_TIME_PATTERN.findall(stderr)
+    cuts: set[float] = set()
+    for raw in matches:
+        value = float(raw)
+        if math.isfinite(value) and value > 0.0:
+            cuts.add(round(value, 3))
+    return sorted(cuts)
+
+
+def detect_scene_cuts(
+    video_path: Path | str,
+    *,
+    threshold: float = SCENE_CUT_DEFAULT_THRESHOLD,
+    ffmpeg_bin: str | None = None,
+) -> list[float]:
+    """Detect shot-cut timestamps (seconds) via FFmpeg `select+showinfo`, returning `[]` on fallback."""
+    target = Path(video_path)
+    if target.suffix.lower() in AUDIO_ONLY_EXTS:
+        return []
+    binary = ffmpeg_bin or resolve_ffmpeg_bin()
+    vf_arg = f"select='gt(scene,{_clamp_scene_threshold(threshold):g})',showinfo"
+    cmd = [binary, "-hide_banner", "-nostats", "-i", str(target), "-an", "-sn", "-dn", "-vf", vf_arg, "-f", "null", "-"]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=SCENE_CUT_TIMEOUT_SECONDS)
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        logger.warning("Scene-cut detection skipped for %s: %s", target.name, exc)
+        return []
+    return _parse_scene_cut_timestamps(proc.stderr or "") if proc.returncode == 0 else []
 
 
 def _extract_ffmpeg_error(stderr: str, fallback: str) -> str:
