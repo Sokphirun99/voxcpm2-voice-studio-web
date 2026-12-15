@@ -155,6 +155,7 @@ def test_health_endpoint_reports_capabilities(tmp_path: Path) -> None:
     assert body["khmerVerifierModel"] == "seanghay/whisper-small-khmer-v2"
     assert body["vadModel"] == "silero_vad.onnx"
     assert isinstance(body["vadReady"], bool)
+    assert isinstance(body["vocalSeparatorReady"], bool)
 
 
 def test_health_endpoint_reports_voice_verification_readiness(tmp_path: Path, monkeypatch) -> None:
@@ -175,15 +176,18 @@ def test_health_reports_all_models_cached_from_local_cache(tmp_path: Path, monke
     _seed_hf_cache(cache_root, list(MODEL_CACHE_REPOS.values()))
     monkeypatch.setattr("model_cache.are_diarization_models_ready", lambda: True)
     monkeypatch.setattr("model_cache.is_vad_model_ready", lambda: True)
+    monkeypatch.setattr("model_cache.is_vocal_separator_ready", lambda: True)
     monkeypatch.setattr("server.are_diarization_models_ready", lambda: True)
     monkeypatch.setattr("server.is_vad_model_ready", lambda: True)
+    monkeypatch.setattr("server.is_vocal_separator_ready", lambda: True)
     monkeypatch.setattr("server.inspect_model_readiness", lambda: inspect_model_readiness(cache_root))
 
     body = _make_client(tmp_path).get("/health").json()
 
-    assert body["models"] == {"whisper": True, "khmerAsr": True, "translator": True, "diarization": True, "vad": True}
+    assert body["models"] == {"whisper": True, "khmerAsr": True, "translator": True, "diarization": True, "vad": True, "vocalSeparator": True}
     assert body["diarizationReady"] is True
     assert body["vadReady"] is True
+    assert body["vocalSeparatorReady"] is True
 
 
 def test_health_reports_partially_cached_models_without_network(tmp_path: Path, monkeypatch) -> None:
@@ -191,15 +195,18 @@ def test_health_reports_partially_cached_models_without_network(tmp_path: Path, 
     _seed_hf_cache(cache_root, [MODEL_CACHE_REPOS["whisper"]])
     monkeypatch.setattr("model_cache.are_diarization_models_ready", lambda: False)
     monkeypatch.setattr("model_cache.is_vad_model_ready", lambda: False)
+    monkeypatch.setattr("model_cache.is_vocal_separator_ready", lambda: False)
     monkeypatch.setattr("server.are_diarization_models_ready", lambda: False)
     monkeypatch.setattr("server.is_vad_model_ready", lambda: False)
+    monkeypatch.setattr("server.is_vocal_separator_ready", lambda: False)
     monkeypatch.setattr("server.inspect_model_readiness", lambda: inspect_model_readiness(cache_root))
 
     body = _make_client(tmp_path).get("/health").json()
 
-    assert body["models"] == {"whisper": True, "khmerAsr": False, "translator": False, "diarization": False, "vad": False}
+    assert body["models"] == {"whisper": True, "khmerAsr": False, "translator": False, "diarization": False, "vad": False, "vocalSeparator": False}
     assert body["diarizationReady"] is False
     assert body["vadReady"] is False
+    assert body["vocalSeparatorReady"] is False
 
 
 def test_transcribe_translate_and_burn_roundtrip(tmp_path: Path) -> None:

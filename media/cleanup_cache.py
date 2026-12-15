@@ -38,6 +38,7 @@ ACTIVE_ONNX_CACHE_PATHS: frozenset[tuple[str, str]] = frozenset({
     ("diarization", "3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx"),
     ("diarization", "gtcrn_simple.onnx"),
     ("vad", "silero_vad.onnx"),
+    ("demucs", "hub/checkpoints/955717e8-8726e21a.th"),
 })
 
 

@@ -9,9 +9,10 @@ import logging
 import math
 import os
 import shutil
+import subprocess
 import time
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal, Sequence
@@ -53,6 +54,11 @@ from terminology import (
 )
 from translator import DEFAULT_NLLB_MODEL_ID, LocalTranslator
 from vad import VAD_MODEL_ID, is_vad_model_ready
+from vocal_separator import (
+    DemucsVocalSeparator,
+    VocalSeparationError,
+    is_vocal_separator_ready,
+)
 from video_io import (
     DEFAULT_DUB_VOLUME,
     DEFAULT_ORIGINAL_VOLUME,
@@ -80,6 +86,7 @@ from video_io import (
     probe_media_duration,
     probe_video_dimensions,
     probe_wav_duration,
+    resolve_ffmpeg_bin,
 )
 from voice_verifier import (
     LocalVoiceVerifier,
@@ -100,6 +107,9 @@ MAX_DUB_METADATA_CHARS = 64 * 1024
 MAX_DUB_SUBTITLES_CHARS = 512 * 1024
 MAX_VOICE_VERIFY_BYTES = 25 * 1024 * 1024
 DUB_TIMESTAMP_TOLERANCE_SECONDS = 0.05
+DUB_AUDIO_SOURCES = ("full", "bgm_stem")
+BGM_SOURCE_FILENAME = "bgm-source.mp4"
+BGM_SOURCE_TIMEOUT_SECONDS = 120
 MIN_WAV_BYTES = 44
 UPLOAD_CHUNK_BYTES = 1024 * 1024
 
@@ -194,6 +204,7 @@ class DubFormOptions:
     has_custom_mix: bool
     subtitle_mode: str
     raw_subtitles: str
+    original_audio_source: str = "full"
 
 
 def _parse_optional_gain(raw_value: str, field_name: str, default_val: float, bounds: tuple[float, float]) -> tuple[float, bool]:
@@ -222,12 +233,16 @@ def _parse_dub_form_options(
     duckVolume: str = Form(""),
     subtitleMode: str = Form("none"),
     subtitles: str = Form(""),
+    originalAudioSource: str = Form("full"),
 ) -> DubFormOptions:
     """Parse and validate multipart form options for `POST /dub`."""
     raw_mode = str(originalAudioMode or "").strip().lower()
     if raw_mode not in DUB_AUDIO_MODES:
         raise HTTPException(status_code=400, detail="originalAudioMode must be 'original', 'replace', 'mute', 'duck', 'keep', or 'mix'.")
     canonical_mode = canonicalize_dub_audio_mode(raw_mode)
+    raw_source = str(originalAudioSource or "full").strip().lower() or "full"
+    if raw_source not in DUB_AUDIO_SOURCES:
+        raise HTTPException(status_code=400, detail="originalAudioSource must be 'full' or 'bgm_stem'.")
     clean_sub_mode = str(subtitleMode or "").strip().lower()
     if clean_sub_mode not in VIDEO_SUBTITLE_MODES:
         raise HTTPException(status_code=400, detail="subtitleMode must be 'none', 'burned', or 'soft'.")
@@ -246,6 +261,7 @@ def _parse_dub_form_options(
         has_custom_mix=has_orig or has_dub or has_duck,
         subtitle_mode=clean_sub_mode,
         raw_subtitles=subtitles or "",
+        original_audio_source=raw_source,
     )
 
 
@@ -260,6 +276,7 @@ class TranscribeFormOptions:
     double_check: bool = False
     terminology: list[dict[str, Any]] = field(default_factory=list)
     snap_scene_cuts: bool = True
+    separate_vocals: bool = False
 
 
 def _parse_transcribe_options(
@@ -270,6 +287,7 @@ def _parse_transcribe_options(
     double_check: bool = Form(False),
     terminology: str = Form(""),
     snap_scene_cuts: bool = Form(True),
+    separate_vocals: bool = Form(False),
 ) -> TranscribeFormOptions:
     """Parse multipart form fields into an immutable option object."""
     try:
@@ -284,6 +302,7 @@ def _parse_transcribe_options(
         double_check=bool(double_check),
         terminology=parsed_terminology,
         snap_scene_cuts=bool(snap_scene_cuts),
+        separate_vocals=bool(separate_vocals),
     )
 
 
@@ -296,6 +315,7 @@ class MediaServices:
     diarizer: Any
     translator: Any
     voice_verifier: Any = None
+    vocal_separator: Any = None
 
 
 def build_default_services(job_dir: Path = DEFAULT_JOB_DIR) -> MediaServices:
@@ -306,6 +326,7 @@ def build_default_services(job_dir: Path = DEFAULT_JOB_DIR) -> MediaServices:
         diarizer=LocalDiarizer(),
         translator=LocalTranslator(),
         voice_verifier=LocalVoiceVerifier(),
+        vocal_separator=DemucsVocalSeparator(),
     )
 
 
@@ -389,6 +410,41 @@ def _run_diarization_safe(services: MediaServices, wav_path: Path, num_speakers:
     except Exception as exc:
         _log_json(logging.WARNING, request_id, "Speaker diarization skipped cleanly", {"error": str(exc)})
         return []
+
+
+def _is_usable_wav_file(path: Path) -> bool:
+    """Return True when `path` is an existing WAV file larger than the empty-header size."""
+    try:
+        return path.is_file() and path.stat().st_size > MIN_WAV_BYTES
+    except OSError:
+        return False
+
+
+def _validated_vocal_path(stems: Any, job: MediaJobPaths) -> Path:
+    """Validate separated vocal/no-vocal stems and return the vocals WAV path."""
+    if isinstance(stems, (tuple, list)) and len(stems) == 2:
+        vocals, no_vocals = Path(stems[0]), Path(stems[1])
+    else:
+        vocals = Path(getattr(stems, "vocals_wav", job.vocals_wav))
+        no_vocals = Path(getattr(stems, "no_vocals_wav", job.no_vocals_wav))
+    if not _is_usable_wav_file(vocals):
+        raise VocalSeparationError("Separated vocals stem is missing or empty.")
+    if not _is_usable_wav_file(no_vocals):
+        raise VocalSeparationError("Separated background stem is missing or empty.")
+    return vocals
+
+
+def _separate_vocals_for_job(services: MediaServices, job: MediaJobPaths, request_id: str) -> Path:
+    """Run optional vocal separation for one job, falling back to original audio on any failure."""
+    if not is_vocal_separator_ready():
+        return job.audio_wav
+    separator = services.vocal_separator if services.vocal_separator is not None else DemucsVocalSeparator()
+    try:
+        stems = separator.separate(job.audio_wav, job)
+        return _validated_vocal_path(stems, job)
+    except Exception as exc:
+        _log_json(logging.WARNING, request_id, "Vocal separation skipped; using original audio", {"error": str(exc)})
+        return job.audio_wav
 
 
 def _create_job_safe(job_store: MediaJobStore, filename: str | None) -> MediaJobPaths:
@@ -603,11 +659,12 @@ def _execute_transcribe_pipeline(
     if has_video and not has_audio:
         return _build_silent_video_transcribe_result(job, opts)
     extract_audio_16k_wav(job.source_video, job.audio_wav)
+    analysis_wav = _separate_vocals_for_job(services, job, request_id) if opts.separate_vocals else job.audio_wav
     duration = probe_wav_duration(job.audio_wav) or probe_media_duration(job.source_video)
     width, height = probe_video_dimensions(job.source_video) if has_video else (0, 0)
     scene_cuts = detect_scene_cuts(job.source_video) if (has_video and opts.snap_scene_cuts) else []
-    turns = _run_diarization_safe(services, job.audio_wav, opts.num_speakers, request_id) if opts.diarize else []
-    transcript = _run_transcriber(services.transcriber, job.audio_wav, opts.language, turns, opts.double_check)
+    turns = _run_diarization_safe(services, analysis_wav, opts.num_speakers, request_id) if opts.diarize else []
+    transcript = _run_transcriber(services.transcriber, analysis_wav, opts.language, turns, opts.double_check)
     detected_lang = str(transcript.get("language") or opts.language or "en")
     aligned = align_segments_with_speakers(transcript.get("segments") or [], turns)
     if scene_cuts:
@@ -822,13 +879,46 @@ def _validate_dub_entries_for_mode(opts: DubFormOptions, files: list[UploadFile]
     return entries
 
 
+def _bgm_source_command(job: MediaJobPaths, out_path: Path) -> list[str]:
+    """Build the FFmpeg command that pairs the source video stream with `no_vocals.wav`."""
+    return [
+        resolve_ffmpeg_bin(), "-y", "-i", str(job.source_video), "-i", str(job.no_vocals_wav),
+        "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-c:a", "aac", "-shortest", str(out_path),
+    ]
+
+
+def _build_bgm_source_video(job: MediaJobPaths, work_dir: Path, request_id: str) -> Path:
+    """Create a temp video backed by `no_vocals.wav`; fall back to the original video on any failure."""
+    if not _is_usable_wav_file(job.no_vocals_wav):
+        return job.source_video
+    out_path = work_dir / BGM_SOURCE_FILENAME
+    try:
+        proc = subprocess.run(_bgm_source_command(job, out_path), capture_output=True, text=True, timeout=BGM_SOURCE_TIMEOUT_SECONDS)
+    except (OSError, subprocess.SubprocessError) as exc:
+        _log_json(logging.WARNING, request_id, "BGM stem mux failed; falling back to original audio", {"error": str(exc)})
+        return job.source_video
+    if proc.returncode != 0 or not _is_usable_wav_file(out_path):
+        _log_json(logging.WARNING, request_id, "BGM stem mux failed; falling back to original audio", {"error": proc.stderr[-400:]})
+        return job.source_video
+    return out_path
+
+
+def _resolve_dub_mux_options(opts: DubFormOptions, job: MediaJobPaths, mux_source: Path) -> tuple[str, DubAudioMixConfig]:
+    """Use keep mode (no ducking) when mixing dubbed clips over a clean bgm stem; otherwise keep requested mode."""
+    if mux_source != job.source_video and opts.mode == "duck":
+        return "keep", replace(opts.mix_config, mode="keep")
+    return opts.mode, opts.mix_config
+
+
 def _execute_dub_pipeline(
     job: MediaJobPaths,
     clips: list[DubClip],
     tmp_mp4: Path,
     exec_spec: DubExecutionSpec,
+    source_video: Path | None = None,
 ) -> Path:
-    """Mux dubbed/original audio and optional subtitles onto `job.source_video` into an isolated MP4 path."""
+    """Mux dubbed/original audio and optional subtitles onto `source_video` into an isolated MP4 path."""
+    mux_source = source_video or job.source_video
     kwargs: dict[str, Any] = {"original_audio_mode": exec_spec.mode}
     if exec_spec.audio_language:
         kwargs["audio_language"] = exec_spec.audio_language
@@ -836,7 +926,7 @@ def _execute_dub_pipeline(
         kwargs["mix_config"] = exec_spec.mix_config
     if exec_spec.subtitle_spec.mode != "none":
         kwargs["subtitle_spec"] = exec_spec.subtitle_spec
-    mux_dubbed_audio(job.source_video, clips, tmp_mp4, **kwargs)
+    mux_dubbed_audio(mux_source, clips, tmp_mp4, **kwargs)
     isolated_mp4 = job.root / f"export-{uuid.uuid4().hex[:8]}.mp4"
     os.replace(tmp_mp4, isolated_mp4)
     return isolated_mp4
@@ -875,6 +965,7 @@ def create_app(services: MediaServices | None = None) -> FastAPI:
             "khmerVerifierModel": DEFAULT_KHMER_VERIFIER_REPO,
             "translatorModel": DEFAULT_NLLB_MODEL_ID,
             "vadModel": VAD_MODEL_ID,
+            "vocalSeparatorReady": is_vocal_separator_ready(),
             "khmerLexicon": get_lexicon_stats(),
         }
 
@@ -1096,14 +1187,18 @@ def create_app(services: MediaServices | None = None) -> FastAPI:
             ]
             if dub_clips:
                 await asyncio.to_thread(_validate_dub_overflow_bounds, dub_clips, source_duration)
+            mux_source = job.source_video
+            if opts.original_audio_source == "bgm_stem" and opts.mode != "mute":
+                mux_source = await asyncio.to_thread(_build_bgm_source_video, job, work_dir, req_id)
+            effective_mode, effective_mix = _resolve_dub_mux_options(opts, job, mux_source)
             exec_spec = DubExecutionSpec(
-                mode=opts.mode,
+                mode=effective_mode,
                 audio_language=opts.audio_language,
-                mix_config=opts.mix_config,
-                has_custom_mix=opts.has_custom_mix,
+                mix_config=effective_mix,
+                has_custom_mix=opts.has_custom_mix or effective_mode != opts.mode,
                 subtitle_spec=subtitle_spec,
             )
-            out_mp4 = await asyncio.to_thread(_execute_dub_pipeline, job, dub_clips, work_dir / "dubbed.mp4", exec_spec)
+            out_mp4 = await asyncio.to_thread(_execute_dub_pipeline, job, dub_clips, work_dir / "dubbed.mp4", exec_spec, mux_source)
             cleanup = BackgroundTask(out_mp4.unlink, missing_ok=True)
             return FileResponse(path=out_mp4, media_type="video/mp4", filename=f"{job.job_id}-dubbed.mp4", background=cleanup)
         except HTTPException:

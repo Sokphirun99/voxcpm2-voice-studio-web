@@ -13,6 +13,8 @@ JOB_ID_PATTERN = re.compile(r"^[a-f0-9]{16}$")
 ALLOWED_VIDEO_EXTS = frozenset({".mp4", ".mov", ".m4v", ".webm", ".mkv", ".avi", ".mp3", ".wav", ".m4a", ".aac", ".ogg", ".flac"})
 DEFAULT_JOB_TTL_SECONDS = 3600
 MAX_STORED_JOBS = 12
+VOCALS_STEM_FILENAME = "vocals.wav"
+NO_VOCALS_STEM_FILENAME = "no_vocals.wav"
 
 
 class JobNotFoundError(FileNotFoundError):
@@ -34,6 +36,16 @@ class MediaJobPaths:
     ass_file: Path
     burned_mp4: Path
     dubbed_mp4: Path
+
+    @property
+    def vocals_wav(self) -> Path:
+        """Return the cached Demucs vocals stem path inside this job directory."""
+        return self.root / VOCALS_STEM_FILENAME
+
+    @property
+    def no_vocals_wav(self) -> Path:
+        """Return the cached Demucs background/SFX stem path inside this job directory."""
+        return self.root / NO_VOCALS_STEM_FILENAME
 
 
 def validate_job_id(job_id: str) -> str:
