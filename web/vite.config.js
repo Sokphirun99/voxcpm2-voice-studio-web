@@ -7,13 +7,14 @@ import { defineConfig } from 'vite';
 const GRADIO_TARGET = process.env.GRADIO_URL || 'http://host.docker.internal:8808';
 const STORAGE_TARGET = process.env.STORAGE_URL || 'http://127.0.0.1:8090';
 const MEDIA_TARGET = process.env.MEDIA_URL || 'http://127.0.0.1:8810';
+const DEV_HOST = process.env.VITE_HOST || '127.0.0.1';
 const DEV_PORT = 5173;
 const PROXY_TIMEOUT_MS = 600000;
 const POLL_INTERVAL_MS = 250;
 const BUILD_ID = process.env.APP_BUILD_ID || `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 const ALLOWED_GRADIO_PATH = /^\/gradio_api\/(info|upload|call\/generate(\/[a-f0-9]+)?|file=\/.+\.wav)$/;
 const ALLOWED_STORAGE_PATH = /^\/api\/v1\/(health|stats|characters(\/[^/]+)?|anchors(\/[^/]+(\/audio)?)?|audio\/master|cache\/[a-f0-9]{64}(\/audio)?|projects(\/[^/]+(\/(duplicate|restore|assets))?)?|assets(\/[^/]+(\/(binary|download))?)?|jobs(\/(recover|clear-history|[^/]+(\/(cancel|retry|interrupt))?))?|glossary|terminology)$/;
-const ALLOWED_MEDIA_PATH = /^\/media_api\/(health|transcribe|translate|burn|verify-speech|dub)$/;
+const ALLOWED_MEDIA_PATH = /^\/media_api\/(health|transcribe|translate|burn|verify-speech|verify-voice|dub)$/;
 
 /**
  * Emits `/version.json` in dev middleware and production bundles so clients detect fresh builds safely.
@@ -60,7 +61,7 @@ export default defineConfig({
   },
   plugins: [versionManifestPlugin(BUILD_ID)],
   server: {
-    host: '0.0.0.0',
+    host: DEV_HOST,
     port: DEV_PORT,
     strictPort: true,
     watch: {

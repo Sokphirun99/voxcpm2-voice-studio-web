@@ -2,8 +2,9 @@
  * @fileoverview Presentation hook managing Voice Library filtering and persistence via injected use cases.
  */
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { BUILT_IN_VOICES, filterLibraryVoices } from '../../domain/voiceLibrary.js';
+import { loadVoiceLibraryFavorites, saveVoiceLibraryFavorites } from '../../data/voiceLibraryPreferences.js';
 import { useStudioServices } from '../StudioContext.jsx';
 
 /**
@@ -47,8 +48,13 @@ export function createVoiceLibraryActions(voiceLibrary, setStored) {
 export function useVoiceLibrary() {
   const { voiceLibrary, logger } = useStudioServices();
   const [stored, setStored] = useState(() => voiceLibrary.loadSaved());
-  const [filters, setFilters] = useState({ search: '', source: '', category: '' });
+  const [favoriteIds, setFavoriteIds] = useState(() => loadVoiceLibraryFavorites());
+  const favoriteIdsRef = useRef(favoriteIds);
+  const [favoriteWarning, setFavoriteWarning] = useState('');
+  const [filters, setFilters] = useState({ search: '', source: '', category: '', showFavorites: '', sampleLanguage: 'km' });
   const [storageStats, setStorageStats] = useState(null);
+
+  useEffect(() => { favoriteIdsRef.current = favoriteIds; }, [favoriteIds]);
 
   const refreshStats = useCallback(() => {
     if (typeof voiceLibrary.loadStorageStats !== 'function') return;
@@ -72,6 +78,19 @@ export function useVoiceLibrary() {
   const allVoices = useMemo(() => [...stored.entries, ...BUILT_IN_VOICES], [stored.entries]);
   const matches = useMemo(() => filterLibraryVoices(allVoices, filters), [allVoices, filters]);
   const actions = useMemo(() => createVoiceLibraryActions(voiceLibrary, setStored), [voiceLibrary]);
-  const updateFilter = (name, value) => setFilters(previous => ({ ...previous, [name]: value }));
-  return { allVoices, matches, warning: stored.warning, storageStats, refreshStats, filters, updateFilter, ...actions };
+  const updateFilter = useCallback((name, value) => setFilters(previous => ({ ...previous, [name]: value })), []);
+  const toggleFavorite = useCallback(id => {
+    if (!id) return;
+    const current = favoriteIdsRef.current;
+    const next = current.includes(id) ? current.filter(item => item !== id) : [...current, id];
+    favoriteIdsRef.current = next;
+    setFavoriteIds(next);
+    const saved = saveVoiceLibraryFavorites(next);
+    setFavoriteWarning(saved ? '' : 'Favorites are available until this window closes because browser storage is unavailable.');
+  }, []);
+  return {
+    allVoices, matches, favoriteIds, toggleFavorite,
+    warning: stored.warning || favoriteWarning,
+    storageStats, refreshStats, filters, updateFilter, ...actions,
+  };
 }

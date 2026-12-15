@@ -178,6 +178,100 @@ test('createHttpAssetRepository uploads, fetches meta, streams binary, and delet
   assert.equal(missingMeta, null);
 });
 
+test('createHttpProjectRepository preserves subtitle source asset references during save and reopen', async () => {
+  const assetId = '77777777-7777-4777-8777-777777777777';
+  const sourceAsset = {
+    id: assetId,
+    fileName: 'scene.mp4',
+    mimeType: 'video/mp4',
+    sizeBytes: 1234,
+    kind: 'video',
+  };
+  let persistedProject = null;
+  const repo = createHttpProjectRepository({
+    fetchImpl: async (url, init = {}) => {
+      if (url.includes('/projects/') && init.method === 'PUT') {
+        persistedProject = { ...JSON.parse(init.body), revision: 1 };
+        return new Response(JSON.stringify({
+          data: { project: persistedProject },
+          error: null,
+          meta: {},
+        }), { status: 201, headers: { 'Content-Type': 'application/json' } });
+      }
+      if (url.includes('/projects/') && (!init.method || init.method === 'GET')) {
+        return new Response(JSON.stringify({
+          data: { project: persistedProject },
+          error: null,
+          meta: {},
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      throw new Error(`Unexpected call: ${url}`);
+    },
+    storage: createMemoryStorage(),
+  });
+
+  const saved = await repo.saveProject(createSubtitleProjectSnapshot({
+    title: 'Synthetic subtitles',
+    videoFileName: sourceAsset.fileName,
+    sourceAssetId: assetId,
+    sourceAsset,
+  }));
+  const reopened = await repo.getProject(saved.project.id);
+
+  assert.equal(persistedProject.sourceAssetId, assetId);
+  assert.equal(saved.project.sourceAssetId, assetId);
+  assert.equal(reopened.sourceAssetId, assetId);
+});
+
+test('getProject can require an authoritative response and rejects an offline cached snapshot', async () => {
+  const id = '99999999-9999-4999-8999-999999999999';
+  const storage = createMemoryStorage();
+  const onlineRepo = createHttpProjectRepository({
+    fetchImpl: async () => new Response(JSON.stringify({
+      data: { project: { id, revision: 7, kind: 'tts', payload: { script: 'Remote latest' } } },
+      error: null,
+      meta: {},
+    }), { status: 200, headers: { 'Content-Type': 'application/json' } }),
+    storage,
+  });
+  const cached = await onlineRepo.getProject(id);
+  assert.equal(cached.revision, 7);
+
+  const offlineRepo = createHttpProjectRepository({
+    fetchImpl: async () => { throw new TypeError('offline'); },
+    storage,
+  });
+  assert.equal((await offlineRepo.getProject(id)).payload.script, 'Remote latest');
+  await assert.rejects(
+    () => offlineRepo.getProject(id, { requireAuthoritative: true }),
+    /offline|unavailable|storage/i
+  );
+});
+
+test('authoritative project writes reject offline fallback and missing server confirmation', async () => {
+  const project = { kind: 'tts', title: 'Conflict copy', payload: { script: 'Local edits' } };
+  const options = { requireAuthoritative: true };
+  const storage = createMemoryStorage(new Map());
+  const offline = createHttpProjectRepository({
+    storage,
+    fetchImpl: async () => { throw new TypeError('offline'); },
+  });
+  await assert.rejects(() => offline.createProject(project, options), /offline|unavailable/i);
+  await assert.rejects(() => offline.saveProject(project, options), /offline|unavailable/i);
+  const unconfirmed = createHttpProjectRepository({
+    storage,
+    fetchImpl: async () => Response.json({ data: {}, error: null, meta: {} }, { status: 201 }),
+  });
+  await assert.rejects(() => unconfirmed.createProject(project, options), /did not confirm/i);
+  const confirmed = createHttpProjectRepository({
+    storage,
+    fetchImpl: async (_url, request) => Response.json({
+      data: { project: { ...JSON.parse(request.body), revision: 1 } }, error: null, meta: {},
+    }, { status: 201 }),
+  });
+  assert.equal((await confirmed.createProject(project, options)).project.revision, 1);
+});
+
 test('createHttpProjectRepository createProject uses POST /projects and enforces conflict handling', async () => {
   let postCalled = false;
   let postedBody = null;
@@ -236,4 +330,108 @@ test('createHttpProjectRepository saveProject and restoreProject offline enforce
     async () => offlineRepo.restoreProject(initial.project.id, { expectedRevision: 99 }),
     error => error instanceof ConflictError
   );
+});
+
+test('httpProjectRepository forwards sort and reports authoritative pagination metadata', async () => {
+  let requestedUrl = '';
+  const repo = createHttpProjectRepository({
+    fetchImpl: async url => {
+      requestedUrl = url;
+      return new Response(JSON.stringify({
+        data: { items: [{ id: '11111111-1111-4111-8111-111111111111', title: 'Alpha' }] },
+        error: null,
+        meta: { total: 3 },
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    },
+    storage: createMemoryStorage(),
+  });
+
+  const page = await repo.listProjects({ sort: 'title', limit: 1, offset: 1 });
+  assert.ok(requestedUrl.includes('sort=title'));
+  assert.equal(page.total, 3);
+  assert.equal(page.hasMore, true);
+  assert.equal(page.offline, false);
+  assert.equal(page.authoritative, true);
+});
+
+test('httpProjectRepository marks offline cache results as incomplete and sorts deterministically', async () => {
+  const storage = createMemoryStorage();
+  const projects = {
+    '22222222-2222-4222-8222-222222222222': {
+      id: '22222222-2222-4222-8222-222222222222', title: 'Zebra', type: 'tts', updatedAt: '2026-12-01T12:00:00.000Z',
+    },
+    '11111111-1111-4111-8111-111111111111': {
+      id: '11111111-1111-4111-8111-111111111111', title: 'Alpha', type: 'tts', updatedAt: '2026-12-01T12:00:00.000Z',
+    },
+    '33333333-3333-4333-8333-333333333333': {
+      id: '33333333-3333-4333-8333-333333333333', title: 'Mango', type: 'tts', updatedAt: '2026-12-01T12:00:00.000Z',
+    },
+  };
+  storage.setItem('voxcpm.projects.v1', JSON.stringify(projects));
+  const repo = createHttpProjectRepository({
+    fetchImpl: async () => { throw new TypeError('offline'); },
+    storage,
+  });
+
+  const firstPage = await repo.listProjects({ sort: 'title', limit: 2, offset: 0 });
+  assert.deepEqual(firstPage.items.map(project => project.title), ['Alpha', 'Mango']);
+  assert.equal(firstPage.total, 3);
+  assert.equal(firstPage.hasMore, true);
+  assert.equal(firstPage.offline, true);
+  assert.equal(firstPage.authoritative, false);
+
+  const secondPage = await repo.listProjects({ sort: 'title', limit: 2, offset: 2 });
+  assert.deepEqual(secondPage.items.map(project => project.title), ['Zebra']);
+  assert.equal(secondPage.hasMore, false);
+  assert.equal(secondPage.offline, true);
+});
+
+test('offline project repository rejects deleted writes, restores records, and keeps duplicated projects independent', async () => {
+  const storage = createMemoryStorage();
+  const repo = createHttpProjectRepository({
+    fetchImpl: async () => { throw new TypeError('offline'); },
+    storage,
+  });
+
+  const original = await repo.saveProject(createTtsProjectSnapshot({ title: 'Offline Original', script: 'សួស្តីដើម' }));
+  assert.ok(original.project.id);
+  assert.equal(original.project.localOnly, true);
+
+  const duplicate = await repo.duplicateProject(original.project.id);
+  assert.notEqual(duplicate.project.id, original.project.id);
+  assert.equal(duplicate.project.revision, 1);
+  assert.equal(duplicate.project.title, 'Copy of Offline Original');
+  assert.equal(duplicate.project.workerSessionId, undefined);
+
+  const { revision: _copyRevision, ...copySnapshot } = duplicate.project;
+  const editedCopy = await repo.saveProject(
+    { ...copySnapshot, title: 'Offline Copy Edited', payload: { ...copySnapshot.payload, script: 'Copy only' } },
+    { expectedRevision: 1 }
+  );
+  assert.equal(editedCopy.project.revision, 2);
+
+  const originalAfterCopyEdit = await repo.getProject(original.project.id);
+  assert.equal(originalAfterCopyEdit.title, 'Offline Original');
+  assert.equal(originalAfterCopyEdit.payload.script, 'សួស្តីដើម');
+
+  assert.equal((await repo.deleteProject(duplicate.project.id, { expectedRevision: 2 })).deleted, true);
+  const { revision: _deletedRevision, ...deletedSnapshot } = editedCopy.project;
+  await assert.rejects(
+    async () => repo.saveProject(
+      { ...deletedSnapshot, title: 'Zombie Copy', payload: { ...deletedSnapshot.payload, script: 'resurrect' } },
+      { expectedRevision: 2 }
+    ),
+    error => error instanceof ConflictError && error.code === 'PROJECT_DELETED'
+  );
+
+  const restored = await repo.restoreProject(duplicate.project.id);
+  assert.equal(restored.project.deletedAt, null);
+  assert.equal(restored.project.revision, 3);
+
+  const savedAfterRestore = await repo.saveProject(
+    { ...deletedSnapshot, title: 'Copy After Restore', payload: { ...deletedSnapshot.payload, script: 'restored' } },
+    { expectedRevision: 3 }
+  );
+  assert.equal(savedAfterRestore.project.revision, 4);
+  assert.equal((await repo.getProject(original.project.id)).title, 'Offline Original');
 });

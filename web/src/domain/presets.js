@@ -8,7 +8,7 @@ import { preservePauseMarkers, stripPauseMarkers } from './pauseMarkers.js';
 import { applyPronunciationRules } from './pronunciationRules.js';
 import { applyTtsPronunciationTerms } from './terminology.js';
 
-export const MAX_SCRIPT_LENGTH = 2000;
+export const MAX_SCRIPT_LENGTH = 10000;
 export const MAX_DESCRIPTION_LENGTH = 300;
 export const MIN_GUIDANCE = 1;
 export const MAX_GUIDANCE = 3;
@@ -257,7 +257,10 @@ export function validateGenerationInput(input, seedGenerator = () => crypto.getR
   }
   const hasLockedAudio = Boolean(input?.hasLockedAudio);
   const cloneConfig = resolveExactCloneOptions({ hasLockedAudio, exactClone: input?.exactClone, promptText: input?.promptText });
-  const styleInstruction = resolveStyleInstruction({ styleMode: input?.styleMode ?? STYLE_MODES.NATURAL, customStyle: input?.customStyle, script: text });
+  const styleMode = input?.styleMode ?? STYLE_MODES.NATURAL;
+  const styleInstruction = hasLockedAudio && styleMode === STYLE_MODES.AUTO
+    ? ''
+    : resolveStyleInstruction({ styleMode, customStyle: input?.customStyle, script: text });
   return {
     text,
     instruction: buildCharacterInstruction({ character: input.character, hasLockedAudio, usePromptText: cloneConfig.usePromptText, styleInstruction }),

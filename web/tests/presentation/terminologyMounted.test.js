@@ -397,6 +397,7 @@ test('mounted Studio manages draft/approved reusable terminology, enforces stage
 
     // 2. Switch to TTS: Stage 1 spelling fixes script without injecting translation/pronunciation; Stage 3 speaks pronunciation cleanly
     await act(async () => { dom.container.querySelector('#nav-tts').click(); });
+    await act(async () => { dom.container.querySelector('#tts-mode-advanced').click(); });
     const ttsPanel = dom.container.querySelectorAll('.workspace-panel').find(el => !el.hasAttribute('hidden'));
     const scriptInput = ttsPanel.querySelector('#script');
     await act(async () => { setFieldValue(scriptInput, 'Visit Pnom Penh using vox cpm.'); });

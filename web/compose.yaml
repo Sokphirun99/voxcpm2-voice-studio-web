@@ -26,7 +26,7 @@ services:
       storage:
         condition: service_healthy
     ports:
-      - "${VOICE_STUDIO_BIND:-0.0.0.0}:${VOICE_STUDIO_PORT:-8087}:5173"
+      - "${VOICE_STUDIO_BIND:-127.0.0.1}:${VOICE_STUDIO_PORT:-8087}:5173"
     volumes:
       - ./index.html:/app/index.html:ro
       - ./vite.config.js:/app/vite.config.js:ro
@@ -37,6 +37,8 @@ services:
       STORAGE_URL: ${STORAGE_URL:-http://storage:8090}
       MEDIA_URL: ${MEDIA_URL:-http://host.docker.internal:8810}
       VITE_USE_POLLING: ${VITE_USE_POLLING:-true}
+      # Vite must listen on the container interface; Compose publishes the host port on loopback only.
+      VITE_HOST: 0.0.0.0
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:5173/').then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
       interval: 30s

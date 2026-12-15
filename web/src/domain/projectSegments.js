@@ -145,7 +145,10 @@ export function isTakeOutdated(take, segment, options = {}) {
   const takeVoice = take.voiceId !== undefined ? take.voiceId : take.settings?.voiceId;
   if (takeVoice !== undefined) {
     const normTakeVoice = takeVoice || null;
-    const normSegVoice = segment.voiceId || null;
+    const assignedVoice = typeof segment.voiceOverrideId === 'string' && segment.voiceOverrideId.trim()
+      ? segment.voiceOverrideId.trim()
+      : segment.voiceId;
+    const normSegVoice = assignedVoice || null;
     if (normTakeVoice !== normSegVoice) return true;
   }
   const expectedSig = options?.pronunciationSignature;
@@ -229,6 +232,7 @@ export function createEditableSegment(spec = {}) {
     speakerId: spec.speakerId ?? spec.speaker ?? null,
     speakerName: spec.speakerName ?? null,
     voiceId: spec.voiceId ?? null,
+    ...(Object.prototype.hasOwnProperty.call(spec, 'voiceOverrideId') ? { voiceOverrideId: spec.voiceOverrideId } : {}),
     takes: spec.takes ?? [],
     pauseDuration: spec.pauseDuration ?? null,
     status,
@@ -240,7 +244,8 @@ export function createEditableSegment(spec = {}) {
 function resolveUpdatedStatus(segment, updates) {
   if (updates.status !== undefined) return assertSegmentStatus(updates.status);
   const textChanged = updates.text !== undefined && updates.text.trim() !== segment.text.trim();
-  const voiceChanged = updates.voiceId !== undefined && updates.voiceId !== segment.voiceId;
+  const voiceChanged = (updates.voiceId !== undefined && updates.voiceId !== segment.voiceId)
+    || (updates.voiceOverrideId !== undefined && updates.voiceOverrideId !== segment.voiceOverrideId);
   const hasTakes = Array.isArray(segment.takes) && segment.takes.length > 0;
   if ((textChanged || voiceChanged) && hasTakes) return 'outdated';
   return segment.status || DEFAULT_SEGMENT_STATUS;
@@ -253,7 +258,7 @@ function resolveUpdatedStatus(segment, updates) {
  * Side effects: none.
  * Failure modes: throws ValidationError if segment is missing or updates invalid.
  * @param {object} segment - Existing segment to update.
- * @param {object} updates - Fields to change ({ text, voiceId, pauseDuration, status, takes }).
+ * @param {object} updates - Fields to change ({ text, voiceId, voiceOverrideId, pauseDuration, status, takes }).
  * @returns {Readonly<object>} Updated frozen ProjectSegment.
  */
 export function updateSegmentContent(segment, updates = {}) {

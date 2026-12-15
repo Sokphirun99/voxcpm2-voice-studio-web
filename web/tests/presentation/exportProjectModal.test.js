@@ -346,6 +346,10 @@ test('ExportProjectModal SSR renders audio, subtitle, and MP4 presets with expec
     assert.ok(subtitleHtml.includes('episode_01-dubbed.mp4'));
     assert.ok(subtitleHtml.includes('Khmer (km)'));
     assert.ok(subtitleHtml.includes('H.264 (yuv420p)'));
+    assert.ok(subtitleHtml.includes('UTF-8 clean text'));
+    assert.ok(subtitleHtml.includes('Browser downloads folder'));
+    assert.ok(subtitleHtml.includes('export-advanced-details'));
+    assert.ok(subtitleHtml.includes('Advanced export options'));
     assert.ok(subtitleHtml.includes('lack translations'));
     assert.ok(subtitleHtml.includes('Non-MP4 source container'));
     assert.ok(subtitleHtml.includes('id="export-history-list"'));
@@ -386,6 +390,7 @@ test('mounted ExportProject workflow exports VTT/MP4 presets and reopens subtitl
   try {
     const { StudioProvider } = await vite.ssrLoadModule('/src/presentation/StudioContext.jsx');
     const { Studio } = await vite.ssrLoadModule('/src/presentation/components/Studio.jsx');
+    const { getLastActiveProject } = await vite.ssrLoadModule('/src/data/projectRecoveryStorage.js');
 
     const downloads = [];
     const dubCalls = [];
@@ -628,9 +633,21 @@ test('mounted ExportProject workflow exports VTT/MP4 presets and reopens subtitl
       await new Promise(r => setTimeout(r, 30));
     });
 
-    // TTS project reopened with script edits, segment takes, and export history intact
-    assert.equal(dom.container.querySelector('#script').value, 'Hello Cambodia.');
+    // Saved editors stay inactive after reload until the user chooses work to continue from Home.
+    assert.equal(dom.container.querySelector('#script').value, '');
     const savedTts = Array.from(storedProjects.values()).find(p => p.kind === 'tts');
+    const savedSubtitle = Array.from(storedProjects.values()).find(p => p.kind !== 'tts');
+    assert.ok(savedTts?.id);
+    assert.ok(savedSubtitle?.id);
+    await act(async () => {
+      dom.container.querySelector(`#home-open-project-${savedTts.id}`).click();
+      await new Promise(r => setTimeout(r, 30));
+    });
+    assert.equal(getLastActiveProject()?.projectId, savedTts.id);
+    assert.equal(getLastActiveProject()?.workspace, 'tts');
+
+    // TTS project reopened with script edits, segment takes, and export history intact.
+    assert.equal(dom.container.querySelector('#script').value, 'Hello Cambodia.');
     assert.equal(savedTts.segments[0].takes.length, 1);
     const reopenedTtsHistory = dom.container.querySelector('#tts-export-project-btn');
     assert.match(reopenedTtsHistory.textContent, /Export project \(1\)/);
@@ -649,8 +666,14 @@ test('mounted ExportProject workflow exports VTT/MP4 presets and reopens subtitl
     assert.match(reopenedTtsHistory.textContent, /Export project \(2\)/);
     await act(async () => { ttsReopenedDialog.querySelector('#export-project-close-btn').click(); });
 
-    // Subtitle project reopened with edited cue text + export history intact + relink blocker on MP4 + working SRT export
-    await act(async () => { dom.container.querySelector('#nav-subtitles').click(); });
+    // Continue the subtitle project explicitly from Home, with export history and edits intact.
+    await act(async () => { dom.container.querySelector('#nav-home').click(); });
+    await act(async () => {
+      dom.container.querySelector(`#home-open-project-${savedSubtitle.id}`).click();
+      await new Promise(r => setTimeout(r, 30));
+    });
+    assert.equal(getLastActiveProject()?.projectId, savedSubtitle.id);
+    assert.equal(getLastActiveProject()?.workspace, 'subtitles');
     const reopenedSubPanel = dom.container.querySelector('.subtitle-workspace');
     assert.equal(reopenedSubPanel.querySelector('.subtitle-line-input').value, 'Edited Khmer subtitle line');
     const subExportBtn = reopenedSubPanel.querySelector('#subtitle-export-project-btn');
@@ -752,6 +775,27 @@ test('ExportProjectModal preserves draft on context updates, deduplicates close,
       dialog.dispatchEvent({ type: 'keydown', key: 'Escape', bubbles: true });
     });
     assert.equal(closeCalls, 1);
+
+    // Active export progress banner + Cancel button invoke onCancelExport
+    let cancelCount = 0;
+    await act(async () => {
+      root.render(React.createElement(ExportProjectModal, {
+        open: true,
+        workspace: 'subtitle',
+        context: baseContext,
+        exportHistory: [],
+        busy: true,
+        onCancelExport: () => { cancelCount += 1; },
+        onClose: () => {},
+        onExportPreset: async () => {},
+      }));
+    });
+    const banner = dom.container.querySelector('#export-progress-banner');
+    const cancelBtn = dom.container.querySelector('#export-cancel-btn');
+    assert.ok(banner, 'Busy ExportProjectModal must render progress banner');
+    assert.ok(cancelBtn, 'Busy ExportProjectModal must render Cancel export button');
+    await act(async () => { cancelBtn.click(); });
+    assert.equal(cancelCount, 1);
   } finally {
     await actOrNoop(() => root?.unmount());
     await vite.close();

@@ -52,17 +52,19 @@ import { persistTakeAsset, resolveTakeAudioUrl } from '../../data/takeAssetStora
 import { useStudioServices } from '../StudioContext.jsx';
 import { resolveEffectiveSeed } from '../hooks/useCharacterActions.js';
 import { useProjectAutosave } from '../hooks/useProjectAutosave.js';
+import { useProjectConflictResolution } from '../hooks/useProjectConflictResolution.js';
 import { useProjectRecovery } from '../hooks/useProjectRecovery.js';
 import { useSpeechSynthesis } from '../hooks/useSpeechSynthesis.js';
 import { useSpeechVerification } from '../hooks/useSpeechVerification.js';
 import { useTerminology } from '../hooks/useTerminology.js';
 import { AudioPlayer } from './AudioPlayer.jsx';
 import { ChunkSegmentsPanel } from './ChunkSegmentsPanel.jsx';
-import { DraftRecoveryBanner } from './DraftRecoveryBanner.jsx';
+import { ProjectDraftRecoveryBanners } from './DraftRecoveryBanner.jsx';
 import { ExportProjectModal } from './ExportProjectModal.jsx';
 import { Icon } from './Icon.jsx';
 import { MissingAssetBanner } from './MissingAssetBanner.jsx';
 import { ScriptEditor } from './ScriptEditor.jsx';
+import { SpeechCreationFlow } from './SpeechCreationFlow.jsx';
 import { TerminologyManagerModal } from './TerminologyManagerModal.jsx';
 import { Toolbar } from './Toolbar.jsx';
 import { VoiceControls } from './VoiceControls.jsx';
@@ -79,7 +81,25 @@ const INITIAL_OPTIONS = {
   denoiseReference: false,
   masterAudio: true,
   verifyAudio: false,
+  verifyVoiceConsistency: true,
 };
+
+/**
+ * Determines whether a sample can be inserted without replacing existing or recoverable work.
+ */
+export function canInsertSampleIntoDraft({
+  script = '',
+  projectId = '',
+  segments = [],
+  busy = false,
+  restorationReady = true,
+  hasRecoverableDraft = false,
+  hasOutput = false,
+} = {}) {
+  const hasSegments = Array.isArray(segments) && segments.length > 0;
+  return restorationReady && !busy && !hasRecoverableDraft && !hasOutput
+    && !String(script).trim() && !projectId && !hasSegments;
+}
 
 function isApplePlatform() {
   const uaPlatform = navigator.userAgentData?.platform;
@@ -89,13 +109,16 @@ function isApplePlatform() {
 
 async function pinFirstTakeAnchor({ submittedCharacter, recording, actions, anchorApi, logger }) {
   try {
+    const promptText = String(recording.anchorTranscript || '').trim();
     await anchorApi.pinCharacterAnchor({
       characterId: submittedCharacter.id,
       label: submittedCharacter.name,
       blob: recording.anchorBlob,
       source: 'generated',
       takeId: recording.id,
-      promptText: recording.anchorTranscript || '',
+      promptText,
+      exactClone: Boolean(promptText),
+      seed: recording.seed ?? null,
     });
     actions.rerolledIdsRef.current.delete(submittedCharacter.id);
     return `Audio ready · Locked 1-person voice for ${submittedCharacter.name} (${submittedCharacter.id})`;
@@ -159,6 +182,7 @@ function buildSubmissionRequest(spec) {
     hasAnchor: Boolean(submittedAnchor),
     rerolledIds: actions.rerolledIdsRef.current,
     lockedSeed,
+    anchorSeed: options.lockSeed !== false ? (submittedAnchor?.seed ?? null) : null,
   });
   return {
     script,
@@ -173,6 +197,7 @@ function buildSubmissionRequest(spec) {
     customStyle: options.customStyle || '',
     denoiseReference: options.denoiseReference,
     masterAudio: options.masterAudio !== false,
+    verifyVoiceConsistency: options.verifyVoiceConsistency !== false,
     ...(terminology !== undefined ? { terminology } : {}),
     ...(projectTerminology !== undefined ? { projectTerminology } : {}),
     ...(sourceLanguage ? { sourceLanguage } : {}),
@@ -314,7 +339,7 @@ function focusValidationField(refs, field) {
   }
 }
 
-function TtsSpeechForm({ state, ctrl, voiceActions, onOpenLibrary }) {
+function TtsSpeechForm({ state, ctrl, voiceActions, onOpenLibrary, presentationMode }) {
   const activeRecording = ctrl.synthesis.recording;
   const chunkCount = Array.isArray(activeRecording?.chunks) ? activeRecording.chunks.length : 0;
   const belongsToOtherCharacter = Boolean(activeRecording?.characterId && activeRecording.characterId !== ctrl.activeCharacter.id);
@@ -379,6 +404,8 @@ function TtsSpeechForm({ state, ctrl, voiceActions, onOpenLibrary }) {
         pronunciationSignature={ctrl.terminologyCtrl?.pronunciationSignature}
         viewMode={state.viewMode}
         onViewModeChange={state.setViewMode}
+        mode={presentationMode}
+        canInsertSample={state.canInsertSample}
         voices={state.library.allVoices}
         defaultVoiceId={ctrl.activeCharacter.id}
         disabled={ctrl.synthesis.busy}
@@ -387,14 +414,17 @@ function TtsSpeechForm({ state, ctrl, voiceActions, onOpenLibrary }) {
         <div className="pane-heading">
           <h2 id="voice-title">Voice</h2>
           <button type="button" className="button subtle-button" id="open-voice-library"
-            aria-haspopup="dialog" onClick={onOpenLibrary}>
-            <Icon name="list_bullet" /><span>Character library</span>
+            aria-haspopup="dialog" onClick={onOpenLibrary}
+            title={presentationMode === 'simple' ? 'Open the library to generate an optional voice preview' : 'Open the full character library'}>
+            <Icon name="list_bullet" /><span>{presentationMode === 'simple' ? 'Browse & preview voices' : 'Character library'}</span>
           </button>
         </div>
         <VoiceControls characters={state.library.allVoices} anchors={state.anchorApi.anchors} activeCharacter={ctrl.activeCharacter}
-          activeAnchor={ctrl.activeAnchor} anchorWarning={state.anchorApi.anchorWarning} busy={ctrl.synthesis.busy}
+          activeAnchor={ctrl.activeAnchor} anchorWarning={state.anchorApi.anchorWarning} busy={ctrl.synthesis.busy || state.voiceManagementBusy}
+          mode={presentationMode}
           options={state.options} lastSeed={ctrl.synthesis.lastSeed} lockedSeed={state.lockedSeeds[ctrl.activeCharacter.id] ?? null}
           transcriptRef={state.transcriptRef} actions={voiceActions} glossaryRepository={ctrl.glossaryRepository}
+          mediaSubtitleGateway={ctrl.mediaSubtitleGateway}
           onOpenTerminology={() => state.setTerminologyModalOpen(true)}
           terminologySummary={ctrl.terminologyCtrl.counts}
           onGlossarySaved={() => void ctrl.terminologyCtrl.reload?.()} />
@@ -473,7 +503,7 @@ function applyProjectSnapshotToTts(snapshot, setters) {
   }
 }
 
-function useTextToSpeechWorkspace({ shared, hidden, actionsRef, externalScript: propExternalScript = '', onConsumeExternalScript: propConsume }) {
+function useTextToSpeechWorkspace({ shared, hidden, actionsRef, externalScript: propExternalScript = '', onConsumeExternalScript: propConsume, autoRestoreLatest = true }) {
   const {
     library, anchorApi, activeCharacter, activeAnchor,
     lockedSeeds, setLockedSeeds, characterActions,
@@ -507,6 +537,8 @@ function useTextToSpeechWorkspace({ shared, hidden, actionsRef, externalScript: 
   const [projectsReady, setProjectsReady] = useState(false);
   const scriptValueRef = useRef(script);
   scriptValueRef.current = script;
+  const segmentsRef = useRef(segments);
+  segmentsRef.current = segments;
   const [libraryModal, setLibraryModal] = useState({ open: false, openForm: false });
   const receivedExternalScriptRef = useRef(Boolean(externalScript));
   const allVoicesRef = useRef(library.allVoices);
@@ -620,7 +652,7 @@ function useTextToSpeechWorkspace({ shared, hidden, actionsRef, externalScript: 
   }, [activeCharacter.id]);
 
   useEffect(() => {
-    if (!projectRepository) {
+    if (!autoRestoreLatest || !projectRepository) {
       setProjectsReady(true);
       return undefined;
     }
@@ -662,7 +694,7 @@ function useTextToSpeechWorkspace({ shared, hidden, actionsRef, externalScript: 
     };
     void restoreLatestProject();
     return () => { active = false; };
-  }, [projectRepository, logger]);
+  }, [autoRestoreLatest, projectRepository, logger]);
 
   const terminologyCtrl = useTerminology({
     globalController: shared?.globalTerminology,
@@ -759,6 +791,7 @@ function useTextToSpeechWorkspace({ shared, hidden, actionsRef, externalScript: 
     onValidationFieldError: field => focusValidationField({ scriptRef, transcriptRef }, field),
     onNotify: shared.onNotify,
     onUnlockSound: shared.onUnlockSound,
+    onWorkflowRun: shared.onWorkflowRun,
     offlineReadiness: shared?.offlineReadiness,
   });
   const hasScript = Boolean(script.trim());
@@ -776,27 +809,52 @@ function useTextToSpeechWorkspace({ shared, hidden, actionsRef, externalScript: 
     const voiceId = target.voiceId || activeCharacter.id;
     const character = findCharacterById(library.allVoices, voiceId) || activeCharacter;
     const anchor = anchorApi.anchors[character.id] || null;
-    const rev = anchorApi.getRevision(character.id) || 1;
+    const submittedRevision = anchorApi.getRevision(character.id);
+    const rev = submittedRevision || 1;
     const cachedUpload = characterActions.uploadedRefsRef.current[character.id] || null;
+    const seed = resolveEffectiveSeed({
+      rawSeed: options.seed,
+      character,
+      hasAnchor: Boolean(anchor),
+      rerolledIds: characterActions.rerolledIdsRef.current,
+      lockedSeed: options.lockSeed !== false ? lockedSeeds[character.id] : null,
+      anchorSeed: options.lockSeed !== false ? (anchor?.seed ?? null) : null,
+    });
     const onCompleted = async result => {
+      const isSameRevision = anchorApi.getRevision(character.id) === submittedRevision;
+      if (result.uploadedFileData && isSameRevision) characterActions.setCachedUpload(character.id, result.uploadedFileData);
       await uploadAndAttachSegmentTake({
         assetRepository, setSegments, segmentId, result,
         characterId: character.id, anchorRevision: rev,
         options, projectId, logger,
         pronunciationSignature: terminologyCtrl.pronunciationSignature,
       });
+      if (options.lockSeed !== false && result.recording?.seed != null && isSameRevision) {
+        setLockedSeeds(prev => ({ ...prev, [character.id]: result.recording.seed }));
+      }
+      if (isSameRevision && !anchorApi.hasAnchor(character.id) && result.recording?.anchorBlob) {
+        await pinFirstTakeAnchor({
+          submittedCharacter: character,
+          recording: result.recording,
+          actions: characterActions,
+          anchorApi,
+          logger,
+        });
+      }
     };
     await synthesis.generateSegment({
       segment: target, character, anchor, cachedUpload,
       options: {
         ...options,
+        seed,
         terminology: terminologyCtrl.effectiveTerms,
         projectTerminology,
+        verifyVoiceConsistency: options.verifyVoiceConsistency !== false,
         ...(projectSourceLanguage ? { sourceLanguage: projectSourceLanguage } : {}),
       },
       onCompleted,
     });
-  }, [segments, synthesis, activeCharacter, library.allVoices, anchorApi, characterActions, assetRepository, options, projectId, logger, terminologyCtrl.effectiveTerms, terminologyCtrl.pronunciationSignature, projectTerminology, projectSourceLanguage]);
+  }, [segments, synthesis, activeCharacter, library.allVoices, anchorApi, characterActions, assetRepository, options, lockedSeeds, setLockedSeeds, projectId, logger, terminologyCtrl.effectiveTerms, terminologyCtrl.pronunciationSignature, projectTerminology, projectSourceLanguage]);
 
   const handleTogglePlaySegment = useCallback(segmentId => {
     const clearState = () => { setPlayingSegmentId(null); setPlayingTakeId(null); };
@@ -983,13 +1041,9 @@ function useTextToSpeechWorkspace({ shared, hidden, actionsRef, externalScript: 
     setPlayingSegmentId(null);
     setPlayingTakeId(null);
   }, []);
-  useEffect(() => {
-    onTtsStateChange?.({ busy: synthesis.busy, hasScript, libraryOpen: libraryModal.open });
-  }, [synthesis.busy, hasScript, libraryModal.open, onTtsStateChange]);
-
   const handleRestoreDraft = useCallback(snapshot => {
     projectIdRef.current = snapshot?.id || '';
-    autosave.resetProject(snapshot?.id || '', snapshot?.revision || 1);
+    autosave.resetProject(snapshot?.id || '', snapshot?.revision || 1, { saveAfterRestore: true });
     applyProjectSnapshotToTts(snapshot, {
       setProjectId,
       setProjectTitle,
@@ -1003,7 +1057,6 @@ function useTextToSpeechWorkspace({ shared, hidden, actionsRef, externalScript: 
       allVoices: allVoicesRef.current,
       characterActions: characterActionsRef.current,
     });
-    autosave.markDirty();
   }, [autosave]);
 
   const currentProjectSnapshot = useMemo(() => ({
@@ -1036,9 +1089,112 @@ function useTextToSpeechWorkspace({ shared, hidden, actionsRef, externalScript: 
     onNotify: shared.onNotify,
   });
 
+  const conflictResolution = useProjectConflictResolution({
+    autosave,
+    projectRepository,
+    workspace: 'tts',
+    buildSnapshot,
+    onSaveAsNew: saved => {
+      projectIdRef.current = saved.id;
+      setProjectId(saved.id);
+      setProjectTitle(saved.title || projectTitle);
+      setProjectRevision(saved.revision || 1);
+      shared.onNotify?.({
+        type: 'success',
+        message: 'Local edits were saved as a new project. The remote version was left unchanged.',
+      });
+    },
+    onLoadLatest: snapshot => {
+      projectIdRef.current = snapshot.id || '';
+      synthesis.clearTakes?.();
+      applyProjectSnapshotToTts(snapshot, {
+        setProjectId,
+        setProjectTitle,
+        setProjectRevision,
+        setScript,
+        setSegments,
+        setOptions,
+        setProjectTerminology,
+        setProjectSourceLanguage,
+        setExportHistory,
+        allVoices: allVoicesRef.current,
+        characterActions: characterActionsRef.current,
+      });
+      recovery.checkForDraft(snapshot);
+      void recovery.verifyAssets(snapshot);
+      shared.onNotify?.({
+        type: 'info',
+        message: 'The latest project was loaded. Your local edits are available in the recovery banner.',
+      });
+    },
+    logger,
+  });
+  const autosaveWithConflictResolution = { ...autosave, ...conflictResolution };
+
+  useEffect(() => {
+    onTtsStateChange?.({
+      busy: synthesis.busy || conflictResolution.isResolvingConflict,
+      hasScript,
+      libraryOpen: libraryModal.open,
+      projectId,
+    });
+  }, [synthesis.busy, conflictResolution.isResolvingConflict, hasScript, libraryModal.open, projectId, onTtsStateChange]);
+
   if (actionsRef) {
     actionsRef.current = {
       focusScript: () => scriptRef.current?.focus(),
+      hasWork: () => Boolean(
+        projectIdRef.current
+        || scriptValueRef.current.trim()
+        || segments.length
+        || synthesis.recording
+        || synthesis.takes.length
+        || recovery.showDraftBanner
+      ),
+      hasPersistableWork: () => Boolean(projectIdRef.current || scriptValueRef.current.trim() || segmentsRef.current.length),
+      getCurrentProjectSnapshot: () => (
+        projectIdRef.current || scriptValueRef.current.trim() || segmentsRef.current.length
+          ? currentProjectSnapshot
+          : null
+      ),
+      preserveRecoverableDraftForNewProject: recovery.preserveDraftForNewProject,
+      resetForNewProject: () => {
+        if (synthesis.busy || synthesis.regeneratingChunk) return false;
+        stopCurrentPreview(audioPreviewRef);
+        onConsumeExternalScript?.();
+        receivedExternalScriptRef.current = false;
+        projectIdRef.current = '';
+        autosave.resetProject('', 1);
+        synthesis.clearTakes?.();
+        setProjectId('');
+        setProjectTitle('');
+        setProjectRevision(1);
+        setScript('');
+        setSegments([]);
+        setActiveSegmentId(null);
+        setViewMode('script');
+        setOptions(INITIAL_OPTIONS);
+        setProjectTerminology(createEmptyProjectTerminology());
+        setProjectSourceLanguage('');
+        setExportHistory([]);
+        setLibraryModal({ open: false, openForm: false });
+        setExportModalOpen(false);
+        return true;
+      },
+      insertSampleIfEmpty: text => {
+        const currentScript = scriptRef.current?.value ?? script;
+        if (!canInsertSampleIntoDraft({
+          script: currentScript,
+          projectId: projectIdRef.current,
+          segments,
+          busy: synthesis.busy,
+          restorationReady: projectsReady,
+          hasRecoverableDraft: recovery.showDraftBanner,
+          hasOutput: Boolean(synthesis.recording),
+        })) return false;
+        handleReplaceScript(text);
+        return true;
+      },
       cancelIfCharacter: id => { if (synthesis.activeCharacterId === id) synthesis.cancel(); },
       setStatus: synthesis.setStatus,
       closeLibrary: () => setLibraryModal({ open: false, openForm: false }),
@@ -1087,14 +1243,31 @@ function useTextToSpeechWorkspace({ shared, hidden, actionsRef, externalScript: 
         setProjectId('');
         setProjectTitle('');
         setProjectRevision(1);
-        recovery.discardDraft?.();
       },
-      autosave,
+      applyProjectRename: snapshot => {
+        if (!snapshot?.id) return;
+        const currentId = projectIdRef.current || autosave.getProjectId?.() || '';
+        if (snapshot.id !== currentId) return;
+        const nextRevision = Number(snapshot.revision) > 0 ? Number(snapshot.revision) : autosave.revision;
+        autosave.resetProject(snapshot.id, nextRevision);
+        setProjectRevision(nextRevision);
+        setProjectTitle(snapshot.title || snapshot.name || '');
+      },
+      autosave: autosaveWithConflictResolution,
     };
   }
   const count = countGraphemes(script);
   const isOverLimit = count > MAX_SCRIPT_LENGTH;
   const generateDisabled = synthesis.busy || Boolean(synthesis.regeneratingChunk) || !anchorApi.isLoaded || !hasScript || isOverLimit;
+  const canInsertSample = canInsertSampleIntoDraft({
+    script,
+    projectId,
+    segments,
+    busy: synthesis.busy,
+    restorationReady: projectsReady,
+    hasRecoverableDraft: recovery.showDraftBanner,
+    hasOutput: Boolean(synthesis.recording),
+  });
   const state = {
     scriptRef, transcriptRef, script, setScript,
     segments, setSegments, activeSegmentId, setActiveSegmentId,
@@ -1111,14 +1284,14 @@ function useTextToSpeechWorkspace({ shared, hidden, actionsRef, externalScript: 
     canApplySpelling, handleApplySpelling,
     projectTerminology, setProjectTerminology, terminologyModalOpen, setTerminologyModalOpen,
     exportHistory, recordExportHistory, exportModalOpen, setExportModalOpen,
-    options, setOptions, lockedSeeds, setLockedSeeds, library, anchorApi,
+    options, setOptions, lockedSeeds, setLockedSeeds, library, anchorApi, canInsertSample,
     charactersRef, libraryModal, setLibraryModal,
   };
   const ctrl = {
-    logger, glossaryRepository, assetRepository, projectId, projectTitle,
+    logger, glossaryRepository, assetRepository, mediaSubtitleGateway: services.mediaSubtitleGateway, projectId, projectTitle,
     terminologyCtrl, projectTerminology, projectSourceLanguage, exportHistory,
     synthesis, activeCharacter, activeAnchor, actions: characterActions,
-    count, isOverLimit, generateDisabled, autosave, recovery,
+    count, isOverLimit, generateDisabled, autosave: autosaveWithConflictResolution, recovery,
   };
   return { state, ctrl };
 }
@@ -1132,8 +1305,12 @@ function useTextToSpeechWorkspace({ shared, hidden, actionsRef, externalScript: 
  * @param {object} props - Workspace container props.
  * @returns {React.ReactElement} Text-to-Speech function workspace.
  */
-export function TextToSpeechWorkspace({ shared, notices, hidden = false, actionsRef, externalScript = '', onConsumeExternalScript }) {
-  const { state, ctrl } = useTextToSpeechWorkspace({ shared, hidden, actionsRef, externalScript, onConsumeExternalScript });
+export function TextToSpeechWorkspace({ shared, notices, hidden = false, actionsRef, externalScript = '', onConsumeExternalScript, autoRestoreLatest = true }) {
+  const [presentationMode, setPresentationMode] = useState('simple');
+  const handleModeChange = useCallback(mode => {
+    setPresentationMode(mode);
+  }, []);
+  const { state, ctrl } = useTextToSpeechWorkspace({ shared, hidden, actionsRef, externalScript, onConsumeExternalScript, autoRestoreLatest });
   const verification = useSpeechVerification({
     recording: ctrl.synthesis.recording,
     autoVerify: Boolean(state.options.verifyAudio),
@@ -1150,16 +1327,10 @@ export function TextToSpeechWorkspace({ shared, notices, hidden = false, actions
     detectedLanguage: ctrl.projectSourceLanguage || '',
   }), [ctrl.projectTitle, ctrl.synthesis.recording, state.segments, ctrl.projectSourceLanguage]);
   return (
-    <div className="workspace-panel" hidden={hidden}>
+    <div className="workspace-panel tts-workspace-panel" data-mode={presentationMode} hidden={hidden}>
       <div className="workspace-notices">
         {notices}
-        <DraftRecoveryBanner
-          visible={ctrl.recovery.showDraftBanner}
-          timestamp={ctrl.recovery.recoveredDraft?.timestamp}
-          onRestore={ctrl.recovery.restoreDraft}
-          onDiscard={ctrl.recovery.discardDraft}
-          workspace="tts"
-        />
+        <ProjectDraftRecoveryBanners recovery={ctrl.recovery} workspace="tts" />
         <MissingAssetBanner
           visible={ctrl.recovery.showMissingAssetBanner}
           missingAssets={ctrl.recovery.missingAssets}
@@ -1171,13 +1342,24 @@ export function TextToSpeechWorkspace({ shared, notices, hidden = false, actions
       <Toolbar busy={ctrl.synthesis.busy} generateDisabled={ctrl.generateDisabled}
         shortcut={isApplePlatform() ? '⌘ Enter' : 'Ctrl Enter'} onCancel={ctrl.synthesis.cancel}
         autosave={ctrl.autosave}
-        offlineReadiness={shared?.offlineReadiness}
-        onSelectModels={shared?.onSelectModels}
+        mode={presentationMode}
+        onModeChange={handleModeChange}
         onOpenExport={() => state.setExportModalOpen(true)}
         exportHistoryCount={ctrl.exportHistory.length} />
-      <TtsSpeechForm state={state} ctrl={ctrl} voiceActions={voiceActions}
+      {presentationMode === 'simple' && (
+        <SpeechCreationFlow
+          script={state.script}
+          characterSelected={Boolean(ctrl.activeCharacter)}
+          canGenerate={!ctrl.generateDisabled}
+          isOverLimit={ctrl.isOverLimit}
+          busy={ctrl.synthesis.busy}
+          hasRecording={Boolean(ctrl.synthesis.recording)}
+        />
+      )}
+      <TtsSpeechForm state={state} ctrl={ctrl} voiceActions={voiceActions} presentationMode={presentationMode}
         onOpenLibrary={() => state.setLibraryModal({ open: true, openForm: false })} />
-      <AudioPlayer recording={ctrl.synthesis.recording} takes={ctrl.synthesis.takes}
+      <AudioPlayer mode={presentationMode} workflowRun={shared?.workflowRun || null}
+        recording={ctrl.synthesis.recording} takes={ctrl.synthesis.takes}
         activeTakeId={ctrl.synthesis.activeTakeId} activeCharacter={ctrl.activeCharacter} activeAnchor={ctrl.activeAnchor}
         status={ctrl.synthesis.status} busyMeta={ctrl.synthesis.busyMeta} verification={verification}
         onSelectTake={ctrl.synthesis.selectTake} onDeleteTake={ctrl.synthesis.deleteTake}
@@ -1194,11 +1376,12 @@ export function TextToSpeechWorkspace({ shared, notices, hidden = false, actions
         }}
         onPlaybackError={() => ctrl.synthesis.setStatus({ message: 'Could not play this audio in the browser. You can still download the WAV.', error: true })} />
       <VoiceLibrary open={state.libraryModal.open} openSaveForm={state.libraryModal.openForm}
-        busy={ctrl.synthesis.busy} library={state.library} anchors={state.anchorApi.anchors}
+        busy={shared.voiceManagementBusy ?? ctrl.synthesis.busy} library={state.library} anchors={state.anchorApi.anchors}
+        actionStatus={shared.actionStatus}
         onSelectVoice={voice => ctrl.actions.handleSelectCharacter(voice)}
         onCreateCharacter={input => ctrl.actions.handleCreateCharacter(input)}
-        onDeleteCharacter={id => void ctrl.actions.handleDeleteCharacter(id)}
-        onUnpinAnchor={id => void ctrl.actions.handleResetVoice(id)}
+        onDeleteCharacter={id => ctrl.actions.handleDeleteCharacter(id)}
+        onUnpinAnchor={id => ctrl.actions.handleResetVoice(id)}
         onClose={() => state.setLibraryModal({ open: false, openForm: false })} />
       <TerminologyManagerModal
         open={state.terminologyModalOpen}
@@ -1217,6 +1400,7 @@ export function TextToSpeechWorkspace({ shared, notices, hidden = false, actions
           onExportPreset={async preset => {
             await state.handleExportNarration(preset.expectedOutput?.filename || '', { throwOnError: true });
           }}
+          onCancelExport={ctrl.synthesis.cancel}
           onClose={() => state.setExportModalOpen(false)}
         />
       )}

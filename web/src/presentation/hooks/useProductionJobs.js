@@ -35,6 +35,13 @@ import {
 import { resolveLanguageDisplayMeta } from '../../domain/subtitleLanguages.js';
 import { BUILT_IN_VOICES, findCharacterById } from '../../domain/voiceLibrary.js';
 import { tryReadWavDurationSeconds } from '../../domain/wavCodec.js';
+import {
+  validateExportHistoryCommit,
+  validateExtractionCommit,
+  validateSubtitleVoiceCommit,
+  validateTranslationCommit,
+  validateTtsSegmentCommit,
+} from '../../domain/jobCommitValidation.js';
 import { StudioContext } from '../StudioContext.jsx';
 
 const TAB_SESSION_STORAGE_KEY = 'voxcpm.jobs.tab-session.v1';
@@ -185,11 +192,21 @@ function buildAudioArtifact({ item, assetId, takeId, durationSeconds, blob }) {
   };
 }
 
-async function saveProjectMutationWithRetry(projectRepository, projectId, buildNextProject) {
+async function saveProjectMutationWithRetry(projectRepository, projectId, buildNextProject, { validate = null } = {}) {
   if (!projectRepository || !projectId) return;
   for (let attempt = 0; attempt < 2; attempt += 1) {
     const project = await projectRepository.getProject(projectId);
-    if (!project) return;
+    if (!project) {
+      throw new ValidationError(
+        'The project no longer exists. Its content was not changed.',
+        'projectId',
+        'PROJECT_DELETED',
+      );
+    }
+    if (validate) {
+      const verdict = validate(project);
+      if (!verdict?.ok) throw new ValidationError(verdict?.message || 'Job output no longer matches the project.', 'project', verdict?.issue || 'STALE_JOB_INPUT');
+    }
     const nextProject = buildNextProject(project);
     try {
       await projectRepository.saveProject(nextProject, { expectedRevision: project.revision });
@@ -202,7 +219,27 @@ async function saveProjectMutationWithRetry(projectRepository, projectId, buildN
   }
 }
 
-async function attachTakeAndSaveProject(deps, { projectId, segmentId, recording, characterId, outputAssetId, durationSeconds, options }) {
+/**
+ * Fails closed unless this worker still owns an in-flight job. Called before
+ * irreversible commits (project attach, artifact upload, export history).
+ */
+async function assertJobCommitAllowed({ repo, jobId, workerSessionId, signal, cancelSet, logger }) {
+  if (signal?.aborted) throw new SynthesisCancelledError();
+  if (cancelSet?.has(jobId)) throw new SynthesisCancelledError();
+  if (!repo?.getJob || !jobId) return;
+  const latest = await repo.getJob(jobId).catch(err => {
+    logger?.debug?.('useProductionJobs.assertJobCommitAllowed', err?.message || 'Could not verify job ownership', { jobId });
+    return null;
+  });
+  const job = latest?.job ?? latest;
+  if (!job) throw new SynthesisCancelledError();
+  if (job.status === JOB_STATUS.CANCEL_REQUESTED || job.status === JOB_STATUS.CANCELLED) throw new SynthesisCancelledError();
+  if (job.workerSessionId && workerSessionId && job.workerSessionId !== workerSessionId) {
+    throw new ConflictError('Job ownership moved to another worker session.', { code: 'WORKER_SESSION_MISMATCH' });
+  }
+}
+
+async function attachTakeAndSaveProject(deps, { projectId, segmentId, recording, characterId, outputAssetId, durationSeconds, options, validateProject = null }) {
   if (!deps.projectRepository || !projectId || !segmentId) return;
   const resolvedRecording = Number.isFinite(durationSeconds) && !Number.isFinite(recording?.audioDurationSeconds)
     ? { ...recording, audioDurationSeconds: durationSeconds }
@@ -221,7 +258,7 @@ async function attachTakeAndSaveProject(deps, { projectId, segmentId, recording,
     });
     const nextPayload = { ...(project.payload || {}), segments: nextSegments };
     return { ...project, segments: nextSegments, payload: nextPayload };
-  });
+  }, { validate: validateProject });
 }
 
 async function runTtsSynthesis({ synthesizeSpeech, segmentId, text, character, anchor, cachedUpload, onReferenceUploaded, options, signal }) {
@@ -270,7 +307,7 @@ async function findExistingReadyProjectTake({ deps, job, item, text, voiceId, pr
   }
 }
 
-async function executeTtsBatchItem({ job, item, signal, deps, sessionAnchors, sessionUploads }) {
+async function executeTtsBatchItem({ job, item, signal, deps, sessionAnchors, sessionUploads, assertCommitAllowed = async () => {} }) {
   if (!deps.synthesizeSpeech?.synthesizeSegment && !deps.synthesizeSpeech?.execute) {
     throw new ValidationError('Speech synthesis service is unavailable.', 'synthesizeSpeech', 'SYNTHESIS_UNAVAILABLE');
   }
@@ -297,6 +334,12 @@ async function executeTtsBatchItem({ job, item, signal, deps, sessionAnchors, se
     signal,
   });
   if (signal.aborted) throw new SynthesisCancelledError();
+  await assertCommitAllowed();
+  if (deps.projectRepository?.getProject && job.projectId) {
+    const project = await deps.projectRepository.getProject(job.projectId);
+    const verdict = validateTtsSegmentCommit({ project, segmentId: item.segmentId, expectedText: text, expectedVoiceId: character.id });
+    if (!verdict.ok) throw new ValidationError(verdict.message, 'project', verdict.issue);
+  }
   if (result?.uploadedFileData) sessionUploads?.set(character.id, result.uploadedFileData);
   await captureSessionAnchor({ deps, character, anchor, recording: result.recording, sessionAnchors });
   const outputAssetId = await persistItemWavAsset(deps, {
@@ -306,6 +349,7 @@ async function executeTtsBatchItem({ job, item, signal, deps, sessionAnchors, se
   await attachTakeAndSaveProject(deps, {
     projectId: job.projectId, segmentId: item.segmentId, recording: result.recording,
     characterId: character.id, outputAssetId, durationSeconds, options,
+    validateProject: project => validateTtsSegmentCommit({ project, segmentId: item.segmentId, expectedText: text, expectedVoiceId: character.id }),
   });
   return {
     outputAssetId,
@@ -340,17 +384,17 @@ async function findExistingSubtitleProjectTake({ deps, job, item, signature }) {
   }
 }
 
-async function attachSubtitleTakeToProject(deps, { projectId, segmentId, clipSpec }) {
+async function attachSubtitleTakeToProject(deps, { projectId, segmentId, clipSpec, validateProject = null }) {
   if (!deps.projectRepository || !projectId || !segmentId || !clipSpec?.audioAssetId) return;
   await saveProjectMutationWithRetry(deps.projectRepository, projectId, project => {
     const segs = Array.isArray(project.segments) ? project.segments : (project.payload?.segments || []);
     const nextSegments = attachSubtitleClipTake(segs, segmentId, clipSpec);
     if (nextSegments === segs) return project;
     return { ...project, segments: nextSegments, payload: { ...(project.payload || {}), segments: nextSegments } };
-  });
+  }, { validate: validateProject });
 }
 
-async function executeSubtitleVoiceItem({ job, item, signal, deps, sessionAnchors, sessionUploads }) {
+async function executeSubtitleVoiceItem({ job, item, signal, deps, sessionAnchors, sessionUploads, assertCommitAllowed = async () => {} }) {
   if (!deps.synthesizeSpeech?.execute) {
     throw new ValidationError('Speech synthesis service is unavailable.', 'synthesizeSpeech', 'SYNTHESIS_UNAVAILABLE');
   }
@@ -374,6 +418,19 @@ async function executeSubtitleVoiceItem({ job, item, signal, deps, sessionAnchor
     onReferenceUploaded: fileData => { if (fileData) sessionUploads?.set(character.id, fileData); },
   });
   if (signal.aborted) throw new SynthesisCancelledError();
+  await assertCommitAllowed();
+  const validateProject = project => validateSubtitleVoiceCommit({
+    project,
+    segmentId: item.segmentId,
+    sourceText: itemMeta.sourceText ?? itemMeta.text ?? '',
+    speechText: itemMeta.text ?? '',
+    expectedVoiceId: character.id,
+  });
+  if (deps.projectRepository?.getProject && job.projectId) {
+    const project = await deps.projectRepository.getProject(job.projectId);
+    const verdict = validateProject(project);
+    if (!verdict.ok) throw new ValidationError(verdict.message, 'project', verdict.issue);
+  }
   if (result?.uploadedFileData) sessionUploads?.set(character.id, result.uploadedFileData);
   await captureSessionAnchor({ deps, character, anchor, recording: result.recording, sessionAnchors });
   const segmentId = item.segmentId || item.itemId;
@@ -391,7 +448,7 @@ async function executeSubtitleVoiceItem({ job, item, signal, deps, sessionAnchor
     durationSeconds,
     seed: result.recording.seed ?? null,
   };
-  await attachSubtitleTakeToProject(deps, { projectId: job.projectId, segmentId, clipSpec });
+  await attachSubtitleTakeToProject(deps, { projectId: job.projectId, segmentId, clipSpec, validateProject });
   return {
     outputAssetId,
     takeId: result.recording.id,
@@ -403,7 +460,7 @@ async function executeSubtitleVoiceItem({ job, item, signal, deps, sessionAnchor
   };
 }
 
-async function executeSubtitleTranslateItem({ job, item, signal, deps }) {
+async function executeSubtitleTranslateItem({ job, item, signal, deps, assertCommitAllowed = async () => {} }) {
   if (!deps.mediaSubtitleGateway?.translateSegments) {
     throw new ValidationError('Media translation service is unavailable.', 'mediaSubtitleGateway', 'MEDIA_UNAVAILABLE');
   }
@@ -416,8 +473,22 @@ async function executeSubtitleTranslateItem({ job, item, signal, deps }) {
     terminology: meta.terminology || null,
     signal,
   });
-  const translatedText = res?.segments?.[0]?.translatedText || '';
+  await assertCommitAllowed();
+  const translatedText = String(res?.segments?.[0]?.translatedText || '').trim();
+  if (!translatedText) {
+    throw new ValidationError('The translation service returned an empty result. The cue was not changed.', 'translatedText', 'EMPTY_TRANSLATION');
+  }
+  const validateProject = project => validateTranslationCommit({
+    project,
+    segmentId: item.segmentId,
+    sourceText: segment.text || '',
+    targetLanguage: meta.targetLanguage || '',
+    baseTranslatedText: segment.translatedText,
+  });
   if (deps.projectRepository && job.projectId && item.segmentId) {
+    const current = await deps.projectRepository.getProject(job.projectId);
+    const verdict = validateProject(current);
+    if (!verdict.ok) throw new ValidationError(verdict.message, 'project', verdict.issue);
     await saveProjectMutationWithRetry(deps.projectRepository, job.projectId, project => {
       const segs = (project.segments || project.payload?.segments || []).map(seg => (
         seg.id === item.segmentId ? { ...seg, translatedText } : seg
@@ -429,7 +500,7 @@ async function executeSubtitleTranslateItem({ job, item, signal, deps }) {
         ...(targetLang ? { targetLanguage: targetLang } : {}),
         payload: { ...(project.payload || {}), segments: segs, hasTranslation: true, ...(targetLang ? { translatedLanguage: targetLang } : {}) },
       };
-    });
+    }, { validate: validateProject });
   }
   return { translatedText };
 }
@@ -441,7 +512,7 @@ async function resolveVideoAssetBlob(assetRepository, assetId) {
   return new Blob([fetched.bytes], { type: fetched.mimeType || 'video/mp4' });
 }
 
-async function executeSubtitleExtractItem({ job, signal, deps }) {
+async function executeSubtitleExtractItem({ job, signal, deps, assertCommitAllowed = async () => {} }) {
   if (!deps.mediaSubtitleGateway?.transcribeVideo) {
     throw new ValidationError('Media transcription service is unavailable.', 'mediaSubtitleGateway', 'MEDIA_UNAVAILABLE');
   }
@@ -451,16 +522,26 @@ async function executeSubtitleExtractItem({ job, signal, deps }) {
     throw new ValidationError('Re-link the source media file before retrying subtitle extraction.', 'sourceAssetId', 'MISSING_SOURCE_ASSET');
   }
   const res = await deps.mediaSubtitleGateway.transcribeVideo({ file, ...(meta.options || {}), signal });
+  await assertCommitAllowed();
+  const extractedSegments = Array.isArray(res?.segments) ? res.segments : [];
+  if (extractedSegments.length === 0) {
+    throw new ValidationError('Transcription returned no cues. Existing subtitles were kept.', 'segments', 'EMPTY_EXTRACTION');
+  }
+  const validateProject = project => validateExtractionCommit({
+    project,
+    sourceAssetId: meta.sourceAssetId,
+    baseTranscriptSignature: meta.baseTranscriptSignature,
+  });
   if (deps.projectRepository && job.projectId) {
-    await saveProjectMutationWithRetry(deps.projectRepository, job.projectId, project => {
-      const segs = Array.isArray(res.segments) ? res.segments : [];
-      return {
-        ...project,
-        segments: segs,
-        sourceLanguage: res.language || project.sourceLanguage,
-        payload: { ...(project.payload || {}), segments: segs, detectedLanguage: res.language || '' },
-      };
-    });
+    const current = await deps.projectRepository.getProject(job.projectId);
+    const verdict = validateProject(current);
+    if (!verdict.ok) throw new ValidationError(verdict.message, 'project', verdict.issue);
+    await saveProjectMutationWithRetry(deps.projectRepository, job.projectId, project => ({
+      ...project,
+      segments: extractedSegments,
+      sourceLanguage: res.language || project.sourceLanguage,
+      payload: { ...(project.payload || {}), segments: extractedSegments, detectedLanguage: res.language || '' },
+    }), { validate: validateProject });
   }
   return { result: res };
 }
@@ -510,13 +591,13 @@ async function recordBatchVideoExportHistory(deps, projectId, presetId, spec) {
         exportHistory: nextHistory,
         payload: { ...(project.payload || {}), exportHistory: nextHistory },
       };
-    });
+    }, { validate: project => validateExportHistoryCommit({ project, projectId }) });
   } catch (err) {
     deps.logger?.warn?.('useProductionJobs.recordBatchVideoExportHistory', err?.message || 'Could not update project exportHistory', { projectId, presetId });
   }
 }
 
-async function executeVideoBurnItem({ job, item, signal, deps }) {
+async function executeVideoBurnItem({ job, item, signal, deps, assertCommitAllowed = async () => {} }) {
   if (!deps.mediaSubtitleGateway?.burnSubtitles) {
     throw new ValidationError('Media burn-in service is unavailable.', 'mediaSubtitleGateway', 'MEDIA_UNAVAILABLE');
   }
@@ -541,8 +622,12 @@ async function executeVideoBurnItem({ job, item, signal, deps }) {
   } catch (err) {
     throw wrapMediaSessionError(err);
   }
+  await assertCommitAllowed();
   const fileName = meta.outputFileName || 'subtitled.mp4';
   const uploaded = await uploadVideoOutputArtifact(deps, { blob: mp4Blob, fileName, projectId: job.projectId, item });
+  if (!uploaded.outputAssetId) {
+    throw new ValidationError('The burned video was produced but could not be stored. No export history was recorded.', 'outputAssetId', 'OUTPUT_NOT_PERSISTED');
+  }
   const langMeta = resolveLanguageDisplayMeta(meta.subtitleLanguage || meta.audioLanguage || '');
   await recordBatchVideoExportHistory(deps, job.projectId, EXPORT_PRESET_IDS.VIDEO_BURNED_MP4, {
     filename: fileName,
@@ -576,7 +661,7 @@ function validateBatchDubSubtitles(subtitleMode, subtitles) {
   return subtitles;
 }
 
-async function executeVideoDubItem({ job, item, signal, deps }) {
+async function executeVideoDubItem({ job, item, signal, deps, assertCommitAllowed = async () => {} }) {
   if (!deps.mediaSubtitleGateway?.exportDubbedVideo) {
     throw new ValidationError('Media dubbing service is unavailable.', 'mediaSubtitleGateway', 'MEDIA_UNAVAILABLE');
   }
@@ -603,8 +688,12 @@ async function executeVideoDubItem({ job, item, signal, deps }) {
   } catch (err) {
     throw wrapMediaSessionError(err);
   }
+  await assertCommitAllowed();
   const fileName = meta.outputFileName || 'dubbed.mp4';
   const uploaded = await uploadVideoOutputArtifact(deps, { blob: mp4Blob, fileName, projectId: job.projectId, item });
+  if (!uploaded.outputAssetId) {
+    throw new ValidationError('The dubbed video was produced but could not be stored. No export history was recorded.', 'outputAssetId', 'OUTPUT_NOT_PERSISTED');
+  }
   const langMeta = resolveLanguageDisplayMeta(meta.audioLanguage || '');
   await recordBatchVideoExportHistory(deps, job.projectId, EXPORT_PRESET_IDS.VIDEO_DUBBED_MP4, {
     filename: fileName,
@@ -652,11 +741,12 @@ function isJobCancelRequested(cancelSet, job) {
   return cancelSet.has(job.id) || job.status === JOB_STATUS.CANCEL_REQUESTED || job.status === JOB_STATUS.CANCELLED;
 }
 
-async function syncExistingArtifactItem({ repo, job, item, onJobUpdate }) {
+async function syncExistingArtifactItem({ repo, job, item, onJobUpdate, workerSessionId }) {
   const existingArt = (job.artifacts || []).find(art => art.itemId === item.itemId);
   const synced = (await repo.updateJob(job.id, {
     action: 'item_complete',
     itemId: item.itemId,
+    workerSessionId,
     outputAssetId: existingArt?.assetId ?? item.outputAssetId ?? null,
     takeId: existingArt?.takeId ?? item.takeId ?? null,
   })).job;
@@ -668,19 +758,27 @@ async function runSingleJobItems({ job, signal, deps, customExecutor, cancelSet,
   let latest = job;
   const sessionAnchors = new Map();
   const sessionUploads = new Map();
+  const assertCommitAllowed = () => assertJobCommitAllowed({
+    repo: deps.jobRepository,
+    jobId: latest.id,
+    workerSessionId,
+    signal,
+    cancelSet,
+    logger: deps.logger,
+  });
   for (const item of getPendingJobItems(latest)) {
     if (signal.aborted || isJobCancelRequested(cancelSet, latest)) throw new SynthesisCancelledError();
     if (hasCompletedItemArtifact(latest, item.itemId)) {
-      latest = await syncExistingArtifactItem({ repo: deps.jobRepository, job: latest, item, onJobUpdate });
+      latest = await syncExistingArtifactItem({ repo: deps.jobRepository, job: latest, item, onJobUpdate, workerSessionId });
       continue;
     }
     latest = (await deps.jobRepository.updateJob(latest.id, { action: 'item_start', itemId: item.itemId, workerSessionId })).job;
     onJobUpdate(latest);
     const out = customExecutor
-      ? await customExecutor({ job: latest, item, signal, deps })
-      : await runBuiltInItemExecutor({ job: latest, item, signal, deps, sessionAnchors, sessionUploads });
+      ? await customExecutor({ job: latest, item, signal, deps, assertCommitAllowed })
+      : await runBuiltInItemExecutor({ job: latest, item, signal, deps, sessionAnchors, sessionUploads, assertCommitAllowed });
     latest = (await deps.jobRepository.updateJob(latest.id, {
-      action: 'item_complete', itemId: item.itemId,
+      action: 'item_complete', itemId: item.itemId, workerSessionId,
       outputAssetId: out?.outputAssetId ?? null, takeId: out?.takeId ?? null,
       durationSeconds: out?.durationSeconds ?? null, seed: out?.seed ?? null, artifact: out?.artifact ?? null,
     })).job;
@@ -839,7 +937,7 @@ async function executeOneQueuedJob({ initialJob, deps, workerSessionId, cancelSe
     const customExecutor = customExecutors.get(latestRef.current.id) || customExecutors.get(latestRef.current.type) || null;
     await runSingleJobItems({ job: latestRef.current, signal: controller.signal, deps, customExecutor, cancelSet, workerSessionId, onJobUpdate: recordUpdate });
     if (controller.signal.aborted || isJobCancelRequested(cancelSet, latestRef.current)) throw new SynthesisCancelledError();
-    const completed = (await deps.jobRepository.updateJob(latestRef.current.id, { action: 'complete' })).job;
+    const completed = (await deps.jobRepository.updateJob(latestRef.current.id, { action: 'complete', workerSessionId })).job;
     recordUpdate(completed);
     onJobCompleted?.(completed);
     onNotify?.({ kind: 'success', title: 'Batch job completed', message: `${completed.title} finished cleanly.` });
@@ -914,6 +1012,7 @@ export function useProductionJobs(options = {}) {
   autoRunRef.current = autoRun;
   const pumpingRef = useRef(false);
   const pumpingPromiseRef = useRef(null);
+  const refreshSeqRef = useRef(0);
   const mountedRef = useRef(true);
   const cancelSetRef = useRef(new Set());
   const abortControllersRef = useRef(new Map());
@@ -975,18 +1074,23 @@ export function useProductionJobs(options = {}) {
 
   const refreshJobs = useCallback(async () => {
     if (!enabled || !deps.jobRepository) return [];
+    const seq = ++refreshSeqRef.current;
+    const isLatest = () => seq === refreshSeqRef.current;
     setLoading(true);
     setError(null);
     try {
       let page = await deps.jobRepository.listJobs({ limit: 100, offset: 0 });
+      if (!isLatest()) return jobsRef.current;
       let items = page.items || [];
       const activeJobIds = new Set([...abortControllersRef.current.keys(), ...abortHandlersRef.current.keys()]);
       const sessionCtx = { currentSessionId: workerSessionId, previousSessionId: previousSessionRef.current, activeJobIds };
       if (autoRecover && await recoverStaleSessionJobs(deps.jobRepository, items, sessionCtx, deps.logger)) {
+        if (!isLatest()) return jobsRef.current;
         page = await deps.jobRepository.listJobs({ limit: 100, offset: 0 });
+        if (!isLatest()) return jobsRef.current;
         items = page.items || items;
       }
-      if (!mountedRef.current) return items;
+      if (!mountedRef.current || !isLatest()) return jobsRef.current;
       const prevById = new Map(jobsRef.current.map(item => [item.id, item]));
       let keptNewerLocal = false;
       const mergedItems = items.map(item => {
@@ -1003,11 +1107,11 @@ export function useProductionJobs(options = {}) {
       if (autoRunRef.current && mergedItems.some(j => j.status === JOB_STATUS.QUEUED)) void pumpQueueRef.current?.();
       return mergedItems;
     } catch (err) {
-      if (mountedRef.current) setError(err?.message || 'Could not load batch jobs.');
+      if (mountedRef.current && isLatest()) setError(err?.message || 'Could not load batch jobs.');
       deps.logger?.error?.('useProductionJobs.refreshJobs', err);
       return [];
     } finally {
-      if (mountedRef.current) setLoading(false);
+      if (mountedRef.current && isLatest()) setLoading(false);
     }
   }, [enabled, deps.jobRepository, deps.logger, autoRecover, workerSessionId]);
 

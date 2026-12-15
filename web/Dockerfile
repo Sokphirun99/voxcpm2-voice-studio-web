@@ -24,6 +24,7 @@ FROM base AS build
 COPY vite.config.js index.html ./
 COPY public/ ./public/
 COPY src/ ./src/
+ARG VITE_VOXCPM_MODEL_VERSION
 RUN npm run build
 
 FROM nginx:alpine AS prod

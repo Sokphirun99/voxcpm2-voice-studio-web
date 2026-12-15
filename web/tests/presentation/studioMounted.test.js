@@ -247,6 +247,10 @@ test('mounted Studio preserves controlled locked-transcript cursor/value across 
         characterId: CHAR_NISA.id, label: 'Nisa', source: 'upload', fileName: 'nisa.wav',
         exactClone: true, promptText: 'សួស្តី', blob: new Blob(['RIFF']), updatedAt: 1,
       }],
+      [customChar.id, {
+        characterId: customChar.id, label: 'Pisey', source: 'upload', fileName: 'pisey.wav',
+        exactClone: false, promptText: '', blob: new Blob(['RIFF']), updatedAt: 1,
+      }],
     ]);
     const saveGates = [];
     let failAnchorSave = false;
@@ -284,6 +288,7 @@ test('mounted Studio preserves controlled locked-transcript cursor/value across 
       lockReferenceAudio: { execute: async f => ({ blob: f, fileName: f.name }) },
       voiceLibrary,
       voiceAnchors,
+      voiceProjectReference: { execute: async () => null },
     };
 
     const container = dom.doc.createElement('div');
@@ -328,15 +333,51 @@ test('mounted Studio preserves controlled locked-transcript cursor/value across 
     await act(async () => {
       container.querySelector('#open-voice-library').dispatchEvent({ type: 'click', bubbles: true });
     });
-    const deleteButtons = container.querySelectorAll('.library-delete');
+    const voiceLibraryDialog = container.querySelector('#voice-library');
+    const deleteButtons = voiceLibraryDialog.querySelectorAll('.library-delete');
     assert.equal(deleteButtons.length, 1);
     await act(async () => {
       deleteButtons[0].dispatchEvent({ type: 'click', bubbles: true });
     });
+    assert.equal(voiceLibraryDialog.querySelectorAll('.library-confirm-destructive').length, 1);
+    assert.equal(voiceLibraryDialog.querySelectorAll('.library-delete').length, 1);
+    await act(async () => {
+      voiceLibraryDialog.querySelector('.library-action-confirm').querySelectorAll('button')[0].dispatchEvent({ type: 'click', bubbles: true });
+    });
+    assert.equal(voiceLibraryDialog.querySelectorAll('.library-confirm-destructive').length, 0);
+    await act(async () => {
+      voiceLibraryDialog.querySelector('.library-delete').dispatchEvent({ type: 'click', bubbles: true });
+    });
+    await act(async () => {
+      voiceLibraryDialog.querySelector('.library-confirm-destructive').dispatchEvent({ type: 'click', bubbles: true });
+      await new Promise(r => setTimeout(r, 0));
+    });
     assert.deepEqual(deletedAnchors, []);
-    assert.equal(container.querySelectorAll('.library-delete').length, 1);
+    assert.equal(voiceLibraryDialog.querySelectorAll('.library-delete').length, 1);
     assert.match(container.querySelector('#library-status').textContent, /localStorage quota exceeded/);
     assert.doesNotMatch(container.querySelector('#generation-status').textContent, /Deleted character/);
+
+    const resetButton = voiceLibraryDialog.querySelector('.library-unpin');
+    assert.ok(resetButton);
+    await act(async () => {
+      resetButton.dispatchEvent({ type: 'click', bubbles: true });
+    });
+    assert.match(voiceLibraryDialog.querySelector('.library-action-confirm').textContent, /future generations may sound different/);
+    await act(async () => {
+      voiceLibraryDialog.querySelector('.library-action-confirm').querySelectorAll('button')[0].dispatchEvent({ type: 'click', bubbles: true });
+    });
+    assert.equal(voiceLibraryDialog.querySelectorAll('.library-action-confirm').length, 0);
+    assert.deepEqual(deletedAnchors, []);
+
+    await act(async () => {
+      voiceLibraryDialog.querySelector('.library-unpin').dispatchEvent({ type: 'click', bubbles: true });
+    });
+    await act(async () => {
+      voiceLibraryDialog.querySelector('.library-confirm-destructive').dispatchEvent({ type: 'click', bubbles: true });
+      await new Promise(r => setTimeout(r, 0));
+    });
+    assert.deepEqual(deletedAnchors, [customChar.id]);
+    assert.equal(anchorMap.has(customChar.id), false);
   } finally {
     process.off('unhandledRejection', onUnhandled);
     if (root) {
@@ -347,7 +388,7 @@ test('mounted Studio preserves controlled locked-transcript cursor/value across 
   }
 });
 
-test('mounted Studio auto-locks Take 1 voice for Take 2, ignores duplicate submits, and resets anchor cleanly', async () => {
+test('mounted Studio auto-locks takes and shares profile selection between My Voices and TTS', async () => {
   const dom = installTestDom();
   const React = (await import('react')).default;
   const { act } = await import('react');
@@ -368,6 +409,15 @@ test('mounted Studio auto-locks Take 1 voice for Take 2, ignores duplicate submi
     const anchorMap = new Map();
     const synthCalls = [];
     const uploadCalls = [];
+    const customVoice = {
+      id: 'char-mounted-pisey',
+      name: 'Pisey',
+      role: 'Custom character',
+      category: 'female',
+      traits: '1 person · Saved character',
+      description: 'Gentle mounted test voice',
+      isBuiltIn: false,
+    };
     const takeGate = createDeferred();
     let callIdx = 0;
 
@@ -391,7 +441,7 @@ test('mounted Studio auto-locks Take 1 voice for Take 2, ignores duplicate submi
       synthesizeSpeech: createSynthesizeSpeechUseCase({ speechGateway, seedGenerator: () => 555 }),
       lockReferenceAudio: { execute: async f => ({ blob: f, fileName: f.name }) },
       voiceLibrary: createVoiceLibraryUseCases({
-        voiceRepository: { loadSavedEntries: () => ({ entries: [], warning: null }), saveEntries() {} },
+        voiceRepository: { loadSavedEntries: () => ({ entries: [customVoice], warning: null }), saveEntries() {} },
       }),
       voiceAnchors: createVoiceAnchorUseCases({
         anchorRepository: {
@@ -400,6 +450,7 @@ test('mounted Studio auto-locks Take 1 voice for Take 2, ignores duplicate submi
           deleteAnchor: async id => anchorMap.delete(id),
         },
       }),
+      voiceProjectReference: { execute: async () => null },
     };
 
     const container = dom.doc.createElement('div');
@@ -421,12 +472,15 @@ test('mounted Studio auto-locks Take 1 voice for Take 2, ignores duplicate submi
       speechForm.dispatchEvent({ type: 'submit', bubbles: true });
     });
     assert.equal(synthCalls.length, 1);
+    assert.equal(container.querySelector('#speech-workflow-generate').getAttribute('data-state'), 'running');
     assert.equal(synthCalls[0].instruction, CHAR_NISA.description);
 
     await act(async () => {
       takeGate.resolve();
       await new Promise(r => setTimeout(r, 15));
     });
+    assert.equal(container.querySelector('#speech-workflow-ready').getAttribute('data-state'), 'done');
+    assert.equal(container.querySelector('#speech-workflow-reference').getAttribute('data-state'), 'skipped');
     assert.equal(anchorMap.has(CHAR_NISA.id), true);
     assert.match(container.querySelector('#active-character-card').textContent, /Voice locked/);
     assert.match(container.querySelector('#generation-status').textContent, /\d+(?:ms|s) · \d+ B/);
@@ -446,7 +500,7 @@ test('mounted Studio auto-locks Take 1 voice for Take 2, ignores duplicate submi
     assert.equal(synthCalls[1].referenceFile.path, '/tmp/nisa-take1.wav');
     assert.match(container.querySelector('#generation-status').textContent, /Audio ready · \d+(?:ms|s) · \d+ B/);
 
-    // Take 3 automatically expands Khmer currency/time and infers writing-format style cue even when locked
+    // Take 3 automatically expands Khmer currency/time while keeping automatic style neutral on the locked voice
     await act(async () => {
       setControlledText(scriptInput, 'តម្លៃ $25 ម៉ោង 10:30 អស្ចារ្យ!', 30);
     });
@@ -456,11 +510,41 @@ test('mounted Studio auto-locks Take 1 voice for Take 2, ignores duplicate submi
     });
     assert.equal(synthCalls.length, 3);
     assert.equal(synthCalls[2].text, 'តម្លៃ ម្ភៃប្រាំដុល្លារ ម៉ោង ដប់ម៉ោងសាមសិបនាទី អស្ចារ្យ!');
-    assert.match(synthCalls[2].instruction, /energetic upbeat/i);
+    assert.equal(synthCalls[2].instruction, '');
 
-    // Reset voice unpins anchor and reverts card to Locks on 1st take
+    const audioElement = container.querySelector('#audio');
+    const audioSource = audioElement.getAttribute('src');
+    await act(async () => {
+      container.querySelector('#tts-mode-advanced').dispatchEvent({ type: 'click', bubbles: true });
+    });
+    const advancedOutput = container.querySelector('.player-advanced-output');
+    assert.equal(advancedOutput.hasAttribute('hidden'), false);
+    const takeHistory = advancedOutput.querySelector('.take-history');
+    assert.ok(takeHistory);
+    assert.match(takeHistory.textContent, /Take 1/);
+    assert.match(takeHistory.textContent, /Take 2/);
+    assert.match(takeHistory.textContent, /Take 3/);
+    await act(async () => {
+      container.querySelector('#tts-mode-simple').dispatchEvent({ type: 'click', bubbles: true });
+    });
+    assert.strictEqual(container.querySelector('#audio'), audioElement);
+    assert.equal(audioElement.getAttribute('src'), audioSource);
+    assert.equal(advancedOutput.hasAttribute('hidden'), true);
+    await act(async () => {
+      container.querySelector('#tts-mode-advanced').dispatchEvent({ type: 'click', bubbles: true });
+    });
+    assert.equal(advancedOutput.hasAttribute('hidden'), false);
+
+    // Advanced TTS reset requires confirmation and preserves generated audio.
     await act(async () => {
       container.querySelector('#reset-character-voice').dispatchEvent({ type: 'click', bubbles: true });
+    });
+    const resetConfirmation = container.querySelector('.library-action-confirm');
+    assert.ok(resetConfirmation);
+    assert.match(resetConfirmation.textContent, /future generations may sound different/i);
+    assert.match(resetConfirmation.textContent, /generated audio and project records are preserved/i);
+    await act(async () => {
+      resetConfirmation.querySelector('.library-confirm-destructive').dispatchEvent({ type: 'click', bubbles: true });
       await new Promise(r => setTimeout(r, 15));
     });
     assert.equal(anchorMap.has(CHAR_NISA.id), false);
@@ -481,6 +565,25 @@ test('mounted Studio auto-locks Take 1 voice for Take 2, ignores duplicate submi
     });
     assert.equal(detailsToggle.getAttribute('aria-expanded'), 'false');
     assert.equal(detailsPanel.hasAttribute('hidden'), true);
+
+    // Selecting in My Voices updates the same TTS profile selector and preserves the in-progress result.
+    await act(async () => {
+      container.querySelector('#nav-voices').dispatchEvent({ type: 'click', bubbles: true });
+    });
+    const voiceWorkspaceList = container.querySelector('#voice-workspace-library-results');
+    const usePisey = voiceWorkspaceList.querySelectorAll('.library-use').find(button => (
+      button.getAttribute('aria-label') === 'Use Pisey'
+    ));
+    assert.ok(usePisey);
+    await act(async () => {
+      usePisey.dispatchEvent({ type: 'click', bubbles: true });
+    });
+    assert.match(container.querySelector('#active-character-card').textContent, /Pisey/);
+    await act(async () => {
+      container.querySelector('#nav-tts').dispatchEvent({ type: 'click', bubbles: true });
+    });
+    assert.match(container.querySelector('#active-character-card').textContent, /Pisey/);
+    assert.strictEqual(container.querySelector('#audio'), audioElement);
   } finally {
     if (root) {
       await act(async () => { root.unmount(); });
@@ -595,6 +698,16 @@ test('mounted AudioPlayer unlocks Play from WAV/WebAudio duration across Take 1 
     assert.equal(createdUrls[0].type, 'audio/wav');
     assert.equal(container.querySelector('#play').hasAttribute('disabled'), false);
     assert.equal(container.querySelector('#duration').textContent, '0:02');
+    const volumeSlider = container.querySelector('#preview-volume');
+    assert.equal(volumeSlider.value, '100');
+    assert.equal(volumeSlider.hasAttribute('disabled'), false);
+    assert.equal(container.querySelector('#audio').volume, 1);
+    await act(async () => {
+      volumeSlider._value = '35';
+      volumeSlider.dispatchEvent({ type: 'input', bubbles: true, target: volumeSlider });
+    });
+    assert.equal(container.querySelector('#preview-volume-value').textContent, '35%');
+    assert.equal(container.querySelector('#audio').volume, 0.35);
     const audioEl1 = container.querySelector('#audio');
 
     // Re-render with Take 2 without firing DOM loadedmetadata: fresh <audio> node mounts and #play unlocks
@@ -611,6 +724,21 @@ test('mounted AudioPlayer unlocks Play from WAV/WebAudio duration across Take 1 
     assert.deepEqual(revokedUrls, ['blob:http://127.0.0.1:8087/take-1']);
     assert.equal(container.querySelector('#play').hasAttribute('disabled'), false);
     assert.equal(container.querySelector('#duration').textContent, '0:06');
+    assert.equal(audioEl2.volume, 0.35);
+
+    await act(async () => {
+      volumeSlider._value = '0';
+      volumeSlider.dispatchEvent({ type: 'input', bubbles: true, target: volumeSlider });
+    });
+    assert.equal(container.querySelector('#preview-volume-value').textContent, '0%');
+    assert.equal(audioEl2.volume, 0);
+    await act(async () => {
+      volumeSlider._value = '125';
+      volumeSlider.dispatchEvent({ type: 'input', bubbles: true, target: volumeSlider });
+    });
+    assert.equal(volumeSlider.value, '100');
+    assert.equal(container.querySelector('#preview-volume-value').textContent, '100%');
+    assert.equal(audioEl2.volume, 1);
 
     await act(async () => {
       container.querySelector('#play').dispatchEvent({ type: 'click', bubbles: true });
@@ -906,6 +1034,16 @@ test('mounted Studio regenerates only segment 2 of a chunked script and swaps th
     assert.match(secondDownloadUrl, /^blob:/);
     assert.notEqual(secondDownloadUrl, firstDownloadUrl);
     assert.equal(revokedUrls.includes(firstDownloadUrl), true);
+
+    // Non-destructive chunk regeneration preserves Take 1 alongside Take 2 for A/B comparison
+    const takePills = container.querySelectorAll('.take-pill');
+    assert.equal(takePills.length, 2, 'Regenerating a segment must add a new take instead of overwriting Take 1');
+    assert.equal(takePills[1].getAttribute('aria-pressed'), 'true');
+    await act(async () => {
+      takePills[0].dispatchEvent({ type: 'click', bubbles: true });
+      await new Promise(r => setTimeout(r, 20));
+    });
+    assert.equal(container.querySelector('#duration').textContent, '0:04');
 
     await act(async () => { root.unmount(); });
     root = null;

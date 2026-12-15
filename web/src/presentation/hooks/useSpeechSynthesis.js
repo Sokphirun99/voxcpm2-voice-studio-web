@@ -41,7 +41,10 @@ function handleGenerationFailure(error, { setStatus, onFailure, onValidationFiel
  * @param {{ completed: number, total: number, characterName?: string }} progress - Chunk progress info.
  * @returns {string} Human-readable progress message.
  */
-function formatProgressMessage({ completed, total, characterName }) {
+function formatProgressMessage({ completed, total, characterName, voiceConsistencyRetry, attempt, maxAttempts }) {
+  if (voiceConsistencyRetry) {
+    return `Voice match is below target. Retrying part ${completed + 1} (${attempt + 1}/${maxAttempts})…`;
+  }
   if (total <= 1) return 'Generating speech. The first request may take longer while the model loads.';
   if (characterName) return `Generating part ${completed + 1} of ${total} (${characterName})…`;
   return `Generating part ${completed + 1} of ${total} with the same character voice…`;
@@ -128,7 +131,7 @@ async function runSegmentLifecycle(ctx, runner) {
  * @param {object} spec - Execution callbacks and services.
  * @returns {Promise<void>} Completion promise.
  */
-async function executeSynthesisRequest({ synthesizeSpeech, request, signal, onReferenceUploaded, onCompleted, updateProgress, setStatus, commitRecording, setLastSeed, onNotify }) {
+async function executeSynthesisRequest({ synthesizeSpeech, request, signal, onReferenceUploaded, onCompleted, updateProgress, setStatus, commitRecording, setLastSeed, onNotify, onWorkflowStage }) {
   const runner = request.isMultiSpeaker && typeof synthesizeSpeech.synthesizeMultiSpeaker === 'function'
     ? synthesizeSpeech.synthesizeMultiSpeaker
     : synthesizeSpeech.execute;
@@ -136,6 +139,7 @@ async function executeSynthesisRequest({ synthesizeSpeech, request, signal, onRe
     ...request,
     signal,
     onProgress: info => updateProgress(formatProgressMessage(info)),
+    onWorkflowStage,
     onReferenceUploaded: (charId, fileData) => onReferenceUploaded?.(charId || request.character?.id, fileData),
   });
   commitRecording(result.recording);
@@ -151,11 +155,18 @@ async function executeSynthesisRequest({ synthesizeSpeech, request, signal, onRe
  * @param {object} spec - Lifecycle state setters and runner.
  * @returns {Promise<void>} Completion promise.
  */
-async function runSynthesisLifecycle({ abortController, request, setBusy, setBusyMeta, setActiveCharacterId, setStatus, onFailure, onValidationFieldError, onNotify, onUnlockSound, run }) {
+async function runSynthesisLifecycle({ abortController, request, setBusy, setBusyMeta, setActiveCharacterId, setStatus, onFailure, onValidationFieldError, onNotify, onUnlockSound, onWorkflowRun, run }) {
   onUnlockSound?.();
   const controller = new AbortController();
   abortController.current = controller;
   const startedAt = Date.now();
+  const stages = [];
+  const publish = status => onWorkflowRun?.({ stages: [...stages], status, startedAt, multiSpeaker: Boolean(request?.isMultiSpeaker) });
+  const visit = stage => {
+    stages.push(stage);
+    publish('running');
+  };
+  visit('prepare');
   const initialMessage = 'Preparing speech generation…';
   const updateProgress = nextMsg => {
     setBusyMeta({ startedAt, message: nextMsg });
@@ -166,8 +177,11 @@ async function runSynthesisLifecycle({ abortController, request, setBusy, setBus
   setActiveCharacterId(request?.character?.id || null);
   setStatus({ message: initialMessage, error: false });
   try {
-    await run(controller.signal, updateProgress);
+    await run(controller.signal, updateProgress, visit);
+    stages.push('ready');
+    publish('done');
   } catch (error) {
+    publish(controller.signal.aborted ? 'cancelled' : 'failed');
     handleGenerationFailure(error, { setStatus, onFailure, onValidationFieldError, onNotify });
   } finally {
     if (abortController.current === controller) abortController.current = null;
@@ -205,14 +219,14 @@ function startSynthesisGeneration(ctx) {
     abortController: ctx.abortController, request: ctx.request, setBusy: ctx.setBusy, setBusyMeta: ctx.setBusyMeta,
     setActiveCharacterId: ctx.setActiveCharacterId, setStatus: ctx.setStatus,
     onFailure: ctx.onFailure, onValidationFieldError: ctx.onValidationFieldError,
-    onNotify: ctx.onNotify, onUnlockSound: ctx.onUnlockSound,
-    run: (signal, updateProgress) => executeSynthesisRequest({
+    onNotify: ctx.onNotify, onUnlockSound: ctx.onUnlockSound, onWorkflowRun: ctx.onWorkflowRun,
+    run: (signal, updateProgress, onWorkflowStage) => executeSynthesisRequest({
       synthesizeSpeech: ctx.synthesizeSpeech,
       request: { ...ctx.request, models, isOnline },
       signal,
       onReferenceUploaded: ctx.onReferenceUploaded,
       onCompleted: ctx.onCompleted,
-      updateProgress, setStatus: ctx.setStatus, commitRecording: ctx.commitRecording, setLastSeed: ctx.setLastSeed, onNotify: ctx.onNotify,
+      updateProgress, onWorkflowStage, setStatus: ctx.setStatus, commitRecording: ctx.commitRecording, setLastSeed: ctx.setLastSeed, onNotify: ctx.onNotify,
     }),
   });
 }
@@ -233,7 +247,26 @@ function prepareSegmentRun(args, defaults) {
  * @param {{ onFailure: () => void, onValidationFieldError?: (field: string) => void, onNotify?: Function, onUnlockSound?: Function, offlineReadiness?: object, models?: unknown, isOnline?: boolean }} params - Hook callbacks.
  * @returns {object} Synthesis state and actions.
  */
-export function useSpeechSynthesis({ onFailure, onValidationFieldError, onNotify, onUnlockSound, offlineReadiness = null, models = null, isOnline = undefined }) {
+/**
+ * Derives a unique non-destructive take ID for a chunk-regenerated recording so prior takes remain selectable.
+ * @param {object} recording - Regenerated recording entity.
+ * @param {object[]} existingTakes - Current session takes.
+ * @returns {object} Recording with a unique take ID.
+ */
+function buildRegeneratedTake(recording, existingTakes) {
+  if (!recording?.id) return recording;
+  const baseId = String(recording.id).replace(/-regen-\d+$/, '');
+  const existingIds = new Set((existingTakes || []).map(take => take?.id));
+  let seq = 1;
+  let candidateId = `${baseId}-regen-${seq}`;
+  while (existingIds.has(candidateId)) {
+    seq += 1;
+    candidateId = `${baseId}-regen-${seq}`;
+  }
+  return { ...recording, id: candidateId };
+}
+
+export function useSpeechSynthesis({ onFailure, onValidationFieldError, onNotify, onUnlockSound, onWorkflowRun, offlineReadiness = null, models = null, isOnline = undefined }) {
   const { synthesizeSpeech } = useStudioServices();
   const abortController = useRef(null);
   const [busy, setBusy] = useState(false);
@@ -244,7 +277,7 @@ export function useSpeechSynthesis({ onFailure, onValidationFieldError, onNotify
   const [regeneratingChunk, setRegeneratingChunk] = useState(null);
   const [generatingSegmentId, setGeneratingSegmentId] = useState(null);
   const [lastSeed, setLastSeed] = useState(null);
-  const [status, setStatus] = useState({ message: 'No audio generated yet.', error: false });
+  const [status, setStatus] = useState({ message: 'No audio generated yet', error: false });
   const takesRef = useRef(takes);
   takesRef.current = takes;
   const regeneratingRef = useRef(null);
@@ -277,15 +310,6 @@ export function useSpeechSynthesis({ onFailure, onValidationFieldError, onNotify
     });
   }, []);
 
-  const replaceTake = useCallback((takeId, nextRecording) => {
-    if (!takeId || !nextRecording?.id) return;
-    const currentTakes = takesRef.current;
-    if (!currentTakes.some(take => take.id === takeId)) return;
-    const nextTakes = currentTakes.map(take => (take.id === takeId ? nextRecording : take));
-    takesRef.current = nextTakes;
-    setTakes(nextTakes);
-  }, []);
-
   const regenerateChunk = useCallback(async ({ recording: target, index, text, character, anchor, cachedUpload, options, onCompleted, models: chunkModels, isOnline: chunkOnline }) => {
     if (!target?.id || abortController.current || regeneratingRef.current) return null;
     const controller = new AbortController();
@@ -302,15 +326,16 @@ export function useSpeechSynthesis({ onFailure, onValidationFieldError, onNotify
         models: effectiveModels, isOnline: online,
       });
       if (controller.signal.aborted || !result?.recording) return null;
-      replaceTake(target.id, result.recording);
-      if (result.recording.seed != null) setLastSeed(result.recording.seed);
-      const customMessage = await onCompleted?.(result);
-      const metrics = formatGenerationMetrics(result.recording);
+      const nextRecording = buildRegeneratedTake(result.recording, takesRef.current);
+      commitRecording(nextRecording);
+      if (nextRecording.seed != null) setLastSeed(nextRecording.seed);
+      const customMessage = await onCompleted?.({ ...result, recording: nextRecording });
+      const metrics = formatGenerationMetrics(nextRecording);
       const identity = character ? `${character.name} (${character.id})` : 'Voice';
       const message = customMessage || [`Segment ${index + 1} regenerated`, metrics, identity].filter(Boolean).join(' · ');
       setStatus({ message, error: false });
       onNotify?.({ kind: 'success', title: 'Segment updated', message });
-      return result.recording;
+      return nextRecording;
     } catch (error) {
       handleGenerationFailure(error, { setStatus, onFailure, onValidationFieldError, onNotify });
       return null;
@@ -319,7 +344,7 @@ export function useSpeechSynthesis({ onFailure, onValidationFieldError, onNotify
       regeneratingRef.current = null;
       setRegeneratingChunk(null);
     }
-  }, [synthesizeSpeech, replaceTake, onFailure, onValidationFieldError, onNotify, isOnline, models, offlineReadiness]);
+  }, [synthesizeSpeech, commitRecording, onFailure, onValidationFieldError, onNotify, isOnline, models, offlineReadiness]);
 
   const generateSegment = useCallback(async args => {
     const { segment, character } = args || {};
@@ -382,7 +407,7 @@ export function useSpeechSynthesis({ onFailure, onValidationFieldError, onNotify
     setLastSeed(null);
     setRegeneratingChunk(null);
     setGeneratingSegmentId(null);
-    setStatus({ message: 'No audio generated yet.', error: false });
+    setStatus({ message: 'No audio generated yet', error: false });
   }, []);
 
   useEffect(() => () => abortController.current?.abort(), []);
@@ -393,7 +418,7 @@ export function useSpeechSynthesis({ onFailure, onValidationFieldError, onNotify
     exportNarration,
     runGeneration: args => startSynthesisGeneration({
       ...args, busy, abortController, synthesizeSpeech, setBusy, setBusyMeta, setActiveCharacterId,
-      setStatus, commitRecording, setLastSeed, onFailure, onValidationFieldError, onNotify, onUnlockSound,
+      setStatus, commitRecording, setLastSeed, onFailure, onValidationFieldError, onNotify, onUnlockSound, onWorkflowRun,
       offlineReadiness: args.offlineReadiness ?? offlineReadiness,
       models: args.models ?? models,
       isOnline: typeof args.isOnline === 'boolean' ? args.isOnline : isOnline,

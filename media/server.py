@@ -9,9 +9,10 @@ import logging
 import math
 import os
 import shutil
+import subprocess
 import time
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal, Sequence
@@ -23,7 +24,7 @@ from pydantic import BaseModel, Field, ValidationError
 
 from asr import DEFAULT_KHMER_WHISPER_REPO, DEFAULT_WHISPER_REPO, LocalTranscriber
 from diarizer import LocalDiarizer, are_diarization_models_ready
-from jobs import InvalidMediaInputError, JobNotFoundError, MediaJobPaths, MediaJobStore
+from jobs import InvalidMediaInputError, JobNotFoundError, MediaJobPaths, MediaJobStore, resolve_video_extension
 from khmer_dictionary import get_lexicon_stats
 from khmer_verifier import (
     DEFAULT_KHMER_VERIFIER_REPO,
@@ -44,6 +45,7 @@ from subtitles import (
     align_segments_with_speakers,
     build_ass,
     build_srt,
+    snap_segments_to_scene_cuts,
 )
 from terminology import (
     apply_spelling_to_segments,
@@ -51,6 +53,12 @@ from terminology import (
     translate_segments_with_terminology,
 )
 from translator import DEFAULT_NLLB_MODEL_ID, LocalTranslator
+from vad import VAD_MODEL_ID, is_vad_model_ready
+from vocal_separator import (
+    DemucsVocalSeparator,
+    VocalSeparationError,
+    is_vocal_separator_ready,
+)
 from video_io import (
     DEFAULT_DUB_VOLUME,
     DEFAULT_ORIGINAL_VOLUME,
@@ -70,6 +78,7 @@ from video_io import (
     burn_ass_subtitles,
     canonicalize_dub_audio_mode,
     check_burnin_support,
+    detect_scene_cuts,
     extract_audio_16k_wav,
     has_audio_stream,
     has_video_stream,
@@ -77,6 +86,14 @@ from video_io import (
     probe_media_duration,
     probe_video_dimensions,
     probe_wav_duration,
+    resolve_ffmpeg_bin,
+)
+from voice_verifier import (
+    LocalVoiceVerifier,
+    VoiceVerificationError,
+    VoiceVerificationUnavailableError,
+    are_voice_verifier_models_ready,
+    hash_audio_file,
 )
 
 SERVICE_NAME = "voxcpm-media-studio"
@@ -88,7 +105,11 @@ MAX_DUB_CLIP_BYTES = 25 * 1024 * 1024
 MAX_DUB_TOTAL_BYTES = 200 * 1024 * 1024
 MAX_DUB_METADATA_CHARS = 64 * 1024
 MAX_DUB_SUBTITLES_CHARS = 512 * 1024
+MAX_VOICE_VERIFY_BYTES = 25 * 1024 * 1024
 DUB_TIMESTAMP_TOLERANCE_SECONDS = 0.05
+DUB_AUDIO_SOURCES = ("full", "bgm_stem")
+BGM_SOURCE_FILENAME = "bgm-source.mp4"
+BGM_SOURCE_TIMEOUT_SECONDS = 120
 MIN_WAV_BYTES = 44
 UPLOAD_CHUNK_BYTES = 1024 * 1024
 
@@ -183,6 +204,7 @@ class DubFormOptions:
     has_custom_mix: bool
     subtitle_mode: str
     raw_subtitles: str
+    original_audio_source: str = "full"
 
 
 def _parse_optional_gain(raw_value: str, field_name: str, default_val: float, bounds: tuple[float, float]) -> tuple[float, bool]:
@@ -211,12 +233,16 @@ def _parse_dub_form_options(
     duckVolume: str = Form(""),
     subtitleMode: str = Form("none"),
     subtitles: str = Form(""),
+    originalAudioSource: str = Form("full"),
 ) -> DubFormOptions:
     """Parse and validate multipart form options for `POST /dub`."""
     raw_mode = str(originalAudioMode or "").strip().lower()
     if raw_mode not in DUB_AUDIO_MODES:
         raise HTTPException(status_code=400, detail="originalAudioMode must be 'original', 'replace', 'mute', 'duck', 'keep', or 'mix'.")
     canonical_mode = canonicalize_dub_audio_mode(raw_mode)
+    raw_source = str(originalAudioSource or "full").strip().lower() or "full"
+    if raw_source not in DUB_AUDIO_SOURCES:
+        raise HTTPException(status_code=400, detail="originalAudioSource must be 'full' or 'bgm_stem'.")
     clean_sub_mode = str(subtitleMode or "").strip().lower()
     if clean_sub_mode not in VIDEO_SUBTITLE_MODES:
         raise HTTPException(status_code=400, detail="subtitleMode must be 'none', 'burned', or 'soft'.")
@@ -235,6 +261,7 @@ def _parse_dub_form_options(
         has_custom_mix=has_orig or has_dub or has_duck,
         subtitle_mode=clean_sub_mode,
         raw_subtitles=subtitles or "",
+        original_audio_source=raw_source,
     )
 
 
@@ -248,6 +275,8 @@ class TranscribeFormOptions:
     translate_to: str
     double_check: bool = False
     terminology: list[dict[str, Any]] = field(default_factory=list)
+    snap_scene_cuts: bool = True
+    separate_vocals: bool = False
 
 
 def _parse_transcribe_options(
@@ -257,6 +286,8 @@ def _parse_transcribe_options(
     translate_to: str = Form(""),
     double_check: bool = Form(False),
     terminology: str = Form(""),
+    snap_scene_cuts: bool = Form(True),
+    separate_vocals: bool = Form(False),
 ) -> TranscribeFormOptions:
     """Parse multipart form fields into an immutable option object."""
     try:
@@ -270,6 +301,8 @@ def _parse_transcribe_options(
         translate_to=(translate_to or "").strip(),
         double_check=bool(double_check),
         terminology=parsed_terminology,
+        snap_scene_cuts=bool(snap_scene_cuts),
+        separate_vocals=bool(separate_vocals),
     )
 
 
@@ -281,6 +314,8 @@ class MediaServices:
     transcriber: Any
     diarizer: Any
     translator: Any
+    voice_verifier: Any = None
+    vocal_separator: Any = None
 
 
 def build_default_services(job_dir: Path = DEFAULT_JOB_DIR) -> MediaServices:
@@ -290,6 +325,8 @@ def build_default_services(job_dir: Path = DEFAULT_JOB_DIR) -> MediaServices:
         transcriber=LocalTranscriber(),
         diarizer=LocalDiarizer(),
         translator=LocalTranslator(),
+        voice_verifier=LocalVoiceVerifier(),
+        vocal_separator=DemucsVocalSeparator(),
     )
 
 
@@ -373,6 +410,41 @@ def _run_diarization_safe(services: MediaServices, wav_path: Path, num_speakers:
     except Exception as exc:
         _log_json(logging.WARNING, request_id, "Speaker diarization skipped cleanly", {"error": str(exc)})
         return []
+
+
+def _is_usable_wav_file(path: Path) -> bool:
+    """Return True when `path` is an existing WAV file larger than the empty-header size."""
+    try:
+        return path.is_file() and path.stat().st_size > MIN_WAV_BYTES
+    except OSError:
+        return False
+
+
+def _validated_vocal_path(stems: Any, job: MediaJobPaths) -> Path:
+    """Validate separated vocal/no-vocal stems and return the vocals WAV path."""
+    if isinstance(stems, (tuple, list)) and len(stems) == 2:
+        vocals, no_vocals = Path(stems[0]), Path(stems[1])
+    else:
+        vocals = Path(getattr(stems, "vocals_wav", job.vocals_wav))
+        no_vocals = Path(getattr(stems, "no_vocals_wav", job.no_vocals_wav))
+    if not _is_usable_wav_file(vocals):
+        raise VocalSeparationError("Separated vocals stem is missing or empty.")
+    if not _is_usable_wav_file(no_vocals):
+        raise VocalSeparationError("Separated background stem is missing or empty.")
+    return vocals
+
+
+def _separate_vocals_for_job(services: MediaServices, job: MediaJobPaths, request_id: str) -> Path:
+    """Run optional vocal separation for one job, falling back to original audio on any failure."""
+    if not is_vocal_separator_ready():
+        return job.audio_wav
+    separator = services.vocal_separator if services.vocal_separator is not None else DemucsVocalSeparator()
+    try:
+        stems = separator.separate(job.audio_wav, job)
+        return _validated_vocal_path(stems, job)
+    except Exception as exc:
+        _log_json(logging.WARNING, request_id, "Vocal separation skipped; using original audio", {"error": str(exc)})
+        return job.audio_wav
 
 
 def _create_job_safe(job_store: MediaJobStore, filename: str | None) -> MediaJobPaths:
@@ -463,15 +535,9 @@ def _run_audio_verifier(transcriber: Any, wav_path: Path, language: str) -> tupl
     return heard, DEFAULT_KHMER_VERIFIER_REPO if language == "km" else DEFAULT_WHISPER_REPO
 
 
-def _execute_verify_speech_pipeline(
-    services: MediaServices,
-    job: MediaJobPaths,
-    expected_text: str,
-    language: str,
-) -> dict[str, Any]:
-    """Extract 16 kHz mono WAV, run Whisper verification ASR, and score similarity against `expected_text`."""
-    extract_audio_16k_wav(job.source_video, job.audio_wav)
-    heard_text, used_model = _run_audio_verifier(services.transcriber, job.audio_wav, language)
+def _build_speech_check(transcriber: Any, wav_path: Path, expected_text: str, language: str) -> dict[str, Any]:
+    """Decode candidate speech via the verifier ASR and compare it against the expected script."""
+    heard_text, used_model = _run_audio_verifier(transcriber, wav_path, language)
     score = compare_khmer_speech_texts(expected_text, heard_text)
     return {
         "verdict": score.verdict,
@@ -485,10 +551,85 @@ def _execute_verify_speech_pipeline(
     }
 
 
+def _execute_verify_speech_pipeline(
+    services: MediaServices,
+    job: MediaJobPaths,
+    expected_text: str,
+    language: str,
+) -> dict[str, Any]:
+    """Extract 16 kHz mono WAV, run Whisper verification ASR, and score similarity against `expected_text`."""
+    extract_audio_16k_wav(job.source_video, job.audio_wav)
+    return _build_speech_check(services.transcriber, job.audio_wav, expected_text, language)
+
+
+def _verify_pair_accepts_cache_key(verifier: Any) -> bool:
+    """Check whether `verifier.verify_pair` accepts the optional `reference_cache_key` kwarg."""
+    try:
+        params = inspect.signature(verifier.verify_pair).parameters
+    except (TypeError, ValueError):
+        return False
+    return "reference_cache_key" in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
+def _execute_verify_voice_pipeline(
+    services: MediaServices,
+    job: MediaJobPaths,
+    reference_upload: Path,
+    candidate_upload: Path,
+    expected_text: str,
+    language: str,
+    check_words: bool,
+) -> dict[str, Any]:
+    """Extract uploads to 16 kHz WAV (reusing cached reference embeddings), run optional word QA, and score match."""
+    verifier = services.voice_verifier
+    if verifier is None:
+        raise VoiceVerificationUnavailableError("Voice verification is not available on this server.")
+    candidate_wav = job.root / "candidate_16k.wav"
+    extract_audio_16k_wav(candidate_upload, candidate_wav)
+    speech_check = (
+        _build_speech_check(services.transcriber, candidate_wav, expected_text, language)
+        if check_words and expected_text
+        else None
+    )
+    ref_cache_key = hash_audio_file(reference_upload)
+    cached_embedding = (
+        verifier.get_cached_reference_embedding(ref_cache_key)
+        if hasattr(verifier, "get_cached_reference_embedding")
+        else None
+    )
+    if cached_embedding is not None and hasattr(verifier, "verify_with_reference_embedding"):
+        return verifier.verify_with_reference_embedding(
+            cached_embedding,
+            candidate_wav,
+            expected_text=expected_text,
+            speech_check=speech_check,
+            reference_cache_hit=True,
+        ).to_dict()
+    reference_wav = job.root / "reference_16k.wav"
+    extract_audio_16k_wav(reference_upload, reference_wav)
+    pair_kwargs: dict[str, Any] = {
+        "expected_text": expected_text,
+        "speech_check": speech_check,
+    }
+    if _verify_pair_accepts_cache_key(verifier):
+        pair_kwargs["reference_cache_key"] = ref_cache_key
+    return verifier.verify_pair(reference_wav, candidate_wav, **pair_kwargs).to_dict()
+
+
+def _resolve_voice_upload_path(job: MediaJobPaths, upload: UploadFile, stem: str) -> Path:
+    """Resolve a validated upload destination inside the temporary voice verification job."""
+    try:
+        extension = resolve_video_extension(upload.filename or f"{stem}.wav")
+    except InvalidMediaInputError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return job.root / f"{stem}{extension}"
+
+
 def _build_silent_video_transcribe_result(job: MediaJobPaths, opts: TranscribeFormOptions) -> dict[str, Any]:
     """Return a clean 0-segment job descriptor for silent videos (`hasAudioStream=False`) so burn-in and replacement dubbing work."""
     duration = probe_media_duration(job.source_video)
     width, height = probe_video_dimensions(job.source_video)
+    scene_cuts = detect_scene_cuts(job.source_video) if opts.snap_scene_cuts else []
     lang = opts.language if (opts.language and opts.language != "auto") else "en"
     return {
         "jobId": job.job_id,
@@ -501,6 +642,7 @@ def _build_silent_video_transcribe_result(job: MediaJobPaths, opts: TranscribeFo
         "hasAudioStream": False,
         "videoSize": {"width": width, "height": height},
         "assColorMap": {},
+        "sceneCuts": scene_cuts,
         "verificationSummary": {"checked": 0, "fallbackApplied": 0, "suggestions": 0, "model": ""},
     }
 
@@ -517,12 +659,16 @@ def _execute_transcribe_pipeline(
     if has_video and not has_audio:
         return _build_silent_video_transcribe_result(job, opts)
     extract_audio_16k_wav(job.source_video, job.audio_wav)
+    analysis_wav = _separate_vocals_for_job(services, job, request_id) if opts.separate_vocals else job.audio_wav
     duration = probe_wav_duration(job.audio_wav) or probe_media_duration(job.source_video)
     width, height = probe_video_dimensions(job.source_video) if has_video else (0, 0)
-    turns = _run_diarization_safe(services, job.audio_wav, opts.num_speakers, request_id) if opts.diarize else []
-    transcript = _run_transcriber(services.transcriber, job.audio_wav, opts.language, turns, opts.double_check)
+    scene_cuts = detect_scene_cuts(job.source_video) if (has_video and opts.snap_scene_cuts) else []
+    turns = _run_diarization_safe(services, analysis_wav, opts.num_speakers, request_id) if opts.diarize else []
+    transcript = _run_transcriber(services.transcriber, analysis_wav, opts.language, turns, opts.double_check)
     detected_lang = str(transcript.get("language") or opts.language or "en")
     aligned = align_segments_with_speakers(transcript.get("segments") or [], turns)
+    if scene_cuts:
+        aligned = snap_segments_to_scene_cuts(aligned, scene_cuts)
     if opts.terminology:
         aligned = apply_spelling_to_segments(aligned, opts.terminology, detected_lang)
     translations = _maybe_translate_aligned(services, aligned, detected_lang, opts.translate_to, opts.terminology)
@@ -539,6 +685,7 @@ def _execute_transcribe_pipeline(
         "hasAudioStream": has_audio,
         "videoSize": {"width": width, "height": height} if has_video else None,
         "assColorMap": _build_ass_color_map(speakers),
+        "sceneCuts": scene_cuts,
         "verificationSummary": summary,
     }
 
@@ -732,13 +879,46 @@ def _validate_dub_entries_for_mode(opts: DubFormOptions, files: list[UploadFile]
     return entries
 
 
+def _bgm_source_command(job: MediaJobPaths, out_path: Path) -> list[str]:
+    """Build the FFmpeg command that pairs the source video stream with `no_vocals.wav`."""
+    return [
+        resolve_ffmpeg_bin(), "-y", "-i", str(job.source_video), "-i", str(job.no_vocals_wav),
+        "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-c:a", "aac", "-shortest", str(out_path),
+    ]
+
+
+def _build_bgm_source_video(job: MediaJobPaths, work_dir: Path, request_id: str) -> Path:
+    """Create a temp video backed by `no_vocals.wav`; fall back to the original video on any failure."""
+    if not _is_usable_wav_file(job.no_vocals_wav):
+        return job.source_video
+    out_path = work_dir / BGM_SOURCE_FILENAME
+    try:
+        proc = subprocess.run(_bgm_source_command(job, out_path), capture_output=True, text=True, timeout=BGM_SOURCE_TIMEOUT_SECONDS)
+    except (OSError, subprocess.SubprocessError) as exc:
+        _log_json(logging.WARNING, request_id, "BGM stem mux failed; falling back to original audio", {"error": str(exc)})
+        return job.source_video
+    if proc.returncode != 0 or not _is_usable_wav_file(out_path):
+        _log_json(logging.WARNING, request_id, "BGM stem mux failed; falling back to original audio", {"error": proc.stderr[-400:]})
+        return job.source_video
+    return out_path
+
+
+def _resolve_dub_mux_options(opts: DubFormOptions, job: MediaJobPaths, mux_source: Path) -> tuple[str, DubAudioMixConfig]:
+    """Use keep mode (no ducking) when mixing dubbed clips over a clean bgm stem; otherwise keep requested mode."""
+    if mux_source != job.source_video and opts.mode == "duck":
+        return "keep", replace(opts.mix_config, mode="keep")
+    return opts.mode, opts.mix_config
+
+
 def _execute_dub_pipeline(
     job: MediaJobPaths,
     clips: list[DubClip],
     tmp_mp4: Path,
     exec_spec: DubExecutionSpec,
+    source_video: Path | None = None,
 ) -> Path:
-    """Mux dubbed/original audio and optional subtitles onto `job.source_video` into an isolated MP4 path."""
+    """Mux dubbed/original audio and optional subtitles onto `source_video` into an isolated MP4 path."""
+    mux_source = source_video or job.source_video
     kwargs: dict[str, Any] = {"original_audio_mode": exec_spec.mode}
     if exec_spec.audio_language:
         kwargs["audio_language"] = exec_spec.audio_language
@@ -746,7 +926,7 @@ def _execute_dub_pipeline(
         kwargs["mix_config"] = exec_spec.mix_config
     if exec_spec.subtitle_spec.mode != "none":
         kwargs["subtitle_spec"] = exec_spec.subtitle_spec
-    mux_dubbed_audio(job.source_video, clips, tmp_mp4, **kwargs)
+    mux_dubbed_audio(mux_source, clips, tmp_mp4, **kwargs)
     isolated_mp4 = job.root / f"export-{uuid.uuid4().hex[:8]}.mp4"
     os.replace(tmp_mp4, isolated_mp4)
     return isolated_mp4
@@ -777,11 +957,15 @@ def create_app(services: MediaServices | None = None) -> FastAPI:
             "startedAt": started_at,
             "burnInSupported": check_burnin_support(),
             "diarizationReady": are_diarization_models_ready(),
+            "vadReady": is_vad_model_ready(),
+            "voiceVerificationReady": are_voice_verifier_models_ready(),
             "models": inspect_model_readiness(),
             "whisperModel": DEFAULT_WHISPER_REPO,
             "khmerWhisperModel": DEFAULT_KHMER_WHISPER_REPO,
             "khmerVerifierModel": DEFAULT_KHMER_VERIFIER_REPO,
             "translatorModel": DEFAULT_NLLB_MODEL_ID,
+            "vadModel": VAD_MODEL_ID,
+            "vocalSeparatorReady": is_vocal_separator_ready(),
             "khmerLexicon": get_lexicon_stats(),
         }
 
@@ -837,6 +1021,67 @@ def create_app(services: MediaServices | None = None) -> FastAPI:
         except Exception as exc:
             _log_json(logging.ERROR, req_id, "Unexpected speech verification error", {"error": str(exc)})
             raise HTTPException(status_code=500, detail="Speech verification failed unexpectedly.") from exc
+        finally:
+            if job is not None:
+                shutil.rmtree(job.root, ignore_errors=True)
+
+    @app.post("/verify-voice")
+    async def verify_voice(
+        request: Request,
+        reference_file: UploadFile = File(...),
+        candidate_file: UploadFile = File(...),
+        expected_text: str = Form(""),
+        language: str = Form("km"),
+        check_words: bool = Form(False),
+    ) -> dict[str, Any]:
+        req_id = getattr(request.state, "request_id", "-")
+        clean_expected = (expected_text or "").strip()
+        if len(clean_expected) > MAX_VERIFY_TEXT_CHARS:
+            raise HTTPException(status_code=400, detail=f"Expected script exceeds {MAX_VERIFY_TEXT_CHARS} characters.")
+        clean_lang = (language or "km").strip().lower() or "km"
+        job: MediaJobPaths | None = None
+        try:
+            if active_services.voice_verifier is None:
+                raise HTTPException(status_code=503, detail="Voice verification is not available on this server.")
+            job = _create_job_safe(active_services.job_store, reference_file.filename or "reference.wav")
+            reference_upload = _resolve_voice_upload_path(job, reference_file, "reference-upload")
+            candidate_upload = _resolve_voice_upload_path(job, candidate_file, "candidate-upload")
+            await _save_bounded_upload(
+                reference_file,
+                reference_upload,
+                max_bytes=MAX_VOICE_VERIFY_BYTES,
+                upload_label="Reference audio",
+            )
+            await _save_bounded_upload(
+                candidate_file,
+                candidate_upload,
+                max_bytes=MAX_VOICE_VERIFY_BYTES,
+                upload_label="Candidate audio",
+            )
+            return await asyncio.to_thread(
+                _execute_verify_voice_pipeline,
+                active_services,
+                job,
+                reference_upload,
+                candidate_upload,
+                clean_expected,
+                clean_lang,
+                bool(check_words),
+            )
+        except HTTPException:
+            raise
+        except VoiceVerificationUnavailableError as exc:
+            _log_json(logging.WARNING, req_id, "Voice verification model unavailable", {"error": str(exc)})
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        except MediaProcessingError as exc:
+            _log_json(logging.ERROR, req_id, "Media processing failed during voice verification", {"error": str(exc)})
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except VoiceVerificationError as exc:
+            _log_json(logging.WARNING, req_id, "Voice verification failed", {"error": str(exc)})
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except Exception as exc:
+            _log_json(logging.ERROR, req_id, "Unexpected voice verification error", {"error": str(exc)})
+            raise HTTPException(status_code=500, detail="Voice verification failed unexpectedly.") from exc
         finally:
             if job is not None:
                 shutil.rmtree(job.root, ignore_errors=True)
@@ -942,14 +1187,18 @@ def create_app(services: MediaServices | None = None) -> FastAPI:
             ]
             if dub_clips:
                 await asyncio.to_thread(_validate_dub_overflow_bounds, dub_clips, source_duration)
+            mux_source = job.source_video
+            if opts.original_audio_source == "bgm_stem" and opts.mode != "mute":
+                mux_source = await asyncio.to_thread(_build_bgm_source_video, job, work_dir, req_id)
+            effective_mode, effective_mix = _resolve_dub_mux_options(opts, job, mux_source)
             exec_spec = DubExecutionSpec(
-                mode=opts.mode,
+                mode=effective_mode,
                 audio_language=opts.audio_language,
-                mix_config=opts.mix_config,
-                has_custom_mix=opts.has_custom_mix,
+                mix_config=effective_mix,
+                has_custom_mix=opts.has_custom_mix or effective_mode != opts.mode,
                 subtitle_spec=subtitle_spec,
             )
-            out_mp4 = await asyncio.to_thread(_execute_dub_pipeline, job, dub_clips, work_dir / "dubbed.mp4", exec_spec)
+            out_mp4 = await asyncio.to_thread(_execute_dub_pipeline, job, dub_clips, work_dir / "dubbed.mp4", exec_spec, mux_source)
             cleanup = BackgroundTask(out_mp4.unlink, missing_ok=True)
             return FileResponse(path=out_mp4, media_type="video/mp4", filename=f"{job.job_id}-dubbed.mp4", background=cleanup)
         except HTTPException:

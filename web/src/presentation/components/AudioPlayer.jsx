@@ -5,26 +5,46 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { formatTime, readPlaybackDuration, readPlaybackSeconds } from '../../domain/audioValidation.js';
 import { formatVerificationSummary } from '../../domain/speechVerification.js';
+import { formatVoiceMatchSummary } from '../../domain/voiceConsistency.js';
 import { useStudioServices } from '../StudioContext.jsx';
 import { useRecordingMedia } from '../hooks/useRecordingMedia.js';
+import { getSpeechProgressMessage, getSpeechStageDetails } from '../speechWorkflowPresentation.js';
 import { Icon } from './Icon.jsx';
 import { LiveStatusText } from './LiveStatusText.jsx';
 
 const BAR_STEP_PX = 5;
 const BAR_WIDTH_PX = 2.5;
-const IDLE_BAR_WIDTH_PX = 2;
 
 /**
- * Draws a dotted idle baseline when no decoded waveform peaks are loaded.
+ * Returns a deterministic, low-amplitude level for the empty-state waveform ghost.
+ * The sum of slow sines keeps the silhouette irregular without implying real audio.
+ * @param {number} index - Bar index.
+ * @returns {number} Normalized amplitude in [0.06, 0.52].
+ */
+function idleAmplitude(index) {
+  const wave = 0.18
+    + 0.13 * Math.sin(index * 0.37)
+    + 0.09 * Math.sin(index * 0.91 + 1.3)
+    + 0.05 * Math.sin(index * 2.1 + 0.6);
+  return Math.max(0.06, Math.min(0.52, wave));
+}
+
+/**
+ * Draws a quiet waveform silhouette when no decoded peaks are loaded, so the dock reads as a track.
  * @param {CanvasRenderingContext2D} context - 2D canvas context.
  * @param {{ width: number, height: number }} size - CSS pixel dimensions.
  * @param {string} color - Track color.
  */
-function drawIdleBaseline(context, size, color) {
+function drawIdleWave(context, size, color) {
+  const bars = Math.max(1, Math.floor(size.width / BAR_STEP_PX));
   context.fillStyle = color;
-  for (let x = 1; x < size.width; x += BAR_STEP_PX) {
-    context.fillRect(x, size.height / 2, IDLE_BAR_WIDTH_PX, 1);
+  context.globalAlpha = 0.45;
+  for (let i = 0; i < bars; i++) {
+    const fade = Math.sin((Math.PI * (i + 1)) / (bars + 1));
+    const barHeight = Math.max(2, idleAmplitude(i) * fade * (size.height - 4));
+    context.fillRect((i * size.width) / bars + 1, (size.height - barHeight) / 2, BAR_WIDTH_PX, barHeight);
   }
+  context.globalAlpha = 1;
 }
 
 /**
@@ -55,10 +75,10 @@ function renderWaveformCanvas({ element, size, peaks, progress }) {
   const styles = getComputedStyle(element);
   const track = styles.getPropertyValue('--wave-neutral');
   if (!peaks.length) {
-    drawIdleBaseline(context, size, track);
+    drawIdleWave(context, size, track);
     return;
   }
-  drawAmplitudeBars({ context, size, peaks, progress, colors: { track, played: styles.getPropertyValue('--accent') } });
+  drawAmplitudeBars({ context, size, peaks, progress, colors: { track, played: styles.getPropertyValue('--signal') } });
 }
 
 /**
@@ -93,7 +113,24 @@ function Waveform({ peaks, progress }) {
  * @param {{ status: { message: string, error: boolean } }} props - Status props.
  * @returns {React.ReactElement} Status block.
  */
-function PlaybackInfo({ status, busyMeta }) {
+function GenerationStageDetails({ workflowRun, status }) {
+  const details = getSpeechStageDetails(workflowRun);
+  if (details.length === 0) return null;
+  return (
+    <details className="generation-details">
+      <summary>Generation details</summary>
+      <ol>
+        {details.map((label, index) => <li key={`${label}-${index}`}>{label}</li>)}
+      </ol>
+      {status?.message && <p>{status.message}</p>}
+    </details>
+  );
+}
+
+function PlaybackInfo({ status, busyMeta, mode = 'advanced', workflowRun, recording }) {
+  const simpleMessage = getSpeechProgressMessage({ busy: Boolean(busyMeta?.startedAt), workflowRun, status, recording });
+  const displayedStatus = mode === 'simple' ? { ...status, message: simpleMessage } : status;
+  const busyMessage = mode === 'simple' ? simpleMessage : busyMeta?.message || '';
   return (
     <div className="playback-info">
       <div className="playback-heading">
@@ -104,10 +141,11 @@ function PlaybackInfo({ status, busyMeta }) {
         id="generation-status"
         className={status.error ? 'generation-status is-error' : 'generation-status'}
         role="status"
-        status={status}
+        status={displayedStatus}
         busyStartedAt={busyMeta?.startedAt || null}
-        busyMessage={busyMeta?.message || ''}
+        busyMessage={busyMessage}
       />
+      <GenerationStageDetails workflowRun={workflowRun} status={status} />
     </div>
   );
 }
@@ -143,7 +181,7 @@ export async function toggleAudioElement({ element, logger, onPlaybackError }) {
  * @param {{ media: object, onSeek: (event: Event) => void }} props - Scrubber props.
  * @returns {React.ReactElement} Track bar element.
  */
-function AudioTrackBar({ media, onSeek }) {
+function AudioTrackBar({ media, onSeek, previewVolumePercent, onPreviewVolumeChange }) {
   const progress = media.duration ? media.seconds / media.duration : 0;
   return (
     <div className="audio-track">
@@ -153,9 +191,28 @@ function AudioTrackBar({ media, onSeek }) {
           step="0.01" value={media.seconds} disabled={!media.duration} onChange={onSeek}
           aria-valuetext={`${formatTime(media.seconds)} of ${formatTime(media.duration)}`} />
       </div>
-      <div className="timestamps" aria-hidden="true">
-        <span id="elapsed">{formatTime(media.seconds)}</span>
-        <span id="duration">{formatTime(media.duration)}</span>
+      <div className="audio-track-meta">
+        <div className="timestamps" aria-hidden="true">
+          <span id="elapsed">{formatTime(media.seconds)}</span>
+          <span id="duration">{formatTime(media.duration)}</span>
+        </div>
+        <div className="audio-volume-control">
+          <label htmlFor="preview-volume">Preview volume</label>
+          <input
+            id="preview-volume"
+            type="range"
+            min="0"
+            max="100"
+            step="1"
+            value={previewVolumePercent}
+            disabled={!media.url}
+            onChange={onPreviewVolumeChange}
+            aria-valuetext={`${previewVolumePercent}%`}
+          />
+          <span className="audio-volume-value" id="preview-volume-value" aria-hidden="true">
+            {previewVolumePercent}%
+          </span>
+        </div>
       </div>
     </div>
   );
@@ -288,7 +345,7 @@ function resolveNarrationDownloadName(recording) {
   return 'voxcpm2.wav';
 }
 
-function PlaybackActionButtons({ media, recording, activeCharacter, activeAnchor, verification, onPinTake, onDownload }) {
+function PlaybackActionButtons({ media, recording, activeCharacter, activeAnchor, verification, onPinTake, onDownload, mode = 'advanced' }) {
   const downloadName = resolveNarrationDownloadName(recording);
   const downloadLabel = recording?.isAssembled ? 'Export Narration' : 'Download WAV';
   const downloadTitle = recording?.isAssembled ? 'Export complete assembled narration WAV' : 'Download WAV';
@@ -304,17 +361,19 @@ function PlaybackActionButtons({ media, recording, activeCharacter, activeAnchor
   };
   return (
     <div className="player-actions">
-      {verification?.onVerify && (
-        <button type="button" className="button subtle-button verify-button" id="verify-speech-btn"
-          disabled={!canVerify || verification.checking} aria-busy={verification.checking || undefined}
-          title="Double-check spoken Khmer words using Whisper" onClick={verification.onVerify}>
-          <Icon name="check_circle" /><span>{verification.checking ? 'Checking…' : 'Check words'}</span>
+      <div className="player-advanced-actions" hidden={mode !== 'advanced'}>
+        {verification?.onVerify && (
+          <button type="button" className="button subtle-button verify-button" id="verify-speech-btn"
+            disabled={!canVerify || verification.checking} aria-busy={verification.checking || undefined}
+            title="Double-check spoken Khmer words using Whisper" onClick={verification.onVerify}>
+            <Icon name="check_circle" /><span>{verification.checking ? 'Checking…' : 'Check words'}</span>
+          </button>
+        )}
+        <button type="button" className={pin.isLocked ? 'button lock-button is-locked' : 'button lock-button'}
+          id="lock-voice" disabled={pin.disabled} aria-pressed={pin.isLocked} onClick={onPinTake} title={pin.title}>
+          <Icon name="lock" /><span>{pin.label}</span>
         </button>
-      )}
-      <button type="button" className={pin.isLocked ? 'button lock-button is-locked' : 'button lock-button'}
-        id="lock-voice" disabled={pin.disabled} aria-pressed={pin.isLocked} onClick={onPinTake} title={pin.title}>
-        <Icon name="lock" /><span>{pin.label}</span>
-      </button>
+      </div>
       <a className="button download-button" id="download" href={media.url || undefined}
         download={downloadName} aria-disabled={media.url ? undefined : true} title={downloadTitle}
         onClick={handleDownloadClick}>
@@ -330,14 +389,19 @@ function PlaybackActionButtons({ media, recording, activeCharacter, activeAnchor
  * @returns {React.ReactElement} Player controls row.
  */
 function PlaybackControls(props) {
-  const { media, onTogglePlay, onSeek } = props;
+  const { media, onTogglePlay, onSeek, previewVolumePercent, onPreviewVolumeChange } = props;
   return (
     <div className="player">
       <button type="button" className="button play-button" id="play"
         aria-label={media.playing ? 'Pause audio' : 'Play audio'} disabled={!media.duration} onClick={onTogglePlay}>
         <Icon name={media.playing ? 'pause_fill' : 'play_fill'} />
       </button>
-      <AudioTrackBar media={media} onSeek={onSeek} />
+      <AudioTrackBar
+        media={media}
+        onSeek={onSeek}
+        previewVolumePercent={previewVolumePercent}
+        onPreviewVolumeChange={onPreviewVolumeChange}
+      />
       <PlaybackActionButtons {...props} />
     </div>
   );
@@ -356,6 +420,16 @@ function useAudioMetadataSync({ audioRef, url, setMedia }) {
     const duration = readPlaybackDuration({ currentTarget: element });
     if (duration > 0) setMedia(previous => ({ ...previous, duration }));
   }, [audioRef, url, setMedia]);
+}
+
+/**
+ * Applies the preview-only volume to each newly mounted audio element.
+ * @param {{ audioRef: React.RefObject<HTMLAudioElement|null>, url: string|null, volumePercent: number }} params - Volume sync inputs.
+ */
+function usePreviewVolumeSync({ audioRef, url, volumePercent }) {
+  useEffect(() => {
+    if (audioRef.current) audioRef.current.volume = volumePercent / 100;
+  }, [audioRef, url, volumePercent]);
 }
 
 /**
@@ -440,11 +514,18 @@ function PlaybackAudioElement({ audioRef, url, logger, setMedia, onPlaybackError
  * @param {object} props - Player props.
  * @returns {React.ReactElement} Audio player dock.
  */
-export function AudioPlayer({ recording, takes = [], activeTakeId = null, activeCharacter, activeAnchor, status, busyMeta = null, verification = null, onPinTake, onSelectTake, onDeleteTake, onPlaybackError, onAudioPlay, onDownload = null }) {
+export function AudioPlayer({
+  recording, takes = [], activeTakeId = null, activeCharacter, activeAnchor,
+  status, busyMeta = null, verification = null, onPinTake, onSelectTake,
+  onDeleteTake, onPlaybackError, onAudioPlay, onDownload = null,
+  mode = 'advanced', workflowRun = null,
+}) {
   const { logger } = useStudioServices();
   const audio = useRef(null);
   const [media, setMedia] = useRecordingMedia(recording);
+  const [previewVolumePercent, setPreviewVolumePercent] = useState(100);
   useAudioMetadataSync({ audioRef: audio, url: media.url, setMedia });
+  usePreviewVolumeSync({ audioRef: audio, url: media.url, volumePercent: previewVolumePercent });
   usePlayingProgressSync({ audioRef: audio, playing: media.playing, setMedia });
 
   const handleSeek = event => {
@@ -454,15 +535,43 @@ export function AudioPlayer({ recording, takes = [], activeTakeId = null, active
     setMedia(previous => ({ ...previous, seconds: position }));
   };
 
+  const handlePreviewVolumeChange = event => {
+    const requestedPercent = Number(event.currentTarget.value);
+    if (!Number.isFinite(requestedPercent)) return;
+    const nextPercent = Math.max(0, Math.min(100, Math.round(requestedPercent)));
+    if (audio.current) audio.current.volume = nextPercent / 100;
+    setPreviewVolumePercent(nextPercent);
+  };
+
   return (
     <section className="playback" data-has-audio={media.url ? 'true' : 'false'} aria-labelledby="playback-title">
-      <PlaybackInfo status={status} busyMeta={busyMeta} />
+      <PlaybackInfo status={status} busyMeta={busyMeta} mode={mode}
+        workflowRun={workflowRun} recording={recording} />
+      {recording?.voiceVerification && (() => {
+        const summary = formatVoiceMatchSummary(recording.voiceVerification);
+        if (!summary.visible) return null;
+        return (
+          <div className={`voice-match-summary is-${summary.tone}`} data-verification-status={summary.status} role="status">
+            <span className={`voice-match-badge is-${summary.tone}`}>{summary.label}</span>
+            {summary.status === 'failed' && (
+              <span className="voice-match-hint">Try locking a clearer 3–10 second sample or checking its transcript.</span>
+            )}
+            {summary.status === 'unavailable' && (
+              <span className="voice-match-hint">Voice verification service is currently offline; audio was kept unverified.</span>
+            )}
+          </div>
+        );
+      })()}
       <PlaybackControls media={media} recording={recording} activeCharacter={activeCharacter}
-        activeAnchor={activeAnchor} verification={verification} onSeek={handleSeek} onPinTake={onPinTake} onDownload={onDownload}
+        activeAnchor={activeAnchor} verification={verification} onSeek={handleSeek}
+        previewVolumePercent={previewVolumePercent} onPreviewVolumeChange={handlePreviewVolumeChange}
+        onPinTake={onPinTake} onDownload={onDownload} mode={mode}
         onTogglePlay={() => void toggleAudioElement({ element: audio.current, logger, onPlaybackError })} />
-      <TakeHistoryPills takes={takes} activeTakeId={activeTakeId || recording?.id || null}
-        onSelectTake={onSelectTake} onDeleteTake={onDeleteTake} />
-      <SpeechVerificationPanel verification={verification} />
+      <div className="player-advanced-output" hidden={mode !== 'advanced'}>
+        <TakeHistoryPills takes={takes} activeTakeId={activeTakeId || recording?.id || null}
+          onSelectTake={onSelectTake} onDeleteTake={onDeleteTake} />
+        <SpeechVerificationPanel verification={verification} />
+      </div>
       <PlaybackAudioElement audioRef={audio} url={media.url} logger={logger} setMedia={setMedia} onPlaybackError={onPlaybackError} onPlay={onAudioPlay} />
     </section>
   );

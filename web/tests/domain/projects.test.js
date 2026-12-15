@@ -25,10 +25,12 @@ import {
   normalizeProjectRecord,
   isProjectActive,
   toProjectSummary,
+  projectReferencesVoiceProfile,
   createSubtitleProjectSnapshot,
   createTtsProjectSnapshot,
 } from '../../src/domain/projects.js';
 import { ValidationError } from '../../src/domain/errors.js';
+import { resolveSubtitleVoiceId } from '../../src/domain/subtitleTts.js';
 
 test('domain projects: assertProjectId accepts UUID and rejects invalid', () => {
   const id = assertProjectId('11111111-1111-1111-1111-111111111111');
@@ -125,6 +127,7 @@ test('domain projects: createProjectSegment validates timings and freezes output
     end: 3.0,
     speaker: 'spk1',
     voiceId: 'voice-a',
+    voiceOverrideId: 'voice-b',
     takes: [{ takeId: 't1' }],
     pauseDuration: 0.5,
   });
@@ -134,6 +137,7 @@ test('domain projects: createProjectSegment validates timings and freezes output
   assert.equal(seg.end, 3.0);
   assert.equal(seg.speaker, 'spk1');
   assert.equal(seg.voiceId, 'voice-a');
+  assert.equal(seg.voiceOverrideId, 'voice-b');
   assert.equal(seg.takes.length, 1);
   assert.equal(seg.pauseDuration, 0.5);
   assert.ok(Object.isFrozen(seg));
@@ -203,6 +207,23 @@ test('domain projects: createProject validates versioned project schema and rule
     type: 'tts',
     schemaVersion: 999,
   }), ValidationError);
+});
+
+test('domain projects: explicit subtitle cue voice overrides survive project serialization and reopening', () => {
+  const project = createSubtitleProjectSnapshot({
+    id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb1',
+    title: 'Voice override recovery',
+    segments: [{ id: 'cue-1', text: 'សួស្តី', voiceId: 'voice-a', voiceOverrideId: 'voice-b' }],
+  });
+  const reopened = normalizeProjectRecord(JSON.parse(JSON.stringify(project)));
+  assert.equal(reopened.payload.segments[0].voiceOverrideId, 'voice-b');
+  const upgraded = upgradeProjectSchema(reopened);
+  assert.equal(upgraded.segments[0].voiceOverrideId, 'voice-b');
+  assert.equal(resolveSubtitleVoiceId(upgraded.segments[0], {
+    speakerVoiceMap: { 'speaker-a': 'voice-a' }, fallbackVoiceId: 'voice-default',
+  }), 'voice-b');
+  const explicitlyCleared = createProjectSegment({ id: 'cue-2', voiceId: 'voice-a', voiceOverrideId: null });
+  assert.equal(explicitlyCleared.voiceOverrideId, null);
 });
 
 test('domain projects: upgradeProjectSchema upgrades legacy records cleanly', () => {
@@ -301,13 +322,53 @@ test('domain projects: toProjectSummary strips payload', () => {
     title: 'Summary',
     createdAt: '2026-01-01T00:00:00.000Z',
     updatedAt: '2026-01-02T00:00:00.000Z',
+    deletedAt: null,
   });
+});
+
+test('domain projects: voice profile reference detection covers nested and cyclic snapshots', () => {
+  const project = {
+    payload: {
+      settings: { voiceId: 'char-pisey' },
+      subtitleOptions: { speakerVoiceMap: { speaker1: 'char-speaker-only' } },
+      segments: [{
+        voiceId: 'char-segment',
+        voiceOverrideId: 'char-explicit',
+        characterId: 'char-character',
+        takes: [{
+          voiceId: 'char-generated-take',
+          settings: { voiceId: 'char-generated-settings' },
+          metadata: { characterId: 'char-malis' },
+        }],
+      }],
+    },
+  };
+  project.payload.parent = project;
+  assert.equal(projectReferencesVoiceProfile(project, 'char-pisey'), true);
+  assert.equal(projectReferencesVoiceProfile(project, 'char-segment'), true);
+  assert.equal(projectReferencesVoiceProfile(project, 'char-explicit'), true);
+  assert.equal(projectReferencesVoiceProfile(project, 'char-character'), true);
+  assert.equal(projectReferencesVoiceProfile(project, 'char-speaker-only'), true);
+  assert.equal(projectReferencesVoiceProfile(project, 'char-generated-take'), true);
+  assert.equal(projectReferencesVoiceProfile(project, 'char-generated-settings'), true);
+  assert.equal(projectReferencesVoiceProfile(project, 'char-malis'), true);
+  assert.equal(projectReferencesVoiceProfile(project, 'char-missing'), false);
+  assert.equal(projectReferencesVoiceProfile(null, 'char-pisey'), false);
+  assert.equal(projectReferencesVoiceProfile(project, ''), false);
 });
 
 test('domain projects: createSubtitleProjectSnapshot stores metadata not blobs', () => {
   const snapshot = createSubtitleProjectSnapshot({
     id: 'dddddddd-dddd-dddd-dddd-dddddddddddd',
     title: 'Subtitle Project',
+    sourceAssetId: 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa',
+    sourceAsset: {
+      id: 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa',
+      fileName: 'video.mp4',
+      mimeType: 'video/mp4',
+      sizeBytes: 20,
+      kind: 'video',
+    },
     videoFileName: 'video.mp4',
     segments: [{ id: 's1', start: 0, end: 1, text: 'Hello' }],
     speakerNames: { spk1: 'Narrator' },
@@ -315,9 +376,13 @@ test('domain projects: createSubtitleProjectSnapshot stores metadata not blobs',
     detectedLanguage: 'en',
     translatedLanguage: 'km',
     hasTranslation: true,
+    sourceReviewRequired: true,
+    sourceMediaFingerprint: `sha256-chunks-v1:${'a'.repeat(64)}`,
   });
   assert.equal(snapshot.kind, 'subtitle');
   assert.equal(snapshot.title, 'Subtitle Project');
+  assert.equal(snapshot.sourceAssetId, 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa');
+  assert.equal(snapshot.sourceAsset.fileName, 'video.mp4');
   assert.equal(snapshot.payload.videoFileName, 'video.mp4');
   assert.equal(snapshot.payload.segments.length, 1);
   assert.equal(snapshot.payload.speakerNames.spk1, 'Narrator');
@@ -325,6 +390,8 @@ test('domain projects: createSubtitleProjectSnapshot stores metadata not blobs',
   assert.equal(snapshot.payload.detectedLanguage, 'en');
   assert.equal(snapshot.payload.translatedLanguage, 'km');
   assert.equal(snapshot.payload.hasTranslation, true);
+  assert.equal(snapshot.payload.sourceReviewRequired, true);
+  assert.equal(snapshot.payload.sourceMediaFingerprint, `sha256-chunks-v1:${'a'.repeat(64)}`);
   assert.ok(snapshot.createdAt);
   assert.ok(snapshot.updatedAt);
   assert.equal(snapshot.deletedAt, null);
@@ -335,11 +402,15 @@ test('domain projects: createSubtitleProjectSnapshot stores metadata not blobs',
   // Defaults
   const minimal = createSubtitleProjectSnapshot({ title: 'Minimal' });
   assert.equal(minimal.kind, 'subtitle');
+  assert.equal(minimal.sourceAssetId, null);
+  assert.equal(minimal.sourceAsset, null);
   assert.equal(minimal.payload.videoFileName, null);
   assert.deepEqual(minimal.payload.segments, []);
   assert.deepEqual(minimal.payload.speakerNames, {});
   assert.deepEqual(minimal.payload.subtitleOptions, {});
   assert.equal(minimal.payload.hasTranslation, false);
+  assert.equal(minimal.payload.sourceReviewRequired, false);
+  assert.equal(minimal.payload.sourceMediaFingerprint, null);
 });
 
 test('domain projects: createTtsProjectSnapshot stores script and voice options', () => {

@@ -4,13 +4,24 @@
 
 import { assembleAudioNarration } from './audioAssembly.js';
 import { validateAudioFile } from './audioValidation.js';
-import { SynthesisError, ValidationError } from './errors.js';
+import { SynthesisCancelledError, SynthesisError, ValidationError } from './errors.js';
 import { assertFeatureOfflineReady } from './offlineReadiness.js';
 import { assertPort } from './ports.js';
-import { validateGenerationInput } from './presets.js';
+import { MAX_SEED, validateGenerationInput } from './presets.js';
+import { projectReferencesVoiceProfile } from './projects.js';
 import { getSegmentActiveTake } from './projectSegments.js';
 import { hasPauseMarkers, segmentScriptWithPauses, stripPauseMarkers } from './scriptSegmentation.js';
 import { resolveEffectiveTerminology } from './terminology.js';
+import {
+  VOICE_CONSISTENCY_POLICY,
+  aggregateVoiceVerifications,
+  isCacheableVoiceVerification,
+  isValidCachedVoiceVerification,
+} from './voiceConsistency.js';
+import {
+  assertNotCancelled,
+  synthesizeCandidateWithVerification,
+} from './voiceVerificationOrchestrator.js';
 import { createSavedVoiceEntry } from './voiceLibrary.js';
 import { concatenateWavBlobsWithPauses, replaceChunkAndRestitch, tryReadWavDurationSeconds, trySmoothWavBlob } from './wavCodec.js';
 
@@ -76,16 +87,19 @@ async function synthesizeChunkWithRetry(params) {
 
 /**
  * Builds the chunk-specific payload preserving anchored 1-person voice timbre across chunks.
- * @param {{ payload: object, text: string, index: number, hasInitialAnchor: boolean, denoiseReference: boolean }} spec - Chunk spec.
+ * @param {{ payload: object, text: string, index: number, hasInitialAnchor: boolean, denoiseReference: boolean, sessionAnchorTranscript?: string }} spec - Chunk spec.
  * @returns {object} Gateway synthesize payload.
  */
-function buildChunkPayload({ payload, text, index, hasInitialAnchor, denoiseReference }) {
+function buildChunkPayload({ payload, text, index, hasInitialAnchor, denoiseReference, sessionAnchorTranscript = '' }) {
   const isFirst = index === 0;
+  const cleanSessionPrompt = String(sessionAnchorTranscript || '').trim();
+  const useSessionPrompt = !isFirst && !hasInitialAnchor && Boolean(cleanSessionPrompt);
   return {
     ...payload,
     text,
-    instruction: isFirst || hasInitialAnchor ? payload.instruction : '',
-    usePromptText: isFirst ? payload.usePromptText : Boolean(hasInitialAnchor && payload.usePromptText),
+    instruction: isFirst ? payload.instruction : (useSessionPrompt ? '' : payload.instruction),
+    usePromptText: isFirst ? payload.usePromptText : (useSessionPrompt || Boolean(hasInitialAnchor && payload.usePromptText)),
+    promptText: isFirst ? payload.promptText : (useSessionPrompt ? cleanSessionPrompt : payload.promptText),
     denoiseReference: isFirst || hasInitialAnchor ? denoiseReference : false,
   };
 }
@@ -111,18 +125,39 @@ async function ensureMultiChunkAnchor({ speechGateway, activeRef, index, totalCh
  * @returns {Promise<{ blob: Blob, seed: number|null, activeRef: object|null }>} Chunk output and anchor ref.
  */
 async function processSynthesisChunk(spec) {
-  const { speechGateway, payload, chunks, index, anchor, activeRef, wasCached, denoiseReference, signal, onProgress, onReferenceUploaded } = spec;
+  const { speechGateway, payload, chunks, index, anchor, activeRef, denoiseReference, signal, onProgress, onReferenceUploaded } = spec;
   onProgress?.({ completed: index, total: chunks.length });
-  const chunkPayload = buildChunkPayload({ payload, text: chunks[index], index, hasInitialAnchor: Boolean(anchor), denoiseReference });
-  const res = await synthesizeChunkWithRetry({
-    speechGateway, payload: chunkPayload, referenceFile: activeRef,
-    wasCached: index === 0 && wasCached, anchor, signal, onReferenceUploaded,
+  const chunkPayload = buildChunkPayload({
+    payload, text: chunks[index], index, hasInitialAnchor: Boolean(anchor), denoiseReference,
+    sessionAnchorTranscript: spec.sessionAnchorTranscript || chunks[0] || '',
+  });
+  const sessionAnchor = index > 0 && !anchor && spec.sessionAnchorBlob
+    ? { characterId: payload.characterId, blob: spec.sessionAnchorBlob, fileName: `anchor-${payload.characterId}.wav` }
+    : null;
+  const effectiveAnchor = anchor || sessionAnchor;
+  const res = await synthesizeCandidateWithVerification({
+    ...spec,
+    synthesizeAttempt: attemptSpec => synthesizeChunkWithRetry({ ...attemptSpec, speechGateway }),
+    payload: chunkPayload,
+    referenceFile: activeRef,
+    wasCached: Boolean(activeRef && effectiveAnchor?.blob),
+    anchor: effectiveAnchor,
+    referenceBlob: effectiveAnchor?.blob || null,
+    expectedText: chunks[index],
+    index,
+    total: chunks.length,
+    onReferenceUploaded,
   });
   const nextRef = await ensureMultiChunkAnchor({
     speechGateway, activeRef: res.referenceFile, index, totalChunks: chunks.length,
     characterId: payload.characterId, blob: res.blob, signal, onReferenceUploaded,
   });
-  return { blob: res.blob, seed: res.seed ?? payload.seed, activeRef: nextRef };
+  return {
+    blob: res.blob,
+    seed: res.seed ?? payload.seed,
+    activeRef: nextRef,
+    ...(res.voiceVerification ? { voiceVerification: res.voiceVerification } : {}),
+  };
 }
 
 /**
@@ -132,25 +167,47 @@ async function processSynthesisChunk(spec) {
  */
 async function runChunkedSynthesis(params) {
   let activeRef = params.initialRef;
+  let sessionAnchorBlob = params.anchor?.blob || null;
   let firstSeed = params.payload.seed;
   const blobs = [];
   const chunks = [];
+  const voiceVerifications = [];
   for (let i = 0; i < params.chunks.length; i++) {
-    const step = await processSynthesisChunk({ ...params, index: i, activeRef });
+    assertNotCancelled(params.signal, 'Speech generation cancelled.');
+    const step = await processSynthesisChunk({
+      ...params,
+      index: i,
+      activeRef,
+      sessionAnchorBlob: i === 0 ? null : sessionAnchorBlob,
+      sessionAnchorTranscript: params.chunks[0] || '',
+    });
     if (i === 0) firstSeed = step.seed;
     blobs.push(step.blob);
+    if (i === 0) sessionAnchorBlob = step.blob;
+    if (step.voiceVerification) voiceVerifications.push(step.voiceVerification);
     chunks.push({
       index: i,
       text: params.chunks[i],
       blob: step.blob,
       seed: step.seed,
+      ...(step.voiceVerification ? { voiceVerification: step.voiceVerification } : {}),
       durationSeconds: await readRecordingDurationSeconds(step.blob),
       pauseAfterMs: params.pausesAfterMs?.[i] ?? null,
     });
     activeRef = step.activeRef;
   }
+  assertNotCancelled(params.signal, 'Speech generation cancelled.');
+  params.onWorkflowStage?.('finish');
   const merged = await concatenateWavBlobsWithPauses(chunks.map(chunk => ({ blob: chunk.blob, pauseAfterMs: chunk.pauseAfterMs })), SINGLE_VOICE_PAUSE_MS);
-  return { blob: merged, seed: firstSeed, anchorBlob: blobs[0], anchorTranscript: params.chunks[0], uploadedFileData: activeRef, chunks };
+  return {
+    blob: merged,
+    seed: firstSeed,
+    anchorBlob: blobs[0],
+    anchorTranscript: params.chunks[0],
+    uploadedFileData: activeRef,
+    chunks,
+    ...(voiceVerifications.length ? { voiceVerification: aggregateVoiceVerifications(voiceVerifications) } : {}),
+  };
 }
 
 /**
@@ -172,6 +229,7 @@ function buildCachedSynthesisResult({ hit, payload, character, chunks, cachedUpl
       anchorBlob: hit.blob,
       anchorTranscript: chunks[0],
       uploadedFileData: cachedUpload || null,
+      ...(hit.voiceVerification ? { voiceVerification: hit.voiceVerification } : {}),
       fromCache: true,
       mastered: Boolean(masterAudio),
       chunks: [],
@@ -264,14 +322,16 @@ async function resolveSpeechStageRules({ glossaryRepository, terminologyReposito
 
 /**
  * Executes single-character synthesis validation, cache lookup, chunking, mastering, and voice anchoring.
- * @param {{ speechGateway: import('./ports.js').SpeechGatewayPort, audioMaster?: object|null, synthesisCache?: object|null, glossaryRepository?: object|null, terminologyRepository?: object|null, seedGenerator?: () => number }} deps - Use-case ports.
+ * @param {{ speechGateway: import('./ports.js').SpeechGatewayPort, audioMaster?: object|null, synthesisCache?: object|null, glossaryRepository?: object|null, terminologyRepository?: object|null, voiceVerifier?: object|null, logger?: object, seedGenerator?: () => number }} deps - Use-case ports.
  * @param {object} params - Synthesis command parameters.
  * @returns {Promise<object>} Recording metadata and uploaded FileData cache.
  */
-async function executeSpeechSynthesis({ speechGateway, audioMaster = null, synthesisCache = null, glossaryRepository = null, terminologyRepository = null, seedGenerator }, params) {
-  const { script, character, anchor = null, cachedUpload = null, guidance, steps, seed, autoFormatKhmer = false, styleMode, customStyle = '', denoiseReference = false, masterAudio = true, sourceLanguage = '', signal, onProgress, onReferenceUploaded, models, isOnline } = params || {};
+async function executeSpeechSynthesis({ speechGateway, audioMaster = null, synthesisCache = null, glossaryRepository = null, terminologyRepository = null, voiceVerifier = null, seedGenerator, logger = null }, params) {
+  const { script, character, anchor = null, cachedUpload = null, guidance, steps, seed, autoFormatKhmer = false, styleMode, customStyle = '', denoiseReference = false, masterAudio = true, sourceLanguage = '', signal, onProgress, onWorkflowStage, onReferenceUploaded, verifyVoiceConsistency, maxConsistencyAttempts, models, isOnline } = params || {};
+  assertNotCancelled(signal, 'Speech generation cancelled.');
   assertOfflineReadyIfSpecified('tts', models, isOnline);
   const { rules, effectiveTerms } = await resolveSpeechStageRules({ glossaryRepository, terminologyRepository }, params);
+  assertNotCancelled(signal, 'Speech generation cancelled.');
   const payload = validateGenerationInput(
     { script, character, hasLockedAudio: Boolean(anchor?.blob || cachedUpload), exactClone: Boolean(anchor?.exactClone), promptText: anchor?.promptText || '', guidance, steps, seed, autoFormatKhmer, styleMode, customStyle, pronunciationRules: rules, terminology: effectiveTerms, sourceLanguage },
     seedGenerator
@@ -280,13 +340,41 @@ async function executeSpeechSynthesis({ speechGateway, audioMaster = null, synth
   const segments = segmentScriptWithPauses(payload.text);
   const chunks = segments.map(segment => segment.text);
   const pausesAfterMs = segments.map(segment => segment.pauseAfterMs);
-  const cacheSpec = { ...payload, characterId: character.id, anchor, denoiseReference: Boolean(denoiseReference), masterAudio: Boolean(masterAudio) };
+  const requireVerifiedCache = Boolean(anchor?.blob) && verifyVoiceConsistency !== false && Boolean(voiceVerifier?.verifyVoice);
+  const cacheSpec = {
+    ...payload,
+    characterId: character.id,
+    anchor,
+    denoiseReference: Boolean(denoiseReference),
+    masterAudio: Boolean(masterAudio),
+    verifyVoiceConsistency: requireVerifiedCache,
+    verificationPolicyVersion: requireVerifiedCache ? VOICE_CONSISTENCY_POLICY.version : null,
+  };
+  onWorkflowStage?.('cache');
   const { cacheKey, hit } = await tryLookupSynthesisCache({ synthesisCache, cacheSpec, signal });
-  if (hit) return attachRecordingMetrics(buildCachedSynthesisResult({ hit, payload, character, chunks, cachedUpload, masterAudio }), startedAt);
+  assertNotCancelled(signal, 'Speech generation cancelled.');
+  if (hit && isValidCachedVoiceVerification(hit.voiceVerification, { requireVerified: requireVerifiedCache })) {
+    return attachRecordingMetrics(buildCachedSynthesisResult({ hit, payload, character, chunks, cachedUpload, masterAudio }), startedAt);
+  }
+  if (anchor && (anchor.blob || cachedUpload)) onWorkflowStage?.('reference');
   const { fileData: initialRef, wasCached } = await resolveInitialReference({ speechGateway, anchor, cachedUpload, signal, onReferenceUploaded });
-  const combined = await runChunkedSynthesis({ speechGateway, payload: { ...payload, characterId: character.id }, chunks, pausesAfterMs, anchor, initialRef, wasCached, denoiseReference: Boolean(denoiseReference), signal, onProgress, onReferenceUploaded });
+  assertNotCancelled(signal, 'Speech generation cancelled.');
+  onWorkflowStage?.('generate');
+  const combined = await runChunkedSynthesis({
+    speechGateway, voiceVerifier, logger, payload: { ...payload, characterId: character.id }, chunks, pausesAfterMs,
+    anchor, initialRef, wasCached, denoiseReference: Boolean(denoiseReference), verifyVoiceConsistency,
+    maxConsistencyAttempts, signal, onProgress, onWorkflowStage, onReferenceUploaded,
+  });
+  assertNotCancelled(signal, 'Speech generation cancelled.');
   const polished = await applySynthesisMastering({ blob: combined.blob, anchorBlob: combined.anchorBlob, masterAudio: Boolean(masterAudio), audioMaster, signal });
-  if (synthesisCache && cacheKey) await synthesisCache.putCachedAudio(cacheKey, polished.blob, { characterId: character.id, seed: combined.seed });
+  assertNotCancelled(signal, 'Speech generation cancelled.');
+  if (synthesisCache && cacheKey && isCacheableVoiceVerification(combined.voiceVerification, { requireVerified: requireVerifiedCache })) {
+    await synthesisCache.putCachedAudio(cacheKey, polished.blob, {
+      characterId: character.id,
+      seed: combined.seed,
+      ...(combined.voiceVerification ? { voiceVerification: combined.voiceVerification } : {}),
+    });
+  }
   const transcript = hasPauseMarkers(payload.text) ? stripPauseMarkers(payload.text) : payload.text;
   return attachRecordingMetrics({
     recording: { id: `take-${Date.now()}-${combined.seed ?? 'rand'}`, characterId: character.id, characterName: character.name, transcript, ...combined, ...polished, fromCache: false },
@@ -324,8 +412,9 @@ async function resolveChunkReference({ speechGateway, recording, anchor, cachedU
  * @param {object} params - `{ recording, index, text, character, anchor, cachedUpload, options, signal }`.
  * @returns {Promise<object>} Updated recording and uploaded FileData cache.
  */
-async function regenerateSpeechChunk({ speechGateway, audioMaster = null, seedGenerator }, params) {
+async function regenerateSpeechChunk({ speechGateway, audioMaster = null, voiceVerifier = null, seedGenerator, logger = null }, params) {
   const { recording, index, text, character, anchor = null, cachedUpload = null, options = {}, signal, onReferenceUploaded, models, isOnline } = params || {};
+  assertNotCancelled(signal, 'Speech generation cancelled.');
   assertOfflineReadyIfSpecified('tts', models, isOnline);
   if (!Array.isArray(recording?.chunks) || recording.chunks.length === 0) {
     throw new ValidationError('Generate a segmented script before regenerating a segment.', 'script', 'MISSING_CHUNKS');
@@ -333,12 +422,19 @@ async function regenerateSpeechChunk({ speechGateway, audioMaster = null, seedGe
   if (!Number.isInteger(index) || index < 0 || index >= recording.chunks.length) {
     throw new ValidationError('Choose a valid generated segment to replace.', 'script', 'INVALID_CHUNK_INDEX');
   }
+  const synthesisAnchor = anchor || (recording?.anchorBlob ? {
+    characterId: character.id,
+    blob: recording.anchorBlob,
+    promptText: String(recording.anchorTranscript || '').trim(),
+    exactClone: Boolean(String(recording.anchorTranscript || '').trim()),
+    seed: recording.seed ?? null,
+  } : null);
   const payload = validateGenerationInput({
     script: text,
     character,
-    hasLockedAudio: Boolean(anchor?.blob || cachedUpload),
-    exactClone: Boolean(anchor?.exactClone),
-    promptText: anchor?.promptText || '',
+    hasLockedAudio: Boolean(synthesisAnchor?.blob || cachedUpload),
+    exactClone: Boolean(synthesisAnchor?.exactClone),
+    promptText: synthesisAnchor?.promptText || '',
     guidance: options.guidance,
     steps: options.steps,
     seed: options.seed,
@@ -354,15 +450,24 @@ async function regenerateSpeechChunk({ speechGateway, audioMaster = null, seedGe
     payload: { ...payload, characterId: character.id },
     text: spokenText,
     index,
-    hasInitialAnchor: Boolean(anchor),
+    hasInitialAnchor: Boolean(synthesisAnchor),
     denoiseReference: Boolean(options.denoiseReference),
+    sessionAnchorTranscript: recording.anchorTranscript || '',
   });
-  const regenerated = await synthesizeChunkWithRetry({
-    speechGateway,
+  const regenerated = await synthesizeCandidateWithVerification({
+    synthesizeAttempt: attemptSpec => synthesizeChunkWithRetry({ ...attemptSpec, speechGateway }),
+    voiceVerifier, logger,
     payload: chunkPayload,
     referenceFile: reference.fileData,
-    wasCached: reference.wasCached,
+    wasCached: Boolean(reference.fileData && reference.retryAnchor?.blob),
     anchor: reference.retryAnchor,
+    referenceBlob: reference.retryAnchor?.blob || null,
+    expectedText: spokenText,
+    verifyVoiceConsistency: options.verifyVoiceConsistency,
+    maxConsistencyAttempts: options.maxConsistencyAttempts,
+    onProgress: params.onProgress,
+    index,
+    total: recording.chunks.length,
     signal,
   });
   const nextChunk = {
@@ -371,6 +476,7 @@ async function regenerateSpeechChunk({ speechGateway, audioMaster = null, seedGe
     blob: regenerated.blob,
     seed: regenerated.seed ?? payload.seed,
     durationSeconds: await readRecordingDurationSeconds(regenerated.blob),
+    ...(regenerated.voiceVerification ? { voiceVerification: regenerated.voiceVerification } : {}),
   };
   const restitched = await replaceChunkAndRestitch({
     chunks: recording.chunks,
@@ -384,6 +490,7 @@ async function regenerateSpeechChunk({ speechGateway, audioMaster = null, seedGe
     audioMaster,
     signal,
   });
+  const voiceVerification = restitchedVoiceVerification(restitched.chunks);
   return attachRecordingMetrics({
     recording: {
       ...recording,
@@ -391,10 +498,16 @@ async function regenerateSpeechChunk({ speechGateway, audioMaster = null, seedGe
       mastered: polished.mastered,
       chunks: restitched.chunks,
       transcript: restitched.chunks.map(chunk => chunk.text).join(' '),
+      ...(voiceVerification ? { voiceVerification } : {}),
       fromCache: false,
     },
     uploadedFileData: regenerated.referenceFile || cachedUpload || recording.uploadedFileData || null,
   }, startedAt);
+}
+
+function restitchedVoiceVerification(chunks) {
+  const verified = (chunks || []).map(chunk => chunk?.voiceVerification).filter(Boolean);
+  return verified.length ? aggregateVoiceVerifications(verified) : null;
 }
 
 /**
@@ -468,6 +581,7 @@ function buildMultiSpeakerChunk({ segment, index, result, duration, pauseAfterMs
     speakerName: segment.speakerName || character.name,
     anchorBlob: result.recording.anchorBlob,
     anchorTranscript: result.recording.anchorTranscript,
+    ...(result.recording.voiceVerification ? { voiceVerification: result.recording.voiceVerification } : {}),
     uploadedFileData: result.uploadedFileData || null,
   };
 }
@@ -500,6 +614,9 @@ function buildMultiSpeakerRecording({ combinedBlob, duration, chunks, mastered }
     duration,
     audioDurationSeconds: duration,
     chunks,
+    ...(chunks.some(chunk => chunk.voiceVerification)
+      ? { voiceVerification: aggregateVoiceVerifications(chunks.map(chunk => chunk.voiceVerification).filter(Boolean)) }
+      : {}),
     fromCache: chunks.every(c => c.fromCache),
     mastered,
     isMultiSpeaker: isMulti,
@@ -511,6 +628,7 @@ async function synthesizeMultiSpeakerSegments(deps, params) {
   const chunks = [];
   const segmentResults = [];
   for (let i = 0; i < segments.length; i += 1) {
+    assertNotCancelled(signal, 'Speech generation cancelled.');
     const seg = segments[i];
     const speaker = resolveSegmentSpeakerContext({ segment: seg, characters, defaultCharacter, anchors, cachedUploads });
     onProgress?.({ stage: 'synthesizing_segment', completed: i, total: segments.length, characterName: speaker.character.name });
@@ -543,7 +661,8 @@ async function masterMultiSpeakerTrack(blob, audioMaster, options, signal) {
  * @returns {Promise<object>} Combined recording and per-segment results.
  */
 export async function executeMultiSpeakerSynthesis(deps, params) {
-  const { segments, characters = [], defaultCharacter, anchors = {}, cachedUploads = {}, options = {}, pronunciationRules, terminology, projectTerminology, sourceLanguage, signal, onProgress, onReferenceUploaded, models, isOnline } = params || {};
+  const { segments, characters = [], defaultCharacter, anchors = {}, cachedUploads = {}, options = {}, pronunciationRules, terminology, projectTerminology, sourceLanguage, signal, onProgress, onWorkflowStage, onReferenceUploaded, models, isOnline } = params || {};
+  assertNotCancelled(signal, 'Speech generation cancelled.');
   const activeSegments = validateMultiSpeakerSegments(segments);
   const resolvedOptions = {
     ...options,
@@ -553,9 +672,11 @@ export async function executeMultiSpeakerSynthesis(deps, params) {
     ...(sourceLanguage !== undefined ? { sourceLanguage } : {}),
   };
   const defaultPauseMs = typeof resolvedOptions.defaultPauseSeconds === 'number' ? Math.round(resolvedOptions.defaultPauseSeconds * 1000) : SINGLE_VOICE_PAUSE_MS;
+  onWorkflowStage?.('generate');
   const { chunks, segmentResults } = await synthesizeMultiSpeakerSegments(deps, {
     segments: activeSegments, characters, defaultCharacter, anchors, cachedUploads, options: resolvedOptions, signal, onProgress, onReferenceUploaded, models, isOnline, defaultPauseMs,
   });
+  onWorkflowStage?.('finish');
   const stitchedBlob = await concatenateWavBlobsWithPauses(chunks, defaultPauseMs);
   const { blob: combinedBlob, mastered } = await masterMultiSpeakerTrack(stitchedBlob, deps.audioMaster, options, signal);
   const totalDuration = await readRecordingDurationSeconds(combinedBlob);
@@ -565,7 +686,7 @@ export async function executeMultiSpeakerSynthesis(deps, params) {
 
 /**
  * Creates the single-character speech synthesis use case.
- * Inputs: `{ speechGateway, audioMaster, synthesisCache, seedGenerator }`.
+ * Inputs: `{ speechGateway, audioMaster, synthesisCache, voiceVerifier, seedGenerator }`.
  * Outputs: `{ execute(command), regenerateChunk(command), synthesizeSegment(command), restitchSegments(command) }` use-case object.
  * Side effects: delegates synthesis, mastering, and caching exclusively to injected ports.
  * Failure modes: throws ValidationError, SynthesisCancelledError, or SynthesisError.
@@ -575,15 +696,16 @@ export async function executeMultiSpeakerSynthesis(deps, params) {
  * @param {{ speechGateway: import('./ports.js').SpeechGatewayPort, audioMaster?: object|null, synthesisCache?: object|null, glossaryRepository?: import('./ports.js').GlossaryRepositoryPort|null, terminologyRepository?: import('./ports.js').TerminologyRepositoryPort|null, seedGenerator?: () => number }} deps - Injected ports.
  * @returns {{ execute: (params: object) => Promise<object>, regenerateChunk: (params: object) => Promise<object>, synthesizeSegment: (params: object) => Promise<object>, synthesizeMultiSpeaker: (params: object) => Promise<object>, restitchSegments: (params: object) => Promise<object> }} Synthesis use case.
  */
-export function createSynthesizeSpeechUseCase({ speechGateway, audioMaster = null, synthesisCache = null, glossaryRepository = null, terminologyRepository = null, seedGenerator }) {
+export function createSynthesizeSpeechUseCase({ speechGateway, audioMaster = null, synthesisCache = null, glossaryRepository = null, terminologyRepository = null, voiceVerifier = null, seedGenerator, logger = null }) {
   assertPort(speechGateway, 'speechGateway', ['uploadReferenceAudio', 'synthesize']);
+  if (voiceVerifier) assertPort(voiceVerifier, 'voiceVerifier', ['verifyVoice']);
   if (glossaryRepository) assertPort(glossaryRepository, 'glossaryRepository', ['loadRules']);
   if (terminologyRepository) assertPort(terminologyRepository, 'terminologyRepository', ['loadTerms']);
   return {
-    execute: params => executeSpeechSynthesis({ speechGateway, audioMaster, synthesisCache, glossaryRepository, terminologyRepository, seedGenerator }, params),
-    regenerateChunk: params => regenerateSpeechChunk({ speechGateway, audioMaster, seedGenerator }, params),
-    synthesizeSegment: params => executeSegmentSpeechSynthesis({ speechGateway, audioMaster, synthesisCache, glossaryRepository, terminologyRepository, seedGenerator }, params),
-    synthesizeMultiSpeaker: params => executeMultiSpeakerSynthesis({ speechGateway, audioMaster, synthesisCache, glossaryRepository, terminologyRepository, seedGenerator }, params),
+    execute: params => executeSpeechSynthesis({ speechGateway, audioMaster, synthesisCache, glossaryRepository, terminologyRepository, voiceVerifier, seedGenerator, logger }, params),
+    regenerateChunk: params => regenerateSpeechChunk({ speechGateway, audioMaster, voiceVerifier, seedGenerator, logger }, params),
+    synthesizeSegment: params => executeSegmentSpeechSynthesis({ speechGateway, audioMaster, synthesisCache, glossaryRepository, terminologyRepository, voiceVerifier, seedGenerator, logger }, params),
+    synthesizeMultiSpeaker: params => executeMultiSpeakerSynthesis({ speechGateway, audioMaster, synthesisCache, glossaryRepository, terminologyRepository, voiceVerifier, seedGenerator, logger }, params),
     restitchSegments: params => executeRestitchSegments({ audioMaster }, params),
     assembleAudioNarration: params => executeRestitchSegments({ audioMaster }, params),
     assembleNarration: params => executeRestitchSegments({ audioMaster }, params),
@@ -682,6 +804,74 @@ export function createVoiceLibraryUseCases({ voiceRepository, remoteRepository =
 }
 
 /**
+ * Creates a fail-closed lookup for saved and recoverable project references to a voice profile.
+ * Inputs: `{ projectRepository, listRecoverableDrafts }`.
+ * Outputs: `{ execute(voiceId) }`, returning the first referencing project or `null`.
+ * Side effects: loads a strict complete inventory of saved, soft-deleted, and local-only projects.
+ * Failure modes: propagates storage or inventory errors so callers preserve the profile rather
+ * than risk orphaning a project reference.
+ * @param {{ projectRepository: import('./ports.js').ProjectRepositoryPort, listRecoverableDrafts?: Function }} deps - Dependencies.
+ * @returns {{ execute: (voiceId: string) => Promise<object|null> }} Reference lookup use case.
+ */
+export function createVoiceProjectReferenceUseCase({ projectRepository, listRecoverableDrafts = async () => [] }) {
+  assertPort(projectRepository, 'projectRepository', ['loadProjectReferenceInventory']);
+  if (typeof listRecoverableDrafts !== 'function') {
+    throw new TypeError('listRecoverableDrafts must be a function.');
+  }
+  return {
+    async execute(voiceId) {
+      if (typeof voiceId !== 'string' || !voiceId.trim()) return null;
+      const drafts = await listRecoverableDrafts();
+      if (!Array.isArray(drafts)) {
+        throw new Error('Project recovery storage returned an incomplete draft list.');
+      }
+      for (const draft of drafts) {
+        if (!draft?.snapshot || typeof draft.snapshot !== 'object' || Array.isArray(draft.snapshot)) {
+          throw new Error('Project recovery storage returned an invalid draft snapshot.');
+        }
+        if (projectReferencesVoiceProfile(draft.snapshot, voiceId)) {
+          return {
+            id: draft.projectId || '',
+            title: draft.snapshot.title || draft.snapshot.name || 'Recoverable draft',
+            recoverableDraft: true,
+          };
+        }
+      }
+      const projects = await projectRepository.loadProjectReferenceInventory();
+      if (!Array.isArray(projects)) {
+        throw new Error('Project storage returned an incomplete project inventory.');
+      }
+      const seenProjectIds = new Set();
+      for (const project of projects) {
+        if (!project || typeof project !== 'object' || Array.isArray(project)
+          || typeof project.id !== 'string' || !project.id.trim()
+          || seenProjectIds.has(project.id)) {
+          throw new Error('Project storage returned an invalid or duplicate project snapshot.');
+        }
+        seenProjectIds.add(project.id);
+        const hasSnapshotContent = (
+          (project.payload && typeof project.payload === 'object' && !Array.isArray(project.payload))
+          || (project.settings && typeof project.settings === 'object' && !Array.isArray(project.settings))
+          || Array.isArray(project.segments)
+        );
+        if (!hasSnapshotContent) {
+          throw new Error('Project storage returned an incomplete project snapshot.');
+        }
+        if (projectReferencesVoiceProfile(project, voiceId)) {
+          return {
+            id: project.id,
+            title: project.title || project.name || 'Untitled project',
+            deletedAt: project.deletedAt || null,
+            ...(project.localOnly === true ? { localOnly: true } : {}),
+          };
+        }
+      }
+      return null;
+    },
+  };
+}
+
+/**
  * Normalizes a character identifier string for anchor storage lookups.
  * @param {unknown} characterId - Candidate character identifier.
  * @returns {string} Trimmed character identifier or empty string.
@@ -695,7 +885,15 @@ function normalizeCharacterId(characterId) {
  * @param {object} params - Raw pin params.
  * @returns {object} Validated anchor record.
  */
-function buildAnchorRecord({ characterId, label, blob, fileName, source = 'generated', promptText = '', exactClone = false, takeId = null }) {
+function normalizeAnchorSeed(value) {
+  if (value === null || value === undefined || value === '') return null;
+  const clean = typeof value === 'string' ? value.trim() : value;
+  if (clean === '') return null;
+  const seed = typeof clean === 'string' ? Number(clean) : clean;
+  return Number.isInteger(seed) && seed >= 0 && seed <= MAX_SEED ? seed : null;
+}
+
+function buildAnchorRecord({ characterId, label, blob, fileName, source = 'generated', promptText = '', exactClone = false, takeId = null, seed = null }) {
   const id = normalizeCharacterId(characterId);
   if (!id) throw new ValidationError('Select a character before locking voice audio.', 'characterId', 'MISSING_CHARACTER_ID');
   if (!(blob instanceof Blob) || blob.size === 0) {
@@ -705,7 +903,7 @@ function buildAnchorRecord({ characterId, label, blob, fileName, source = 'gener
   return {
     characterId: id, label: String(label || id), blob, source, takeId,
     fileName: safeName, mimeType: blob.type || 'audio/wav',
-    promptText: String(promptText || ''), exactClone: Boolean(exactClone), updatedAt: Date.now(),
+    promptText: String(promptText || ''), exactClone: Boolean(exactClone), seed: normalizeAnchorSeed(seed), updatedAt: Date.now(),
   };
 }
 
@@ -720,6 +918,7 @@ function applyAnchorPatch(existing, patch) {
     ...existing,
     ...(patch?.promptText !== undefined ? { promptText: String(patch.promptText) } : {}),
     ...(patch?.exactClone !== undefined ? { exactClone: Boolean(patch.exactClone) } : {}),
+    ...(patch?.seed !== undefined ? { seed: normalizeAnchorSeed(patch.seed) } : {}),
     updatedAt: Date.now(),
   };
 }

@@ -8,7 +8,7 @@ test('mediaSubtitleGateway checks health, transcribes video, translates, and bur
   const gateway = createMediaSubtitleGateway({
     fetchImpl: async (url, init) => {
       calls.push({ url, init });
-      if (url === '/media_api/health') return new Response(JSON.stringify({ burnInSupported: true, diarizationReady: true, models: { whisper: true, khmerAsr: false, translator: true, diarization: false } }), { status: 200 });
+      if (url === '/media_api/health') return new Response(JSON.stringify({ burnInSupported: true, diarizationReady: true, vocalSeparatorReady: true, models: { whisper: true, khmerAsr: false, translator: true, diarization: false } }), { status: 200 });
       if (url === '/media_api/transcribe') return new Response(JSON.stringify({ jobId: 'abcd1234ef567890', language: 'en', segments: [] }), { status: 200 });
       if (url === '/media_api/translate') return new Response(JSON.stringify({ segments: [{ text: 'Hi', translatedText: 'សួស្តី' }] }), { status: 200 });
       if (url === '/media_api/burn') return new Response(new Blob(['MP4']), { status: 200, headers: { 'content-type': 'video/mp4' } });
@@ -24,6 +24,7 @@ test('mediaSubtitleGateway checks health, transcribes video, translates, and bur
     online: true,
     burnInSupported: true,
     diarizationReady: true,
+    vocalSeparatorReady: true,
     models: { whisper: true, khmerAsr: false, translator: true, diarization: false },
   });
 
@@ -31,11 +32,13 @@ test('mediaSubtitleGateway checks health, transcribes video, translates, and bur
   assert.equal(tr.jobId, 'abcd1234ef567890');
   assert.equal(calls[1].init.body.get('translate_to'), 'km');
   assert.equal(calls[1].init.body.get('double_check'), 'false');
+  assert.equal(calls[1].init.body.get('separate_vocals'), 'false');
 
-  await gateway.transcribeVideo({ file: new Blob(['vid'], { type: 'video/mp4' }), language: 'km', numSpeakers: 1, translateTo: 'jpn_Jpan', doubleCheck: true });
+  await gateway.transcribeVideo({ file: new Blob(['vid'], { type: 'video/mp4' }), language: 'km', numSpeakers: 1, translateTo: 'jpn_Jpan', doubleCheck: true, separateVocals: true });
   assert.equal(calls[2].init.body.get('language'), 'km');
   assert.equal(calls[2].init.body.get('translate_to'), 'jpn_Jpan');
   assert.equal(calls[2].init.body.get('double_check'), 'true');
+  assert.equal(calls[2].init.body.get('separate_vocals'), 'true');
 
   const translated = await gateway.translateSegments({ segments: [{ text: 'Hi' }], sourceLanguage: 'en', targetLanguage: 'km' });
   assert.equal(translated.segments[0].translatedText, 'សួស្តី');
@@ -61,6 +64,7 @@ test('mediaSubtitleGateway defaults model readiness to cached when legacy health
     online: true,
     burnInSupported: true,
     diarizationReady: false,
+    vocalSeparatorReady: false,
     models: { whisper: true, khmerAsr: true, translator: true, diarization: true },
   });
 });
@@ -96,6 +100,48 @@ test('mediaSubtitleGateway surfaces HTTP error details and cancellation cleanly'
   }
 });
 
+test('mediaSubtitleGateway verifies voice identity with multipart files and preserves errors and cancellation', async () => {
+  const calls = [];
+  const result = {
+    verdict: 'pass', speakerSimilarity: 0.9, speakerVerdict: 'pass',
+    audioHealth: {}, speechCheck: null, combinedScore: 0.91, reasons: [], model: 'CAM++',
+  };
+  const gateway = createMediaSubtitleGateway({
+    fetchImpl: async (url, init) => {
+      calls.push({ url, init });
+      return new Response(JSON.stringify(result), { status: 200 });
+    },
+  });
+  const response = await gateway.verifyVoice({
+    referenceBlob: new Blob(['reference'], { type: 'audio/wav' }),
+    candidateBlob: new Blob(['candidate'], { type: 'audio/wav' }),
+    expectedText: 'សួស្តី', language: 'km', checkWords: false,
+  });
+  assert.deepEqual(response, result);
+  assert.equal(calls[0].url, '/media_api/verify-voice');
+  assert.equal(calls[0].init.method, 'POST');
+  assert.equal(calls[0].init.body.get('reference_file').name, 'voice-reference.wav');
+  assert.equal(calls[0].init.body.get('candidate_file').name, 'voice-candidate.wav');
+  assert.equal(calls[0].init.body.get('expected_text'), 'សួស្តី');
+  assert.equal(calls[0].init.body.get('language'), 'km');
+  assert.equal(calls[0].init.body.get('check_words'), 'false');
+
+  const errorGateway = createMediaSubtitleGateway({
+    fetchImpl: async () => new Response(JSON.stringify({ detail: 'CAM++ model unavailable.' }), { status: 503 }),
+  });
+  await assert.rejects(
+    () => errorGateway.verifyVoice({ referenceBlob: new Blob(['r']), candidateBlob: new Blob(['c']) }),
+    error => error instanceof SynthesisError && /CAM\+\+ model unavailable/.test(error.message)
+  );
+  const abortGateway = createMediaSubtitleGateway({
+    fetchImpl: async () => { throw new DOMException('Aborted', 'AbortError'); },
+  });
+  await assert.rejects(
+    () => abortGateway.verifyVoice({ referenceBlob: new Blob(['r']), candidateBlob: new Blob(['c']) }),
+    SynthesisCancelledError
+  );
+});
+
 test('mediaSubtitleGateway exportDubbedVideo uploads multipart metadata + WAV clips and handles errors/cancellation', async () => {
   const calls = [];
   const gateway = createMediaSubtitleGateway({
@@ -126,6 +172,7 @@ test('mediaSubtitleGateway exportDubbedVideo uploads multipart metadata + WAV cl
   const form = calls[0].init.body;
   assert.equal(form.get('jobId'), 'abcd1234ef567890');
   assert.equal(form.get('originalAudioMode'), 'mute');
+  assert.equal(form.get('originalAudioSource'), 'full');
   assert.deepEqual(JSON.parse(form.get('metadata')), [
     { segmentId: 'seg-1', start: 0.2, end: 1.5, fileIndex: 0 },
     { segmentId: 'seg-2', start: 2.0, end: 3.4, fileIndex: 1 },
@@ -140,6 +187,14 @@ test('mediaSubtitleGateway exportDubbedVideo uploads multipart metadata + WAV cl
   assert.deepEqual(JSON.parse(calls[1].init.body.get('metadata')), [
     { segmentId: 'seg-1', start: 0.2, end: 1.0, fileIndex: 0, allowOverflow: true },
   ]);
+
+  await gateway.exportDubbedVideo({
+    jobId: 'abcd1234ef567890',
+    originalAudioMode: 'duck',
+    originalAudioSource: 'bgm_stem',
+    clips: [{ segmentId: 'seg-1', start: 0.2, end: 1.0, blob: wav1 }],
+  });
+  assert.equal(calls[2].init.body.get('originalAudioSource'), 'bgm_stem');
 
   const errGw = createMediaSubtitleGateway({
     fetchImpl: async () => new Response(JSON.stringify({ detail: 'Dubbed MP4 export is only supported for video files.' }), { status: 400 }),
@@ -158,13 +213,13 @@ test('mediaSubtitleGateway exportDubbedVideo uploads multipart metadata + WAV cl
   );
 });
 
-test('both Vite dev proxy and Nginx allowlist expose /media_api/dub while blocking unknown paths', async () => {
+test('both Vite dev proxy and Nginx allowlist expose media verification while blocking unknown paths', async () => {
   const { readFile } = await import('node:fs/promises');
   const viteSource = await readFile(new URL('../../vite.config.js', import.meta.url), 'utf8');
   const viteLiteral = /const ALLOWED_MEDIA_PATH = (\/.+\/);/.exec(viteSource)?.[1];
   assert.ok(viteLiteral, 'ALLOWED_MEDIA_PATH not found in vite.config.js');
   const vitePattern = new RegExp(viteLiteral.slice(1, -1));
-  for (const path of ['/media_api/health', '/media_api/transcribe', '/media_api/translate', '/media_api/burn', '/media_api/verify-speech', '/media_api/dub']) {
+  for (const path of ['/media_api/health', '/media_api/transcribe', '/media_api/translate', '/media_api/burn', '/media_api/verify-speech', '/media_api/verify-voice', '/media_api/dub']) {
     assert.equal(vitePattern.test(path), true, `vite should allow ${path}`);
   }
   assert.equal(vitePattern.test('/media_api/admin'), false);
@@ -173,7 +228,7 @@ test('both Vite dev proxy and Nginx allowlist expose /media_api/dub while blocki
   const nginxMatch = /location ~ "(\^\/media_api\/[^"]+)"/.exec(nginxSource)?.[1];
   assert.ok(nginxMatch, 'media_api location regex not found in nginx.conf');
   const nginxPattern = new RegExp(nginxMatch);
-  for (const path of ['/media_api/health', '/media_api/transcribe', '/media_api/translate', '/media_api/burn', '/media_api/verify-speech', '/media_api/dub']) {
+  for (const path of ['/media_api/health', '/media_api/transcribe', '/media_api/translate', '/media_api/burn', '/media_api/verify-speech', '/media_api/verify-voice', '/media_api/dub']) {
     assert.equal(nginxPattern.test(path), true, `nginx should allow ${path}`);
   }
   assert.equal(nginxPattern.test('/media_api/admin'), false);

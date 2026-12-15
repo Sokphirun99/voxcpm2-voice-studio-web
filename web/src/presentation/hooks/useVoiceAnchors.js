@@ -4,6 +4,15 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useStudioServices } from '../StudioContext.jsx';
+import { MAX_SEED } from '../../domain/presets.js';
+
+function normalizeAnchorSeed(value) {
+  if (value === null || value === undefined || value === '') return null;
+  const clean = typeof value === 'string' ? value.trim() : value;
+  if (clean === '') return null;
+  const seed = typeof clean === 'string' ? Number(clean) : clean;
+  return Number.isInteger(seed) && seed >= 0 && seed <= MAX_SEED ? seed : null;
+}
 
 /**
  * Merges asynchronously loaded anchors with any local character mutations applied before load finished.
@@ -32,6 +41,7 @@ function mergeAnchorPatch(anchor, patch) {
     ...anchor,
     ...(patch?.promptText !== undefined ? { promptText: String(patch.promptText) } : {}),
     ...(patch?.exactClone !== undefined ? { exactClone: Boolean(patch.exactClone) } : {}),
+    ...(patch?.seed !== undefined ? { seed: normalizeAnchorSeed(patch.seed) } : {}),
   };
 }
 

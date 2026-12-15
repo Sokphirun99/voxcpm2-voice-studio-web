@@ -13,6 +13,14 @@ const STROKE_STYLE = {
 };
 
 const ICON_PATHS = {
+  // Iconoir: home-simple
+  home: (
+    <g {...STROKE_STYLE}>
+      <path d="M3 10.5L12 3L21 10.5" />
+      <path d="M5.5 9V20H18.5V9" />
+      <path d="M9.5 20V14H14.5V20" />
+    </g>
+  ),
   // Iconoir: voice
   waveform: (
     <g {...STROKE_STYLE}>
@@ -236,6 +244,20 @@ const ICON_PATHS = {
       <path d="M17 10H21.4C21.7314 10 22 9.73137 22 9.4V5" />
     </g>
   ),
+  // Iconoir: undo
+  undo: (
+    <g {...STROKE_STYLE}>
+      <path d="M4 9H15C18.3137 9 21 11.6863 21 15C21 18.3137 18.3137 21 15 21H8" />
+      <path d="M8 5L4 9L8 13" />
+    </g>
+  ),
+  // Iconoir: redo
+  redo: (
+    <g {...STROKE_STYLE}>
+      <path d="M20 9H9C5.68629 9 3 11.6863 3 15C3 18.3137 5.68629 21 9 21H16" />
+      <path d="M16 5L20 9L16 13" />
+    </g>
+  ),
   // Iconoir: cpu
   cpu: (
     <g {...STROKE_STYLE}>
@@ -268,6 +290,22 @@ const ICON_PATHS = {
       <path d="M4 12C4 13.6569 7.58172 15 12 15C16.4183 15 20 13.6569 20 12" />
     </g>
   ),
+  // Iconoir: menu
+  menu: (
+    <g {...STROKE_STYLE}>
+      <path d="M3 6H21" />
+      <path d="M3 12H21" />
+      <path d="M3 18H21" />
+    </g>
+  ),
+  // Iconoir: filter-list
+  filter: (
+    <g {...STROKE_STYLE}>
+      <path d="M3 6H21" />
+      <path d="M6 12H18" />
+      <path d="M10 18H14" />
+    </g>
+  ),
   // Iconoir: stack / layers (Batch Jobs)
   layers: (
     <g {...STROKE_STYLE}>
@@ -277,6 +315,10 @@ const ICON_PATHS = {
     </g>
   ),
 };
+
+// Aliases for call sites that use the older warning / circle-alert names.
+ICON_PATHS.warning = ICON_PATHS.alert_circle;
+ICON_PATHS.circle_alert = ICON_PATHS.alert_circle;
 
 /**
  * Renders a crisp decorative inline Iconoir SVG icon.

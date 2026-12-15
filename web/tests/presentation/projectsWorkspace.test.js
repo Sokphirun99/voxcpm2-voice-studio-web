@@ -28,12 +28,27 @@ function createMockProjectRepository(initialProjects = []) {
         const term = query.search.toLowerCase();
         filtered = filtered.filter(p => (p.title || p.name || '').toLowerCase().includes(term));
       }
+      filtered.sort((a, b) => {
+        if (query.sort === 'title') {
+          const comparison = String(a.title || a.name || '').localeCompare(String(b.title || b.name || ''), undefined, { sensitivity: 'base' });
+          if (comparison !== 0) return comparison;
+        } else {
+          const comparison = String(b.updatedAt || '').localeCompare(String(a.updatedAt || ''));
+          if (comparison !== 0) return comparison;
+        }
+        return String(a.id || '').localeCompare(String(b.id || ''));
+      });
+      const offset = Number(query.offset) || 0;
+      const limit = Number(query.limit) || 50;
+      const items = filtered.slice(offset, offset + limit);
       return {
-        items: filtered,
+        items,
         total: filtered.length,
-        limit: query.limit || 50,
-        offset: query.offset || 0,
-        hasMore: false,
+        limit,
+        offset,
+        hasMore: offset + items.length < filtered.length,
+        offline: false,
+        authoritative: true,
       };
     },
     getProject: async id => projects.find(p => p.id === id) || null,
@@ -144,6 +159,25 @@ test('buildProjectFilterParams normalizes type chips and trims search queries', 
     assert.deepEqual(buildProjectFilterParams('tts', 'Khmer Lesson'), { type: 'tts', search: 'Khmer Lesson', limit: 50, offset: 0 });
     assert.deepEqual(buildProjectFilterParams('subtitles', '  trimmed query  '), { type: 'subtitles', search: 'trimmed query', limit: 50, offset: 0 });
     assert.deepEqual(buildProjectFilterParams('dubbing', ''), { type: 'dubbing', search: undefined, limit: 50, offset: 0 });
+    assert.deepEqual(
+      buildProjectFilterParams('all', '', { offset: 50 }),
+      { type: undefined, search: undefined, limit: 50, offset: 50 },
+    );
+    assert.deepEqual(
+      buildProjectFilterParams('tts', '  Khmer  ', { offset: 100, sort: 'title' }),
+      { type: 'tts', search: 'Khmer', limit: 50, offset: 100, sort: 'title' },
+    );
+    assert.equal(buildProjectFilterParams('all', '', { sort: 'bogus' }).sort, undefined);
+  });
+});
+
+test('mergeProjectPages appends pages in order and deduplicates IDs', async () => {
+  await withViteSsr(async vite => {
+    const { mergeProjectPages } = await vite.ssrLoadModule('/src/presentation/hooks/useProjects.js');
+    const first = [{ id: 'b', title: 'B' }, { id: 'a', title: 'A' }];
+    const second = [{ id: 'a', title: 'A stale duplicate' }, { id: 'c', title: 'C' }, { title: 'No id' }];
+    assert.deepEqual(mergeProjectPages(first, second).map(project => project.id), ['b', 'a', 'c']);
+    assert.deepEqual(mergeProjectPages(null, first).map(project => project.id), ['b', 'a']);
   });
 });
 
@@ -238,7 +272,9 @@ test('fetchProjectList discards stale slow responses when a newer request has st
 
     const requestIdRef = { current: 1 };
     let currentProjects = [];
-    const setProjects = items => { currentProjects = items; };
+    const setProjects = items => {
+      currentProjects = typeof items === 'function' ? items(currentProjects) : items;
+    };
     const setError = () => {};
 
     // Request 1 starts with currentId = 1
@@ -335,19 +371,21 @@ test('ProjectsWorkspace SSR renders toolbar, search, filter chips, cards, and mo
   });
 });
 
-test('Sidebar SSR renders nav-projects alongside nav-tts and nav-subtitles', async () => {
+test('Sidebar SSR renders Home and Projects alongside the two Create workflows', async () => {
   await withViteSsr(async vite => {
     const { Sidebar } = await vite.ssrLoadModule('/src/presentation/components/Sidebar.jsx');
     const html = renderToStaticMarkup(
       React.createElement(Sidebar, { activeWorkspace: 'projects', onSelectWorkspace() {} })
     );
 
+    assert.ok(html.includes('id="nav-home"'));
     assert.ok(html.includes('id="nav-projects"'));
     assert.ok(html.includes('id="nav-tts"'));
     assert.ok(html.includes('id="nav-subtitles"'));
     assert.ok(html.includes('Projects'));
     assert.ok(html.includes('Text to speech'));
     assert.ok(html.includes('Video to subtitle'));
+    assert.equal((html.match(/class="button sidebar-item workspace-nav"/g) || []).length, 7);
   });
 });
 
@@ -377,10 +415,18 @@ test('Studio SSR renders Projects workspace and wires navigation between views',
     );
 
     assert.ok(html.includes('id="nav-projects"'));
+    assert.ok(html.includes('id="nav-home"'));
     assert.ok(html.includes('id="nav-tts"'));
     assert.ok(html.includes('id="nav-subtitles"'));
     assert.ok(html.includes('class="workspace-panel projects-workspace"'));
-    assert.ok(html.includes('No projects found'));
+    assert.ok(html.includes('class="workspace-panel home-workspace"'));
+    assert.ok(html.includes('id="home-create-audio"'));
+    assert.ok(html.includes('id="home-create-subtitles"'));
+    assert.ok(html.includes('id="start-new-project-dialog"'));
+    assert.ok(html.includes('Continue current project'));
+    assert.ok(html.includes('Start a new project'));
+    assert.match(html, /id="nav-home"[^>]*aria-current="page"/);
+    assert.ok(html.includes('No projects yet'));
   });
 });
 
@@ -453,7 +499,7 @@ test('ProjectsWorkspace renders error banner when error state is active', async 
     );
 
     assert.ok(html.includes('id="projects-search-input"'));
-    assert.ok(html.includes('No projects found'));
+    assert.ok(html.includes('No projects yet'));
   });
 });
 
@@ -710,6 +756,735 @@ test('mounted ProjectsWorkspace deletes project by UUID on real button click and
       assert.equal(container.querySelectorAll('.project-card').length, 1);
       assert.equal(container.querySelector(`#project-title-${firstId}`), null);
       assert.ok(container.querySelector(`#project-title-${secondId}`));
+    } finally {
+      await act(async () => { root.unmount(); });
+      dom.restore();
+    }
+  });
+});
+
+test('mounted Home opens only the audio and subtitle workflows and never creates projects itself', async () => {
+  const dom = createMountedTestDom();
+  const { act } = await import('react');
+  const { createRoot } = await import('react-dom/client');
+
+  await withViteSsr(async vite => {
+    const { HomeWorkspace } = await vite.ssrLoadModule('/src/presentation/components/HomeWorkspace.jsx');
+    const container = dom.doc.createElement('div');
+    dom.doc.body.appendChild(container);
+    const root = createRoot(container);
+    const selected = [];
+    const samples = [];
+    const opened = [];
+    const resumed = [];
+    const recentProject = { id: 'recent-project', title: 'Recent subtitle', type: 'subtitles', updatedAt: '2026-12-01T10:00:00.000Z' };
+
+    try {
+      await act(async () => {
+        root.render(React.createElement(HomeWorkspace, {
+          projects: [recentProject],
+          projectsLoaded: true,
+          lastActiveProjectId: 'older-project',
+          onCreateAudio: () => selected.push('tts'),
+          onCreateSubtitles: () => selected.push('subtitles'),
+          onInsertSample: text => { samples.push(text); return false; },
+          onOpenProject: project => opened.push(project.id),
+          onResumeLastProject: () => resumed.push(true),
+        }));
+      });
+
+      assert.ok(container.querySelector('#home-create-audio'));
+      assert.ok(container.querySelector('#home-create-subtitles'));
+      assert.equal(container.querySelector('#home-create-translation'), null);
+      assert.equal(container.querySelector('#home-create-dubbing'), null);
+      await act(async () => { container.querySelector('#home-open-project-recent-project').dispatchEvent({ type: 'click', bubbles: true }); });
+      await act(async () => { container.querySelector('#home-resume-last-project').dispatchEvent({ type: 'click', bubbles: true }); });
+      await act(async () => { container.querySelector('#home-create-audio').dispatchEvent({ type: 'click', bubbles: true }); });
+      await act(async () => { container.querySelector('#home-create-subtitles').dispatchEvent({ type: 'click', bubbles: true }); });
+      await act(async () => { container.querySelector('#home-sample-english').dispatchEvent({ type: 'click', bubbles: true }); });
+
+      assert.deepEqual(selected, ['tts', 'subtitles']);
+      assert.deepEqual(opened, ['recent-project']);
+      assert.deepEqual(resumed, [true]);
+      assert.equal(samples.length, 1);
+      assert.match(samples[0], /Welcome to Voice Studio/);
+      assert.match(container.querySelector('.home-sample-feedback').textContent, /existing or recovering work is kept/i);
+    } finally {
+      await act(async () => { root.unmount(); });
+      dom.restore();
+    }
+  });
+});
+
+test('Home labels new-work entry separately from continuing and shows the four newest projects after Projects filters', async () => {
+  const dom = createMountedTestDom();
+  const { act } = await import('react');
+  const { createRoot } = await import('react-dom/client');
+
+  await withViteSsr(async vite => {
+    const { StudioProvider } = await vite.ssrLoadModule('/src/presentation/StudioContext.jsx');
+    const { HomeWorkspace } = await vite.ssrLoadModule('/src/presentation/components/HomeWorkspace.jsx');
+    const { ProjectsWorkspace } = await vite.ssrLoadModule('/src/presentation/components/ProjectsWorkspace.jsx');
+    const { useRecentProjects } = await vite.ssrLoadModule('/src/presentation/hooks/useProjects.js');
+    assert.equal(typeof useRecentProjects, 'function');
+
+    const allProjects = [
+      { id: 'recent-2', title: 'Second most recent', type: 'subtitles', updatedAt: '2026-12-02T10:00:00.000Z' },
+      { id: 'recent-5', title: 'Fifth most recent', type: 'tts', updatedAt: '2026-12-02T07:00:00.000Z' },
+      { id: 'recent-1', title: 'Most recent', type: 'dubbing', updatedAt: '2026-12-02T11:00:00.000Z' },
+      { id: 'recent-4', title: 'Fourth most recent', type: 'tts', updatedAt: '2026-12-02T08:00:00.000Z' },
+      { id: 'recent-3', title: 'Third most recent', type: 'tts', updatedAt: '2026-12-02T09:00:00.000Z' },
+    ];
+    const repo = createMockProjectRepository(allProjects);
+    const container = dom.doc.createElement('div');
+    dom.doc.body.appendChild(container);
+    const root = createRoot(container);
+    function TestNavigation() {
+      const [active, setActive] = React.useState('home');
+      const recents = useRecentProjects({ projectRepository: repo });
+      return React.createElement(
+        StudioProvider,
+        { services: { projectRepository: repo, logger: { debug() {}, warn() {}, error() {} } } },
+        React.createElement(React.Fragment, null,
+          React.createElement('button', { id: 'test-nav-projects', onClick: () => setActive('projects') }, 'Projects'),
+          React.createElement('button', { id: 'test-nav-home', onClick: () => setActive('home') }, 'Home'),
+          React.createElement(HomeWorkspace, {
+            hidden: active !== 'home',
+            projects: recents.projects,
+            projectsLoaded: recents.loaded,
+            projectsLoading: recents.loading,
+          }),
+          React.createElement(ProjectsWorkspace, {
+            hidden: active !== 'projects',
+            projectRepository: repo,
+          })
+        )
+      );
+    }
+
+    try {
+      await act(async () => { root.render(React.createElement(TestNavigation)); });
+      assert.match(container.textContent, /Start a new project/i);
+      assert.match(container.textContent, /Continue existing work/i);
+      assert.deepEqual(
+        container.querySelectorAll('.home-recent-project').map(node => node.id),
+        ['home-open-project-recent-1', 'home-open-project-recent-2', 'home-open-project-recent-3', 'home-open-project-recent-4']
+      );
+
+      await act(async () => {
+        container.querySelector('#test-nav-projects').dispatchEvent({ type: 'click', bubbles: true });
+      });
+      await act(async () => {
+        container.querySelector('#filter-type-tts').dispatchEvent({ type: 'click', bubbles: true });
+      });
+      const search = container.querySelector('#projects-search-input');
+      search.value = 'not a recent project';
+      await act(async () => {
+        search.dispatchEvent({ type: 'input', bubbles: true, target: search });
+        await Promise.resolve();
+      });
+      await act(async () => {
+        container.querySelector('#test-nav-home').dispatchEvent({ type: 'click', bubbles: true });
+      });
+
+      const displayedRecents = container.querySelectorAll('.home-recent-project').map(node => node.id);
+      assert.deepEqual(displayedRecents, [
+        'home-open-project-recent-1',
+        'home-open-project-recent-2',
+        'home-open-project-recent-3',
+        'home-open-project-recent-4',
+      ]);
+    } finally {
+      await act(async () => { root.unmount(); });
+      dom.restore();
+    }
+  });
+});
+
+test('ProjectsWorkspace exposes recent-project state and a refresh action to Home', async () => {
+  const dom = createMountedTestDom();
+  const { act } = await import('react');
+  const { createRoot } = await import('react-dom/client');
+
+  await withViteSsr(async vite => {
+    const { StudioProvider } = await vite.ssrLoadModule('/src/presentation/StudioContext.jsx');
+    const { ProjectsWorkspace } = await vite.ssrLoadModule('/src/presentation/components/ProjectsWorkspace.jsx');
+    const recent = { id: '11111111-1111-4111-8111-111111111111', title: 'Recent project', type: 'tts' };
+    const repo = createMockProjectRepository([recent]);
+    const actionsRef = { current: null };
+    const stateUpdates = [];
+    const container = dom.doc.createElement('div');
+    dom.doc.body.appendChild(container);
+    const root = createRoot(container);
+
+    try {
+      await act(async () => {
+        root.render(React.createElement(
+          StudioProvider,
+          { services: { projectRepository: repo, logger: { debug() {}, warn() {}, error() {} } } },
+          React.createElement(ProjectsWorkspace, {
+            projectRepository: repo,
+            actionsRef,
+            onProjectsStateChange: state => stateUpdates.push(state),
+          })
+        ));
+      });
+
+      assert.equal(typeof actionsRef.current?.refresh, 'function');
+      assert.ok(stateUpdates.some(state => state.loaded && state.projects[0]?.id === recent.id));
+      await act(async () => { await actionsRef.current.refresh(); });
+      assert.ok(stateUpdates.at(-1).loaded);
+      assert.equal(stateUpdates.at(-1).projects[0].title, 'Recent project');
+    } finally {
+      await act(async () => { root.unmount(); });
+      dom.restore();
+    }
+  });
+});
+
+test('audio samples are rejected for saved, busy, non-empty, generated, or recoverable work', async () => {
+  await withViteSsr(async vite => {
+    const { canInsertSampleIntoDraft } = await vite.ssrLoadModule('/src/presentation/components/TextToSpeechWorkspace.jsx');
+    assert.equal(canInsertSampleIntoDraft(), true);
+    assert.equal(canInsertSampleIntoDraft({ script: 'Existing words' }), false);
+    assert.equal(canInsertSampleIntoDraft({ projectId: 'saved-project' }), false);
+    assert.equal(canInsertSampleIntoDraft({ busy: true }), false);
+    assert.equal(canInsertSampleIntoDraft({ hasRecoverableDraft: true }), false);
+    assert.equal(canInsertSampleIntoDraft({ hasOutput: true }), false);
+    assert.equal(canInsertSampleIntoDraft({ restorationReady: false }), false);
+    assert.equal(canInsertSampleIntoDraft({ segments: [{ takes: [{ id: 'take-1' }] }] }), false);
+    assert.equal(canInsertSampleIntoDraft({ segments: [{ text: 'Unsaved segment' }] }), false);
+    assert.equal(canInsertSampleIntoDraft({ script: '   ' }), true);
+  });
+});
+
+async function waitForCondition(condition, act, attempts = 120) {
+  for (let index = 0; index < attempts; index += 1) {
+    if (condition()) return true;
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)); });
+  }
+  return condition();
+}
+
+test('mounted ProjectsWorkspace loads every page, deduplicates IDs and exposes a confirmed total', async () => {
+  const dom = createMountedTestDom();
+  const { act } = await import('react');
+  const { createRoot } = await import('react-dom/client');
+
+  await withViteSsr(async vite => {
+    const { StudioProvider } = await vite.ssrLoadModule('/src/presentation/StudioContext.jsx');
+    const { ProjectsWorkspace } = await vite.ssrLoadModule('/src/presentation/components/ProjectsWorkspace.jsx');
+
+    const projects = Array.from({ length: 60 }, (_, index) => ({
+      id: `11111111-1111-4111-8111-${String(index + 1).padStart(12, '0')}`,
+      title: `Project ${String(index + 1).padStart(2, '0')}`,
+      type: 'tts',
+      status: 'draft',
+      updatedAt: `2026-12-01T23:${String(index % 60).padStart(2, '0')}:00.000Z`,
+    }));
+    const repo = createMockProjectRepository(projects);
+    const calls = [];
+    const listProjects = repo.listProjects;
+    repo.listProjects = async query => {
+      calls.push(query);
+      return listProjects(query);
+    };
+    const container = dom.doc.createElement('div');
+    dom.doc.body.appendChild(container);
+    const root = createRoot(container);
+
+    try {
+      await act(async () => {
+        root.render(React.createElement(
+          StudioProvider,
+          { services: { projectRepository: repo, logger: { debug() {}, warn() {}, error() {} } } },
+          React.createElement(ProjectsWorkspace, { projectRepository: repo })
+        ));
+      });
+      await waitForCondition(() => container.querySelectorAll('.project-card').length === 50, act);
+      assert.equal(container.querySelectorAll('.project-card').length, 50);
+      assert.match(container.querySelector('#projects-status-count').textContent, /60 projects/);
+      assert.ok(container.querySelector('#projects-load-more-btn'));
+      assert.deepEqual(calls[0], { type: undefined, search: undefined, limit: 50, offset: 0 });
+
+      await act(async () => {
+        container.querySelector('#projects-load-more-btn').dispatchEvent({ type: 'click', bubbles: true });
+      });
+      await waitForCondition(() => container.querySelectorAll('.project-card').length === 60, act);
+      const ids = container.querySelectorAll('.project-card').map(card => card.querySelector('.project-card-title').id);
+      assert.equal(ids.length, 60);
+      assert.equal(new Set(ids).size, 60, 'No duplicate or omitted project IDs across pages');
+      assert.equal(calls.at(-1).offset, 50);
+      assert.equal(container.querySelector('#projects-load-more-btn'), null);
+    } finally {
+      await act(async () => { root.unmount(); });
+      dom.restore();
+    }
+  });
+});
+
+test('mounted ProjectsWorkspace searches Khmer titles, sorts by title, and distinguishes empty from no-results', async () => {
+  const dom = createMountedTestDom();
+  const { act } = await import('react');
+  const { createRoot } = await import('react-dom/client');
+
+  await withViteSsr(async vite => {
+    const { StudioProvider } = await vite.ssrLoadModule('/src/presentation/StudioContext.jsx');
+    const { ProjectsWorkspace } = await vite.ssrLoadModule('/src/presentation/components/ProjectsWorkspace.jsx');
+
+    const projects = [
+      { id: '11111111-1111-4111-8111-111111111111', title: 'Zebra Story', type: 'tts', status: 'draft', updatedAt: '2026-12-01T12:00:00.000Z' },
+      { id: '22222222-2222-4222-8222-222222222222', title: 'ខ្មែរ News', type: 'tts', status: 'draft', updatedAt: '2026-12-01T11:00:00.000Z' },
+      { id: '33333333-3333-4333-8333-333333333333', title: 'Apple Lesson', type: 'tts', status: 'draft', updatedAt: '2026-12-01T10:00:00.000Z' },
+    ];
+    const repo = createMockProjectRepository(projects);
+    const container = dom.doc.createElement('div');
+    dom.doc.body.appendChild(container);
+    const root = createRoot(container);
+
+    try {
+      await act(async () => {
+        root.render(React.createElement(
+          StudioProvider,
+          { services: { projectRepository: repo, logger: { debug() {}, warn() {}, error() {} } } },
+          React.createElement(ProjectsWorkspace, { projectRepository: repo })
+        ));
+      });
+      await waitForCondition(() => container.querySelectorAll('.project-card').length === 3, act);
+      assert.deepEqual(
+        container.querySelectorAll('.project-card-title').map(node => node.textContent),
+        ['Zebra Story', 'ខ្មែរ News', 'Apple Lesson'],
+      );
+
+      const sortSelect = container.querySelector('#projects-sort-select');
+      sortSelect.value = 'title';
+      await act(async () => {
+        sortSelect.dispatchEvent({ type: 'change', bubbles: true, target: sortSelect });
+      });
+      await waitForCondition(
+        () => container.querySelectorAll('.project-card-title')[0]?.textContent === 'Apple Lesson',
+        act,
+      );
+      assert.deepEqual(
+        container.querySelectorAll('.project-card-title').map(node => node.textContent),
+        ['Apple Lesson', 'Zebra Story', 'ខ្មែរ News'],
+      );
+
+      const search = container.querySelector('#projects-search-input');
+      search._value = 'ខ្មែរ';
+      await act(async () => {
+        search.dispatchEvent({ type: 'input', bubbles: true, target: search });
+        await Promise.resolve();
+      });
+      await waitForCondition(() => container.querySelectorAll('.project-card').length === 1, act);
+      assert.equal(container.querySelector('.project-card-title').textContent, 'ខ្មែរ News');
+
+      search._value = 'nothing matches this';
+      await act(async () => {
+        search.dispatchEvent({ type: 'input', bubbles: true, target: search });
+        await Promise.resolve();
+      });
+      await waitForCondition(() => container.querySelector('.projects-empty') !== null, act);
+      assert.equal(container.querySelector('.projects-empty').querySelector('.empty-title').textContent, 'No matching projects');
+    } finally {
+      await act(async () => { root.unmount(); });
+      dom.restore();
+    }
+  });
+});
+
+test('mounted ProjectsWorkspace shows an empty library separately and marks offline cache as incomplete', async () => {
+  const dom = createMountedTestDom();
+  const { act } = await import('react');
+  const { createRoot } = await import('react-dom/client');
+
+  await withViteSsr(async vite => {
+    const { StudioProvider } = await vite.ssrLoadModule('/src/presentation/StudioContext.jsx');
+    const { ProjectsWorkspace } = await vite.ssrLoadModule('/src/presentation/components/ProjectsWorkspace.jsx');
+
+    const emptyRepo = createMockProjectRepository([]);
+    const container = dom.doc.createElement('div');
+    dom.doc.body.appendChild(container);
+    const root = createRoot(container);
+
+    try {
+      await act(async () => {
+        root.render(React.createElement(
+          StudioProvider,
+          { services: { projectRepository: emptyRepo, logger: { debug() {}, warn() {}, error() {} } } },
+          React.createElement(ProjectsWorkspace, { projectRepository: emptyRepo })
+        ));
+      });
+      await waitForCondition(() => container.querySelector('.projects-empty') !== null, act);
+      assert.equal(container.querySelector('.projects-empty').querySelector('.empty-title').textContent, 'No projects yet');
+    } finally {
+      await act(async () => { root.unmount(); });
+    }
+
+    const offlineProject = { id: '44444444-4444-4444-8444-444444444444', title: 'Cached Project', type: 'tts', updatedAt: '2026-12-01T09:00:00.000Z' };
+    const offlineRepo = {
+      listProjects: async () => ({
+        items: [offlineProject], total: 1, limit: 50, offset: 0, hasMore: false, offline: true, authoritative: false,
+      }),
+      getProject: async () => offlineProject,
+    };
+    const offlineContainer = dom.doc.createElement('div');
+    dom.doc.body.appendChild(offlineContainer);
+    const offlineRoot = createRoot(offlineContainer);
+    try {
+      await act(async () => {
+        offlineRoot.render(React.createElement(
+          StudioProvider,
+          { services: { projectRepository: offlineRepo, logger: { debug() {}, warn() {}, error() {} } } },
+          React.createElement(ProjectsWorkspace, { projectRepository: offlineRepo })
+        ));
+      });
+      await waitForCondition(() => offlineContainer.querySelectorAll('.project-card').length === 1, act);
+      const banner = offlineContainer.querySelector('.projects-offline-banner');
+      assert.ok(banner);
+      assert.match(banner.textContent, /Offline — showing 1 cached project/);
+      assert.match(banner.textContent, /may be incomplete and is not authoritative/);
+      assert.match(offlineContainer.querySelector('#projects-status-count').textContent, /1 cached project · list may be incomplete/);
+      assert.equal(offlineContainer.querySelector('.projects-error-banner'), null);
+      assert.equal(offlineContainer.querySelector('.projects-empty'), null);
+    } finally {
+      await act(async () => { offlineRoot.unmount(); });
+      dom.restore();
+    }
+  });
+});
+
+test('useProjects rename flushes the active editor first, saves with expectedRevision and adopts the confirmed project', async () => {
+  await withViteSsr(async vite => {
+    const { useProjects } = await vite.ssrLoadModule('/src/presentation/hooks/useProjects.js');
+    const projectId = '11111111-1111-4111-8111-111111111111';
+    const events = [];
+    const server = {
+      id: projectId,
+      title: 'Original Khmer Draft',
+      type: 'tts',
+      status: 'draft',
+      revision: 3,
+      payload: { script: 'សួស្តី' },
+    };
+    const repo = {
+      listProjects: async () => ({ items: [{ ...server }], total: 1, hasMore: false, offline: false }),
+      getProject: async id => {
+        events.push(`read:${id}`);
+        return { ...server };
+      },
+      saveProject: async (project, options) => {
+        events.push(`save:${project.title}:${options?.expectedRevision}`);
+        server.title = project.title;
+        server.revision += 1;
+        return { project: { ...server }, isCreated: false };
+      },
+    };
+    let hookState;
+    function TestComponent() {
+      hookState = useProjects({
+        projectRepository: repo,
+        initialProjects: [{ ...server }],
+        beforeProjectRename: async id => {
+          events.push(`flush:${id}`);
+          return { ok: true };
+        },
+        onProjectRenamed: saved => events.push(`adopt:${saved.title}:${saved.revision}`),
+      });
+      return null;
+    }
+    renderToStaticMarkup(React.createElement(TestComponent));
+
+    const renamed = await hookState.renameProject(server, 'Renamed After Flush');
+
+    assert.equal(renamed, true);
+    assert.deepEqual(events, [
+      `flush:${projectId}`,
+      `read:${projectId}`,
+      `save:Renamed After Flush:3`,
+      `adopt:Renamed After Flush:4`,
+    ]);
+    assert.equal(server.title, 'Renamed After Flush');
+    assert.equal(server.revision, 4);
+  });
+});
+
+test('useProjects rename stops before writing when the editor cannot be flushed and reports conflicts without adopting', async () => {
+  await withViteSsr(async vite => {
+    const { useProjects } = await vite.ssrLoadModule('/src/presentation/hooks/useProjects.js');
+    const projectId = '11111111-1111-4111-8111-111111111111';
+    let saveCalls = 0;
+    let adopted = 0;
+    let mode = 'blocked';
+    const repo = {
+      listProjects: async () => ({ items: [], total: 0, hasMore: false, offline: false }),
+      getProject: async () => ({ id: projectId, title: 'Original', type: 'tts', revision: 2 }),
+      saveProject: async () => {
+        saveCalls += 1;
+        if (mode === 'conflict') {
+          const error = new Error('Project revision mismatch.');
+          error.status = 409;
+          error.code = 'REVISION_CONFLICT';
+          throw error;
+        }
+        return { project: { id: projectId, title: 'Changed', revision: 3 } };
+      },
+    };
+    let hookState;
+    function TestComponent() {
+      hookState = useProjects({
+        projectRepository: repo,
+        initialProjects: [{ id: projectId, title: 'Original', type: 'tts', revision: 2 }],
+        beforeProjectRename: async () => (mode === 'blocked'
+          ? { ok: false, message: 'Unsaved editor changes could not be saved.' }
+          : { ok: true }),
+        onProjectRenamed: () => { adopted += 1; },
+      });
+      return null;
+    }
+    renderToStaticMarkup(React.createElement(TestComponent));
+
+    const blocked = await hookState.renameProject({ id: projectId }, 'Blocked Rename');
+    assert.equal(blocked, false);
+    assert.equal(saveCalls, 0);
+    assert.equal(adopted, 0);
+
+    mode = 'conflict';
+    hookState.setError(null);
+    const conflicted = await hookState.renameProject({ id: projectId }, 'Conflicted Rename');
+    assert.equal(conflicted, false);
+    assert.equal(saveCalls, 1);
+    assert.equal(adopted, 0);
+  });
+});
+
+test('useProjects delete blocks on active work, cancel leaves records untouched, and confirmed delete uses expectedRevision', async () => {
+  await withViteSsr(async vite => {
+    const { useProjects } = await vite.ssrLoadModule('/src/presentation/hooks/useProjects.js');
+    const projectId = '11111111-1111-4111-8111-111111111111';
+    const deleted = [];
+    const notifications = [];
+    let gate = { ok: false, message: 'This project has 1 active processing task.' };
+    const repo = {
+      listProjects: async () => ({
+        items: gate.ok === false ? [{ id: projectId, title: 'Busy Project', type: 'tts', revision: 2 }] : [],
+        total: gate.ok === false ? 1 : 0,
+        hasMore: false,
+        offline: false,
+      }),
+      getProject: async () => ({ id: projectId, title: 'Busy Project', type: 'tts', revision: 2 }),
+      deleteProject: async (id, options) => {
+        deleted.push({ id, expectedRevision: options?.expectedRevision });
+        return { deleted: true, id };
+      },
+    };
+    let hookState;
+    function TestComponent() {
+      hookState = useProjects({
+        projectRepository: repo,
+        initialProjects: [{ id: projectId, title: 'Busy Project', type: 'tts', revision: 2 }],
+        onNotify: notification => notifications.push(notification),
+        beforeProjectDelete: async () => gate,
+      });
+      return null;
+    }
+    renderToStaticMarkup(React.createElement(TestComponent));
+
+    const blocked = await hookState.deleteProject(projectId);
+    assert.equal(blocked, false);
+    assert.equal(deleted.length, 0, 'Cancel/blocked deletion must not remove anything');
+
+    gate = { ok: true };
+    hookState.setError(null);
+    const confirmed = await hookState.deleteProject(projectId);
+    assert.equal(confirmed, true);
+    assert.deepEqual(deleted, [{ id: projectId, expectedRevision: 2 }]);
+    assert.equal(notifications.at(-1).title, 'Project deleted');
+  });
+});
+
+function createLifecycleRepository(seed = []) {
+  const projects = seed.map(project => ({ ...project }));
+  const calls = { list: [], delete: [], restore: [], save: [] };
+  const matches = (project, query) => {
+    if (query.deletedOnly) return Boolean(project.deletedAt);
+    if (project.deletedAt) return false;
+    if (query.type && query.type !== 'all') {
+      const type = project.type || (project.kind === 'subtitle' ? 'subtitles' : 'tts');
+      if (type !== query.type) return false;
+    }
+    const term = String(query.search || '').trim().toLowerCase();
+    if (term && !String(project.title || project.name || '').toLowerCase().includes(term)) return false;
+    return true;
+  };
+  return {
+    projects,
+    calls,
+    async listProjects(query = {}) {
+      calls.list.push({ ...query });
+      const filtered = projects.filter(project => matches(project, query));
+      const offset = Number(query.offset) || 0;
+      const limit = Number(query.limit) || 50;
+      const items = filtered.slice(offset, offset + limit).map(project => ({ ...project }));
+      return { items, total: filtered.length, limit, offset, hasMore: offset + items.length < filtered.length, offline: false };
+    },
+    async getProject(id) {
+      const project = projects.find(item => item.id === id);
+      return project ? { ...project } : null;
+    },
+    async saveProject(project, options = {}) {
+      calls.save.push({ project: { ...project }, options });
+      const index = projects.findIndex(item => item.id === project.id);
+      if (index === -1) return { project: { ...project, revision: 1 }, isCreated: true };
+      projects[index] = { ...project, revision: (projects[index].revision || 1) + 1 };
+      return { project: { ...projects[index] }, isCreated: false };
+    },
+    async deleteProject(id, options = {}) {
+      calls.delete.push({ id, options });
+      const project = projects.find(item => item.id === id);
+      if (!project) return { deleted: false, id };
+      project.deletedAt = new Date().toISOString();
+      project.revision = (project.revision || 1) + 1;
+      return { deleted: true, id };
+    },
+    async restoreProject(id, options = {}) {
+      calls.restore.push({ id, options });
+      const project = projects.find(item => item.id === id);
+      if (!project) return null;
+      project.deletedAt = null;
+      project.revision = (project.revision || 1) + 1;
+      return { project: { ...project }, restored: true };
+    },
+  };
+}
+
+test('mounted ProjectsWorkspace blocks confirmed deletion while active work exists and cancel changes nothing', async () => {
+  const dom = createMountedTestDom();
+  const { act } = await import('react');
+  const { createRoot } = await import('react-dom/client');
+
+  await withViteSsr(async vite => {
+    const { StudioProvider } = await vite.ssrLoadModule('/src/presentation/StudioContext.jsx');
+    const { ProjectsWorkspace } = await vite.ssrLoadModule('/src/presentation/components/ProjectsWorkspace.jsx');
+    const projectId = '11111111-1111-4111-8111-111111111111';
+    const repo = createLifecycleRepository([
+      { id: projectId, title: 'Busy Khmer Project', type: 'tts', status: 'draft', revision: 2, updatedAt: '2026-12-01T10:00:00.000Z' },
+    ]);
+    const blockedAssessment = {
+      canMutate: false,
+      blockers: [{ code: 'ACTIVE_JOBS', count: 1 }],
+      activeJobCount: 1,
+    };
+    const container = dom.doc.createElement('div');
+    dom.doc.body.appendChild(container);
+    const root = createRoot(container);
+
+    try {
+      await act(async () => {
+        root.render(React.createElement(
+          StudioProvider,
+          { services: { projectRepository: repo, logger: { debug() {}, warn() {}, error() {} } } },
+          React.createElement(ProjectsWorkspace, {
+            projectRepository: repo,
+            assessProjectMutation: () => blockedAssessment,
+            beforeProjectDelete: async () => ({ ok: false, message: 'This project has 1 active processing task.' }),
+          })
+        ));
+      });
+
+      await act(async () => {
+        container.querySelector(`#project-delete-${projectId}`).dispatchEvent({ type: 'click', bubbles: true });
+      });
+      const modal = container.querySelector('#delete-project-modal');
+      assert.ok(modal);
+      assert.match(modal.querySelector('.delete-blocked').textContent, /1 active processing task/);
+      assert.match(modal.querySelector('.delete-warning').textContent, /moved to Trash/);
+      const confirm = container.querySelector('#delete-project-confirm-btn');
+      assert.ok(confirm.hasAttribute('disabled'), 'Blocked delete must disable the confirm action');
+      await act(async () => {
+        confirm.dispatchEvent({ type: 'click', bubbles: true });
+      });
+      assert.equal(repo.calls.delete.length, 0, 'Blocked confirm must not reach the repository');
+
+      await act(async () => {
+        container.querySelector('#delete-project-cancel-btn').dispatchEvent({ type: 'click', bubbles: true });
+      });
+
+      assert.equal(repo.calls.delete.length, 0, 'Cancel must leave the repository untouched');
+      assert.ok(container.querySelector(`#project-title-${projectId}`));
+      assert.equal(repo.projects[0].deletedAt, undefined);
+      assert.equal(repo.projects[0].title, 'Busy Khmer Project');
+    } finally {
+      await act(async () => { root.unmount(); });
+      dom.restore();
+    }
+  });
+});
+
+test('mounted ProjectsWorkspace moves deleted projects to Trash and restores them with the real repository contract', async () => {
+  const dom = createMountedTestDom();
+  const { act } = await import('react');
+  const { createRoot } = await import('react-dom/client');
+
+  await withViteSsr(async vite => {
+    const { StudioProvider } = await vite.ssrLoadModule('/src/presentation/StudioContext.jsx');
+    const { ProjectsWorkspace } = await vite.ssrLoadModule('/src/presentation/components/ProjectsWorkspace.jsx');
+    const activeId = '11111111-1111-4111-8111-111111111111';
+    const deletedId = '22222222-2222-4222-8222-222222222222';
+    const repo = createLifecycleRepository([
+      { id: activeId, title: 'Active Project', type: 'tts', status: 'draft', revision: 1, updatedAt: '2026-12-01T10:00:00.000Z' },
+      {
+        id: deletedId,
+        title: 'Deleted Project',
+        type: 'subtitles',
+        status: 'draft',
+        revision: 3,
+        updatedAt: '2026-11-30T09:00:00.000Z',
+        deletedAt: '2026-12-02T09:00:00.000Z',
+      },
+    ]);
+    const container = dom.doc.createElement('div');
+    dom.doc.body.appendChild(container);
+    const root = createRoot(container);
+
+    try {
+      await act(async () => {
+        root.render(React.createElement(
+          StudioProvider,
+          { services: { projectRepository: repo, logger: { debug() {}, warn() {}, error() {} } } },
+          React.createElement(ProjectsWorkspace, { projectRepository: repo })
+        ));
+      });
+      assert.equal(container.querySelectorAll('.project-card').length, 1);
+
+      await act(async () => {
+        container.querySelector('#projects-trash-toggle').dispatchEvent({ type: 'click', bubbles: true });
+      });
+      await waitForCondition(() => Boolean(container.querySelector(`#project-restore-${deletedId}`)), act);
+
+      assert.equal(repo.calls.list.at(-1).deletedOnly, true);
+      assert.ok(container.querySelector(`#project-card-${deletedId}`));
+      assert.ok(container.querySelector(`#project-card-${deletedId}`).className.includes('is-deleted'));
+      assert.match(container.textContent, /Trash is empty|Deleted Project/);
+      assert.match(container.querySelector('.projects-trash-note').textContent, /remain in storage until cleanup/);
+
+      await act(async () => {
+        container.querySelector(`#project-restore-${deletedId}`).dispatchEvent({ type: 'click', bubbles: true });
+        await new Promise(resolve => setTimeout(resolve, 0));
+      });
+      await waitForCondition(() => repo.calls.restore.length === 1, act);
+
+      assert.deepEqual(repo.calls.restore.map(call => call.id), [deletedId]);
+      assert.equal(repo.projects.find(project => project.id === deletedId).deletedAt, null);
+      assert.equal(repo.projects.find(project => project.id === deletedId).revision, 4);
+
+      await act(async () => {
+        container.querySelector('#projects-trash-toggle').dispatchEvent({ type: 'click', bubbles: true });
+      });
+      await waitForCondition(() => Boolean(container.querySelector(`#project-title-${deletedId}`)), act);
+      assert.ok(container.querySelector(`#project-title-${deletedId}`));
+      assert.match(container.querySelector(`#project-title-${deletedId}`).textContent, /Deleted Project/);
+      assert.ok(container.querySelector(`#project-title-${activeId}`));
     } finally {
       await act(async () => { root.unmount(); });
       dom.restore();

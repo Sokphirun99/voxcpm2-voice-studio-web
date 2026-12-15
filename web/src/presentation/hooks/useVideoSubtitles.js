@@ -3,41 +3,38 @@
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useStore } from 'zustand';
 import { createMediaSubtitleGateway } from '../../data/mediaSubtitleGateway.js';
+import { createSubtitlePlaybackStore } from '../subtitles/subtitlePlaybackStore.js';
 import {
   DEFAULT_ENGLISH_TARGET,
   DEFAULT_KHMER_TARGET,
   MAX_SUBTITLE_FILE_BYTES,
   SUBTITLE_STYLE_DEFAULTS,
-  adjustCuePause,
-  adjustSubtitleSegmentTiming,
   applySpellingTermsToSegments,
+  applySubtitleSegmentPatch,
   applyTranslationTermsToSegments,
   buildBoundedTtsHandoff,
   buildDialogueText,
   buildSrt,
   buildVtt,
   collectUniqueSpeakers,
-  countTextMatchesInSegments,
-  deleteSubtitleSegment,
-  extendAllSafeMismatches,
-  extendCueAndShiftLater,
-  extendCueToSpeech,
+  createEmptySubtitleHistory,
   findActiveSegmentId,
   isAudioOnlyFile,
   isSameSubtitleLanguage,
-  mergeSubtitleSegmentWithNext,
   normalizeTargetLanguageCode,
   parseSubtitleFileText,
   pickDefaultTargetLanguage,
   pickSegmentText,
-  replaceTextInSegments,
-  resolveCueOverlaps,
   resolveTargetLanguageMeta,
-  shiftCueStartEarlier,
-  splitSubtitleSegment,
 } from '../../domain/subtitles.js';
 import { ValidationError } from '../../domain/errors.js';
+import {
+  classifySourceMediaIdentity,
+  SOURCE_MEDIA_IDENTITY,
+} from '../../domain/sourceMediaIdentity.js';
+import { fingerprintMediaFile } from '../../data/mediaFingerprint.js';
 import {
   DEFAULT_DUB_MIX_SETTINGS,
   DEFAULT_DUB_SUBTITLE_MODE,
@@ -55,12 +52,12 @@ import {
 } from '../../domain/exportPresets.js';
 import {
   SUBTITLE_VOICEOVER_PAUSE_MS,
-  attachSubtitleClipTake,
-  clearSubtitleSegmentTakes,
   normalizeSpillApprovalsMap,
+  normalizeSpeakerVoiceMap,
   normalizeSubtitleVoiceoverGapMs,
 } from '../../domain/subtitleTts.js';
 import { assertFeatureOfflineReady } from '../../domain/offlineReadiness.js';
+import { resolveVocalSeparatorStatus } from '../../domain/vocalSeparation.js';
 import { createSubtitleProjectSnapshot } from '../../domain/projects.js';
 import {
   TERM_CATEGORIES,
@@ -70,18 +67,36 @@ import {
 } from '../../domain/terminology.js';
 import { useStudioServices } from '../StudioContext.jsx';
 import { useProjectAutosave } from './useProjectAutosave.js';
+import { useProjectConflictResolution } from './useProjectConflictResolution.js';
 import { useProjectRecovery } from './useProjectRecovery.js';
+import { useSubtitleSourceMediaPersistence } from './useSubtitleSourceMediaPersistence.js';
+import { useSubtitleEditingActions } from './useSubtitleEditing.js';
+import { useSubtitleAsyncActions } from './useSubtitleAsyncActions.js';
+import { useSubtitleMediaSelection } from './useSubtitleMediaSelection.js';
+import {
+  buildExportPayload,
+  downloadBlobOrText,
+  hasAnyTranslatedText,
+  resolveTranslationFlags,
+  revokeUrl,
+  toMediaTerminologyPayload,
+} from './subtitleAsyncSupport.js';
+export { buildExtractSummary, resolveTranslationFlags } from './subtitleAsyncSupport.js';
+import { commitUndoableState } from '../subtitleHistoryState.js';
+import {
+  createSourceMediaFile,
+} from '../../data/subtitleSourceMedia.js';
 
-const MAX_CLIENT_VIDEO_BYTES = 500 * 1024 * 1024;
-const ALLOWED_EXT_PATTERN = /\.(mp4|mov|m4v|webm|mkv|avi|mp3|wav|m4a|aac|ogg|flac)$/i;
 const MEDIA_OFFLINE_POLL_MS = 10000;
 const VTT_PREVIEW_DEBOUNCE_MS = 200;
+
 const DEFAULT_OPTIONS = Object.freeze({
   sourceLanguage: 'km',
   targetLanguage: DEFAULT_ENGLISH_TARGET,
   detectSpeakers: false,
   speakerCount: '0',
   doubleCheckKhmer: false,
+  separateVocals: false,
   translateToKhmer: false,
   includeSpeaker: false,
   previewMode: 'original',
@@ -90,6 +105,9 @@ const DEFAULT_OPTIONS = Object.freeze({
   dubSubtitleMode: DEFAULT_DUB_SUBTITLE_MODE,
   dubMixSettings: DEFAULT_DUB_MIX_SETTINGS,
   voiceId: '',
+  dubbingSpeechMode: '',
+  dubNarrationScope: 'all',
+  speakerVoiceMap: Object.freeze({}),
   voiceoverPauseMs: SUBTITLE_VOICEOVER_PAUSE_MS,
   spillApprovals: Object.freeze({}),
 });
@@ -102,7 +120,16 @@ function normalizeRestoredSubtitleOptions(rawOpts, baseOpts) {
     dubAudioMode: normalizeVideoAudioMode(src.dubAudioMode, baseOpts.dubAudioMode),
     dubSubtitleMode: normalizeVideoSubtitleMode(src.dubSubtitleMode, baseOpts.dubSubtitleMode),
     dubMixSettings: normalizeDubMixSettings(src.dubMixSettings ?? baseOpts.dubMixSettings),
+    // Vocal separation is an explicit per-transcription opt-in; never restore it silently.
+    separateVocals: false,
     voiceId: typeof src.voiceId === 'string' ? src.voiceId : baseOpts.voiceId,
+    dubbingSpeechMode: src.dubbingSpeechMode === 'original' || src.dubbingSpeechMode === 'translated'
+      ? src.dubbingSpeechMode
+      : baseOpts.dubbingSpeechMode,
+    dubNarrationScope: src.dubNarrationScope === 'selected' ? 'selected' : 'all',
+    speakerVoiceMap: src.speakerVoiceMap !== undefined
+      ? normalizeSpeakerVoiceMap(src.speakerVoiceMap)
+      : baseOpts.speakerVoiceMap,
     voiceoverPauseMs: src.voiceoverPauseMs !== undefined
       ? normalizeSubtitleVoiceoverGapMs(src.voiceoverPauseMs)
       : baseOpts.voiceoverPauseMs,
@@ -112,170 +139,6 @@ function normalizeRestoredSubtitleOptions(rawOpts, baseOpts) {
   };
 }
 
-function mergeTranslatedCueList(prevSegments, resSegments) {
-  if (!Array.isArray(resSegments)) return prevSegments;
-  const byId = new Map((prevSegments || []).map(seg => [seg?.id, seg]));
-  return resSegments.map(item => {
-    const existing = item?.id ? byId.get(item.id) : null;
-    return existing ? { ...existing, ...item } : item;
-  });
-}
-
-function formatElapsedSec(startedAt) {
-  return ((Date.now() - startedAt) / 1000).toFixed(1);
-}
-
-function hasAnyTranslatedText(segments) {
-  return Array.isArray(segments) && segments.some(seg => Boolean(seg?.translatedText?.trim()));
-}
-
-function restoreTaskTranslation(prev, resetTranslationOnStart, hadTranslation) {
-  if (!resetTranslationOnStart) return prev.hasTranslation;
-  return prev.segments.length > 0 ? hadTranslation : false;
-}
-
-function restoreTaskTranslatedLang(prev, resetTranslationOnStart, hadTranslatedLanguage) {
-  if (!resetTranslationOnStart) return prev.translatedLanguage;
-  return prev.segments.length > 0 ? hadTranslatedLanguage : '';
-}
-
-function handleSubtitleTaskError({ err, setState, resetTranslationOnStart, hadTranslation, hadTranslatedLanguage = '', cancelMessage, errorTitle, fallbackError, onError, onNotify }) {
-  if (err?.name === 'SynthesisCancelledError') {
-    setState(prev => ({
-      ...prev,
-      busyAction: '',
-      hasTranslation: restoreTaskTranslation(prev, resetTranslationOnStart, hadTranslation),
-      translatedLanguage: restoreTaskTranslatedLang(prev, resetTranslationOnStart, hadTranslatedLanguage),
-      status: { message: cancelMessage, error: false },
-    }));
-    return;
-  }
-  const isMissingModel = err?.name === 'OfflineModelMissingError' || err?.code === 'OFFLINE_MODEL_MISSING';
-  const errMsg = err?.message || fallbackError;
-  const title = isMissingModel ? 'Model download required' : errorTitle;
-  if (!isMissingModel) onError?.();
-  setState(prev => ({
-    ...prev,
-    busyAction: '',
-    hasTranslation: restoreTaskTranslation(prev, resetTranslationOnStart, hadTranslation),
-    translatedLanguage: restoreTaskTranslatedLang(prev, resetTranslationOnStart, hadTranslatedLanguage),
-    status: { message: errMsg, error: true },
-  }));
-  onNotify?.({ kind: 'error', title, message: errMsg });
-}
-
-function assertNotAborted(signal) {
-  if (!signal?.aborted) return;
-  const err = new Error('Operation cancelled.');
-  err.name = 'SynthesisCancelledError';
-  throw err;
-}
-
-function beginSubtitleTask({ abortRef, setState, setBusyMeta, busyAction, baseMessage, resetTranslationOnStart }) {
-  abortRef.current?.abort();
-  const controller = new AbortController();
-  abortRef.current = controller;
-  setBusyMeta({ startedAt: Date.now(), message: baseMessage });
-  setState(prev => ({
-    ...prev,
-    busyAction,
-    hasTranslation: resetTranslationOnStart ? false : prev.hasTranslation,
-    translatedLanguage: resetTranslationOnStart ? '' : prev.translatedLanguage,
-    status: { message: baseMessage, error: false },
-  }));
-  return controller;
-}
-
-async function runSubtitleTask({ abortRef, setState, setBusyMeta, busyAction, baseMessage, cancelMessage, errorTitle, fallbackError, resetTranslationOnStart = false, hadTranslation = false, hadTranslatedLanguage = '', onError, onNotify, onUnlockSound, throwOnError = false, run }) {
-  onUnlockSound?.();
-  const startedAt = Date.now();
-  const controller = beginSubtitleTask({ abortRef, setState, setBusyMeta, busyAction, baseMessage, resetTranslationOnStart });
-  try {
-    await run(controller.signal, () => formatElapsedSec(startedAt));
-  } catch (err) {
-    if (abortRef.current !== controller) return;
-    handleSubtitleTaskError({ err, setState, resetTranslationOnStart, hadTranslation, hadTranslatedLanguage, cancelMessage, errorTitle, fallbackError, onError, onNotify });
-    if (throwOnError && err?.name !== 'SynthesisCancelledError') throw err;
-  } finally {
-    if (abortRef.current === controller) {
-      setBusyMeta(null);
-      abortRef.current = null;
-    }
-  }
-}
-
-function revokeUrl(url) {
-  if (url && typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
-    URL.revokeObjectURL(url);
-  }
-}
-
-function buildExportName(file, suffix, fallbackName = '') {
-  const sourceName = file?.name || fallbackName || 'video';
-  const stem = sourceName.replace(/\.[^.]+$/, '') || 'video';
-  return `${stem}${suffix}`;
-}
-
-function buildExportPayload(format, videoFile, spec, { fallbackName = '', filenameOverride = '' } = {}) {
-  if (format === 'srt') {
-    return {
-      data: buildSrt(spec),
-      mimeType: 'application/x-subrip;charset=utf-8',
-      filename: filenameOverride || buildExportName(videoFile, '.srt', fallbackName),
-    };
-  }
-  if (format === 'vtt') {
-    return {
-      data: buildVtt(spec),
-      mimeType: 'text/vtt;charset=utf-8',
-      filename: filenameOverride || buildExportName(videoFile, '.vtt', fallbackName),
-    };
-  }
-  return {
-    data: buildDialogueText({ ...spec, includeTimestamps: true }),
-    mimeType: 'text/plain;charset=utf-8',
-    filename: filenameOverride || buildExportName(videoFile, '-dialogue.txt', fallbackName),
-  };
-}
-
-function assertExtractionOfflineReady(options, models, isOnline) {
-  assertFeatureOfflineReady({ featureId: 'transcription_whisper', models, isOnline });
-  if (options.sourceLanguage === 'km' || Boolean(options.doubleCheckKhmer)) {
-    assertFeatureOfflineReady({ featureId: 'transcription_khmer', models, isOnline });
-  }
-  if (Boolean(options.detectSpeakers) && options.speakerCount !== '1') {
-    assertFeatureOfflineReady({ featureId: 'diarization', models, isOnline });
-  }
-  if (Boolean(options.translateToKhmer)) {
-    assertFeatureOfflineReady({ featureId: 'translation', models, isOnline });
-  }
-}
-
-function downloadBlobOrText({ data, mimeType, filename }) {
-  if (typeof document === 'undefined' || typeof URL === 'undefined') return;
-  const blob = data instanceof Blob ? data : new Blob([data], { type: mimeType });
-  const href = URL.createObjectURL(blob);
-  const link = document.createElement('a');
-  link.href = href;
-  link.download = filename;
-  document.body.appendChild(link);
-  link.click();
-  link.remove();
-  globalThis.setTimeout?.(() => URL.revokeObjectURL(href), 1500);
-}
-
-/**
- * Resolves active subtitle translation/bilingual flags from sticky translation availability and preview mode.
- * @param {boolean} hasTranslated - Sticky translation availability for the current subtitle set.
- * @param {string} previewMode - Active preview mode (`'original'`, `'translated'`, or `'bilingual'`).
- * @returns {{ hasTranslated: boolean, bilingual: boolean, useTranslation: boolean }} Derived translation flags.
- */
-export function resolveTranslationFlags(hasTranslated, previewMode) {
-  const hasTranslation = Boolean(hasTranslated);
-  const bilingual = previewMode === 'bilingual' && hasTranslation;
-  const useTranslation = (previewMode === 'translated' || bilingual) && hasTranslation;
-  return { hasTranslated: hasTranslation, bilingual, useTranslation };
-}
 
 function resolveSubtitleGateway(services) {
   if (services?.mediaSubtitleGateway) return services.mediaSubtitleGateway;
@@ -294,7 +157,7 @@ function subscribeVisibilityRecheck(poll) {
 }
 
 function useMediaHealthState(gateway) {
-  const [health, setHealth] = useState({ checked: false, online: true, burnInSupported: true, diarizationReady: false, models: null, reason: '' });
+  const [health, setHealth] = useState({ checked: false, online: true, burnInSupported: true, diarizationReady: false, vocalSeparatorReady: false, models: null, reason: '' });
   const mountedRef = useRef(true);
   const seqRef = useRef(0);
 
@@ -312,6 +175,7 @@ function useMediaHealthState(gateway) {
       setHealth(prev => ({
         burnInSupported: prev.burnInSupported,
         diarizationReady: prev.diarizationReady,
+        vocalSeparatorReady: prev.vocalSeparatorReady,
         reason: '',
         ...next,
         checked: true,
@@ -415,462 +279,6 @@ function useVttPreviewUrl({ segments, speakerNames, includeSpeaker, useTranslati
 }
 
 /**
- * Formats extraction completion summary for status text and notification toasts.
- * @param {number} segmentCount - Extracted segment count.
- * @param {number} speakerCount - Detected speaker count.
- * @param {string} elapsed - Formatted elapsed seconds string.
- * @returns {string} Summary copy with singular/plural segment noun.
- */
-export function buildExtractSummary(segmentCount, speakerCount, elapsed, verificationSummary = null) {
-  const segmentLabel = segmentCount === 1 ? 'segment' : 'segments';
-  const spkNote = speakerCount > 1 ? ` (${speakerCount} speakers)` : '';
-  const extras = [];
-  const recovered = Number(verificationSummary?.fallbackApplied) || 0;
-  const suggestions = Number(verificationSummary?.suggestions) || 0;
-  if (recovered > 0) extras.push(`${recovered} recovered by Whisper`);
-  if (suggestions > 0) extras.push(`${suggestions} Whisper ${suggestions === 1 ? 'suggestion' : 'suggestions'}`);
-  const suffix = extras.length ? ` · ${extras.join(' · ')}` : '';
-  return `Extracted ${segmentCount} subtitle ${segmentLabel}${spkNote} in ${elapsed}s${suffix}.`;
-}
-
-function applyExtractedSubtitleResult(prev, res, targetLanguage, elapsed) {
-  const detectedLanguage = res.language || prev.options.sourceLanguage;
-  const segments = Array.isArray(res.segments) ? res.segments : [];
-  const hasSegmentTranslation = hasAnyTranslatedText(segments);
-  const rawTarget = res.translatedLanguage || targetLanguage;
-  const resolvedTarget = rawTarget ? normalizeTargetLanguageCode(rawTarget) : '';
-  const hasTranslated = Boolean(resolvedTarget) && !isSameSubtitleLanguage(detectedLanguage, resolvedTarget) && hasSegmentTranslation;
-  const speakerCount = Array.isArray(res.speakers) ? res.speakers.length : collectUniqueSpeakers(segments).length;
-  const nextIncludeSpeaker = (prev.options.detectSpeakers || speakerCount > 1) ? prev.options.includeSpeaker : false;
-  const nextTargetOption = pickDefaultTargetLanguage(detectedLanguage, prev.options.targetLanguage);
-  return {
-    ...prev,
-    jobId: res.jobId || '',
-    detectedLanguage,
-    isAudioOnly: Boolean(res.isAudioOnly) || isAudioOnlyFile(prev.videoFile),
-    hasAudioStream: res.hasAudioStream !== false,
-    videoSize: res.videoSize !== undefined ? res.videoSize : prev.videoSize,
-    segments,
-    hasTranslation: hasSegmentTranslation,
-    translatedLanguage: hasSegmentTranslation ? (resolvedTarget || prev.options.targetLanguage) : '',
-    speakerNames: {},
-    options: {
-      ...prev.options,
-      targetLanguage: nextTargetOption,
-      includeSpeaker: nextIncludeSpeaker,
-      previewMode: hasTranslated ? 'translated' : 'original',
-      spillApprovals: DEFAULT_OPTIONS.spillApprovals,
-    },
-    busyAction: '',
-    status: { message: buildExtractSummary(segments.length, speakerCount, elapsed, res.verificationSummary), error: false },
-  };
-}
-
-function toMediaTerminologyPayload(effectiveTerms) {
-  if (!Array.isArray(effectiveTerms) || effectiveTerms.length === 0) return null;
-  const filtered = effectiveTerms
-    .filter(item => item && item.category !== TERM_CATEGORIES.PRONUNCIATION && item.status === 'approved' && item.enabled !== false && !item.isDisabledInProject)
-    .map(item => ({
-      id: item.id,
-      category: item.category,
-      status: item.status,
-      enabled: true,
-      term: item.term,
-      variants: Array.isArray(item.variants) ? [...item.variants] : [],
-      translation: item.translation || '',
-      preserveInTranslation: Boolean(item.preserveInTranslation),
-      sourceLanguage: item.sourceLanguage || '',
-      targetLanguage: item.targetLanguage || '',
-      caseSensitive: Boolean(item.caseSensitive),
-      scope: item.scope || 'global',
-      isDisabledInProject: false,
-    }));
-  return filtered.length > 0 ? filtered : null;
-}
-
-function useSubtitleAsyncActions({ state, stateRef, setState, setBusyMeta, setActiveSegmentId, mediaDuration, setMediaDuration, bumpTranscriptEpoch, effectiveIncludeSpeaker, hasSubtitleText, effectiveTermsRef, gateway, abortRef, health, refreshHealth, markOnline, onNotify, onUnlockSound }) {
-  const cancel = useCallback(() => {
-    abortRef.current?.abort();
-  }, [abortRef]);
-
-  const extractSubtitles = useCallback(async () => {
-    const live = stateRef?.current ?? state;
-    if (!live.videoFile) return;
-    const relinkingProject = Boolean(!live.jobId && live.segments.length);
-    const hadTranslation = Boolean(live.hasTranslation);
-    const hadTranslatedLanguage = live.translatedLanguage;
-    const targetLanguage = normalizeTargetLanguageCode(live.options.targetLanguage);
-    const shouldTranslate = Boolean(live.options.translateToKhmer)
-      && !isSameSubtitleLanguage(live.options.sourceLanguage, targetLanguage);
-    const diarize = Boolean(live.options.detectSpeakers) && live.options.speakerCount !== '1';
-    const numSpeakers = diarize ? (Number(live.options.speakerCount) || 0) : 1;
-    await runSubtitleTask({
-      abortRef, setState, setBusyMeta, busyAction: 'extract',
-      baseMessage: relinkingProject
-        ? 'Linking video to the saved subtitle project…'
-        : diarize ? 'Extracting subtitles & detecting speakers…' : 'Extracting subtitles…',
-      cancelMessage: 'Subtitle extraction cancelled.',
-      errorTitle: relinkingProject ? 'Video relink failed' : 'Subtitle extraction failed',
-      fallbackError: relinkingProject ? 'Could not link video to the saved subtitle project.' : 'Subtitle extraction failed.',
-      resetTranslationOnStart: !relinkingProject,
-      hadTranslation,
-      hadTranslatedLanguage,
-      onError: () => void refreshHealth(),
-      onNotify, onUnlockSound,
-      run: async (signal, elapsedSecs) => {
-        const isOnline = typeof navigator !== 'undefined' && typeof navigator.onLine === 'boolean' ? navigator.onLine : true;
-        if (!relinkingProject) {
-          assertExtractionOfflineReady(state.options, health.models, isOnline);
-        }
-        const res = await gateway.transcribeVideo({
-          file: state.videoFile,
-          language: state.options.sourceLanguage,
-          numSpeakers: relinkingProject ? 1 : numSpeakers,
-          diarize: relinkingProject ? false : diarize,
-          doubleCheck: relinkingProject ? false : Boolean(state.options.doubleCheckKhmer),
-          translateTo: relinkingProject ? '' : shouldTranslate ? targetLanguage : '',
-          translateToKhmer: !relinkingProject && shouldTranslate && targetLanguage === 'khm_Khmr',
-          terminology: relinkingProject ? null : toMediaTerminologyPayload(effectiveTermsRef?.current),
-          signal,
-        });
-        assertNotAborted(signal);
-        markOnline();
-        const elapsed = elapsedSecs();
-        const segs = Array.isArray(res.segments) ? res.segments : [];
-        const spkCount = Array.isArray(res.speakers) ? res.speakers.length : collectUniqueSpeakers(segs).length;
-        const probedDur = Number(res.duration);
-        if (Number.isFinite(probedDur) && probedDur > 0) setMediaDuration?.(probedDur);
-        setActiveSegmentId('');
-        if (relinkingProject) {
-          setState(prev => ({
-            ...prev,
-            jobId: res.jobId || '',
-            hasAudioStream: res.hasAudioStream !== false,
-            videoSize: res.videoSize || prev.videoSize,
-            hasTranslation: prev.hasTranslation,
-            translatedLanguage: prev.translatedLanguage,
-            busyAction: '',
-            status: { message: `Video linked to saved project in ${elapsed}s. Existing subtitle edits were preserved.`, error: false },
-          }));
-          onNotify?.({ kind: 'success', title: 'Video linked', message: 'Saved subtitle edits are ready for MP4 burn-in.' });
-          return;
-        }
-        bumpTranscriptEpoch?.();
-        setState(prev => applyExtractedSubtitleResult(prev, res, shouldTranslate ? targetLanguage : '', elapsed));
-        onNotify?.({ kind: 'success', title: 'Subtitles ready', message: buildExtractSummary(segs.length, spkCount, elapsed, res.verificationSummary) });
-      },
-    });
-  }, [state.videoFile, state.jobId, state.segments.length, state.options, state.hasTranslation, state.translatedLanguage, stateRef, gateway, abortRef, setState, setBusyMeta, setActiveSegmentId, setMediaDuration, bumpTranscriptEpoch, refreshHealth, markOnline, onNotify, onUnlockSound]);
-
-  const translateNow = useCallback(async () => {
-    if (!state.segments.length) return;
-    const sourceLang = state.detectedLanguage && state.detectedLanguage !== 'auto' ? state.detectedLanguage : state.options.sourceLanguage;
-    const targetLanguage = normalizeTargetLanguageCode(state.options.targetLanguage);
-    const targetMeta = resolveTargetLanguageMeta(targetLanguage);
-    await runSubtitleTask({
-      abortRef, setState, setBusyMeta, busyAction: 'translate',
-      baseMessage: `Translating subtitles into ${targetMeta.shortLabel} offline…`,
-      cancelMessage: 'Translation cancelled.',
-      errorTitle: 'Translation failed',
-      fallbackError: 'Translation failed.',
-      onError: () => void refreshHealth(),
-      onNotify, onUnlockSound,
-      run: async (signal, elapsedSecs) => {
-        const isOnline = typeof navigator !== 'undefined' && typeof navigator.onLine === 'boolean' ? navigator.onLine : true;
-        assertFeatureOfflineReady({ featureId: 'translation', models: health.models, isOnline });
-        const res = await gateway.translateSegments({
-          segments: state.segments,
-          sourceLanguage: sourceLang === 'auto' ? 'en' : sourceLang,
-          targetLanguage,
-          terminology: toMediaTerminologyPayload(effectiveTermsRef?.current),
-          signal,
-        });
-        assertNotAborted(signal);
-        markOnline();
-        const summary = `Translated dialogue lines to ${targetMeta.shortLabel} in ${elapsedSecs()}s.`;
-        setState(prev => {
-          const nextSegments = mergeTranslatedCueList(prev.segments, res.segments);
-          return {
-            ...prev,
-            segments: nextSegments,
-            hasTranslation: nextSegments.length > 0,
-            translatedLanguage: nextSegments.length > 0 ? targetLanguage : '',
-            options: {
-              ...prev.options,
-              previewMode: prev.options.previewMode === 'bilingual' ? 'bilingual' : 'translated',
-              translateToKhmer: true,
-            },
-            busyAction: '',
-            status: { message: summary, error: false },
-          };
-        });
-        onNotify?.({ kind: 'success', title: `${targetMeta.shortLabel} translation ready`, message: summary });
-      },
-    });
-  }, [state.segments, state.detectedLanguage, state.options.sourceLanguage, state.options.targetLanguage, gateway, abortRef, setState, setBusyMeta, refreshHealth, markOnline, onNotify, onUnlockSound]);
-
-  const burnVideo = useCallback(async (overrides = null) => {
-    const throwOnError = Boolean(overrides?.throwOnError);
-    if (!state.videoFile || !state.jobId || !hasSubtitleText || state.isAudioOnly) {
-      if (throwOnError) {
-        throw new Error('Burned-in MP4 export requires a loaded video on the media server and non-empty subtitles.');
-      }
-      return;
-    }
-    await runSubtitleTask({
-      abortRef, setState, setBusyMeta, busyAction: 'burn',
-      baseMessage: 'Rendering MP4 with burned-in subtitles…',
-      cancelMessage: 'MP4 export cancelled.',
-      errorTitle: 'MP4 export failed',
-      fallbackError: 'Video subtitle burn-in failed.',
-      onError: () => void refreshHealth(),
-      onNotify, onUnlockSound,
-      throwOnError,
-      run: async (signal, elapsedSecs) => {
-        const isOnline = typeof navigator !== 'undefined' && typeof navigator.onLine === 'boolean' ? navigator.onLine : true;
-        assertFeatureOfflineReady({ featureId: 'burn_in', models: { burnIn: health.burnInSupported }, isOnline });
-        const defaultFlags = resolveTranslationFlags(state.hasTranslation, state.options.previewMode);
-        const sourceAudioLang = (state.detectedLanguage && state.detectedLanguage !== 'auto')
-          ? state.detectedLanguage
-          : (state.options.sourceLanguage && state.options.sourceLanguage !== 'auto' ? state.options.sourceLanguage : '');
-        const langInfo = resolvePresetLanguageInfo({
-          languageMode: overrides?.languageMode,
-          useTranslation: overrides?.useTranslation ?? defaultFlags.useTranslation,
-          bilingual: overrides?.bilingual ?? defaultFlags.bilingual,
-          detectedLanguage: sourceAudioLang,
-          translatedLanguage: state.translatedLanguage,
-          selectedTargetLanguage: state.options.targetLanguage,
-        });
-        if (!state.hasTranslation && (langInfo.useTranslation || langInfo.bilingual) && !hasAnyTranslatedText(state.segments)) {
-          throw new ValidationError('Translate at least one subtitle cue before burning translated or bilingual subtitles.', 'languageMode', 'MISSING_TRANSLATION_CUES');
-        }
-        const includeSpeaker = overrides?.includeSpeaker ?? effectiveIncludeSpeaker;
-        const audioLang = overrides?.audioLanguage ?? sourceAudioLang;
-        let blob;
-        try {
-          blob = await gateway.burnSubtitles({
-            jobId: state.jobId,
-            segments: state.segments,
-            speakerNames: state.speakerNames,
-            includeSpeaker,
-            useTranslation: langInfo.useTranslation,
-            bilingual: langInfo.bilingual,
-            subtitleStyle: state.options.subtitleStyle,
-            videoSize: state.videoSize || undefined,
-            ...(audioLang ? { audioLanguage: audioLang } : {}),
-            signal,
-          });
-        } catch (burnErr) {
-          if (burnErr?.status === 404) {
-            setState(prev => (prev.jobId ? { ...prev, jobId: '' } : prev));
-          }
-          throw burnErr;
-        }
-        assertNotAborted(signal);
-        markOnline();
-        const filename = overrides?.filename || formatPresetFilename(EXPORT_PRESET_IDS.VIDEO_BURNED_MP4, {
-          filenameStem: overrides?.filenameStem,
-          videoFileName: state.videoFile?.name || state.videoFileName,
-          projectTitle: state.projectTitle,
-        });
-        downloadBlobOrText({ data: blob, mimeType: 'video/mp4', filename });
-        const maxCueEnd = state.segments.reduce((m, s) => Math.max(m, Number(s?.end) || 0), 0);
-        const exportedDuration = (Number(mediaDuration) > 0 ? Number(mediaDuration) : maxCueEnd) || null;
-        const summary = `Exported MP4 with burned-in subtitles in ${elapsedSecs()}s.`;
-        setState(prev => ({
-          ...prev,
-          exportHistory: recordPresetExport(prev.exportHistory, EXPORT_PRESET_IDS.VIDEO_BURNED_MP4, {
-            filename,
-            durationSeconds: exportedDuration,
-            languageCode: langInfo.bcp47,
-            languageLabel: langInfo.label,
-            audioMode: VIDEO_AUDIO_MODES.ORIGINAL,
-            subtitleMode: VIDEO_SUBTITLE_MODES.BURNED,
-          }),
-          busyAction: '',
-          status: { message: summary, error: false },
-        }));
-        onNotify?.({ kind: 'success', title: 'MP4 exported', message: summary });
-      },
-    });
-  }, [state, mediaDuration, effectiveIncludeSpeaker, hasSubtitleText, health.burnInSupported, gateway, abortRef, setState, setBusyMeta, refreshHealth, markOnline, onNotify, onUnlockSound]);
-
-  return { cancel, extractSubtitles, translateNow, burnVideo };
-}
-
-function runTimingTransform({ stateRef, setState, onNotify, transform, successMessage }) {
-  try {
-    const nextSegments = transform(stateRef.current.segments);
-    setState(prev => ({ ...prev, segments: nextSegments, status: { message: successMessage, error: false } }));
-    return true;
-  } catch (err) {
-    const message = err?.message || 'Could not update cue timing.';
-    setState(prev => ({ ...prev, status: { message, error: true } }));
-    onNotify?.({ kind: 'error', title: 'Timing adjustment unavailable', message });
-    return false;
-  }
-}
-
-function useSegmentEditingActions({ segments, stateRef, setState, setActiveSegmentId, useTranslation, mediaDuration, onNotify }) {
-  const updateSegment = useCallback((segId, patch) => {
-    setState(prev => ({
-      ...prev,
-      hasTranslation: prev.hasTranslation || Boolean(patch?.translatedText?.trim()),
-      segments: prev.segments.map(seg => (seg.id === segId ? { ...seg, ...patch } : seg)),
-    }));
-  }, [setState]);
-
-  const deleteSegment = useCallback(segId => {
-    setActiveSegmentId(prev => (prev === segId ? '' : prev));
-    setState(prev => {
-      const nextSegments = deleteSubtitleSegment(prev.segments, segId);
-      const keepTrans = nextSegments.length > 0 && prev.hasTranslation;
-      return {
-        ...prev,
-        segments: nextSegments,
-        hasTranslation: keepTrans,
-        translatedLanguage: keepTrans ? prev.translatedLanguage : '',
-      };
-    });
-  }, [setState, setActiveSegmentId]);
-
-  const mergeSegmentWithNext = useCallback(segId => {
-    setState(prev => ({ ...prev, segments: mergeSubtitleSegmentWithNext(prev.segments, segId) }));
-  }, [setState]);
-
-  const splitSegment = useCallback((segId, ratio = 0.5) => {
-    setState(prev => ({ ...prev, segments: splitSubtitleSegment(prev.segments, segId, { ratio }) }));
-  }, [setState]);
-
-  const updateSegmentTiming = useCallback((segId, timingPatch, options = {}) => {
-    setState(prev => ({
-      ...prev,
-      segments: adjustSubtitleSegmentTiming(prev.segments, segId, timingPatch, options),
-    }));
-  }, [setState]);
-
-  const updateSegmentPause = useCallback((segId, pauseSec, options = {}) => {
-    setState(prev => ({
-      ...prev,
-      segments: adjustCuePause(prev.segments, segId, pauseSec, options),
-    }));
-  }, [setState]);
-
-  const resolveOverlaps = useCallback((options = {}) => {
-    setState(prev => ({
-      ...prev,
-      segments: resolveCueOverlaps(prev.segments, options),
-    }));
-  }, [setState]);
-
-  const extendSegmentToSpeech = useCallback((segId, clipDuration) => (
-    runTimingTransform({
-      stateRef, setState, onNotify,
-      transform: list => extendCueToSpeech(list, segId, clipDuration, { mediaDuration }),
-      successMessage: 'Extended subtitle cue interval to match speech duration.',
-    })
-  ), [stateRef, setState, mediaDuration, onNotify]);
-
-  const extendSegmentAndShift = useCallback((segId, clipDuration) => (
-    runTimingTransform({
-      stateRef, setState, onNotify,
-      transform: list => extendCueAndShiftLater(list, segId, clipDuration, { mediaDuration }),
-      successMessage: 'Extended cue and shifted later subtitles to resolve overlap.',
-    })
-  ), [stateRef, setState, mediaDuration, onNotify]);
-
-  const shiftSegmentEarlier = useCallback((segId, clipDuration, segmentClips = null) => (
-    runTimingTransform({
-      stateRef, setState, onNotify,
-      transform: list => shiftCueStartEarlier(list, segId, clipDuration, { mediaDuration, segmentClips }),
-      successMessage: 'Moved cue start earlier to fit speech duration.',
-    })
-  ), [stateRef, setState, mediaDuration, onNotify]);
-
-  const extendSafeMismatchSegments = useCallback(mismatches => {
-    const result = extendAllSafeMismatches(stateRef.current.segments, mismatches, { mediaDuration });
-    if (!result.fixedCount) return 0;
-    const msg = `Extended ${result.fixedCount} ${result.fixedCount === 1 ? 'cue' : 'cues'} to fit speech.`;
-    setState(prev => ({ ...prev, segments: result.segments, status: { message: msg, error: false } }));
-    onNotify?.({ kind: 'success', title: 'Cues updated', message: msg });
-    return result.fixedCount;
-  }, [stateRef, setState, mediaDuration, onNotify]);
-
-  const applySegmentSuggestion = useCallback(segId => {
-    setState(prev => ({
-      ...prev,
-      segments: prev.segments.map(seg => (
-        seg.id === segId && seg.altText?.trim()
-          ? { ...seg, text: seg.altText.trim(), altText: '', verifyReason: '' }
-          : seg
-      )),
-    }));
-  }, [setState]);
-
-  const dismissSegmentSuggestion = useCallback(segId => {
-    setState(prev => ({
-      ...prev,
-      segments: prev.segments.map(seg => (
-        seg.id === segId ? { ...seg, altText: '', verifyReason: '' } : seg
-      )),
-    }));
-  }, [setState]);
-
-  const countMatches = useCallback(
-    ({ findText, caseSensitive = false }) => countTextMatchesInSegments({ segments, findText, useTranslation, caseSensitive }),
-    [segments, useTranslation]
-  );
-
-  const findAndReplace = useCallback(({ findText, replaceText, caseSensitive = false }) => {
-    const result = replaceTextInSegments({ segments, findText, replaceText, useTranslation, caseSensitive });
-    if (!result.matchCount) {
-      setState(prev => ({ ...prev, status: { message: `No matches found for "${findText}".`, error: false } }));
-      return { matchCount: 0, segmentCount: 0 };
-    }
-    setState(prev => ({
-      ...prev,
-      segments: replaceTextInSegments({ segments: prev.segments, findText, replaceText, useTranslation, caseSensitive }).segments,
-      status: { message: `Replaced ${result.matchCount} occurrence(s) across ${result.segmentCount} segment(s).`, error: false },
-    }));
-    return { matchCount: result.matchCount, segmentCount: result.segmentCount };
-  }, [segments, setState, useTranslation]);
-
-  const attachSegmentVoiceTake = useCallback((segId, clipSpec) => {
-    setState(prev => {
-      const nextSegments = attachSubtitleClipTake(prev.segments, segId, clipSpec);
-      return nextSegments === prev.segments ? prev : { ...prev, segments: nextSegments };
-    });
-  }, [setState]);
-
-  const clearSegmentVoiceTakes = useCallback(segId => {
-    setState(prev => {
-      const nextSegments = clearSubtitleSegmentTakes(prev.segments, segId);
-      return nextSegments === prev.segments ? prev : { ...prev, segments: nextSegments };
-    });
-  }, [setState]);
-
-  return {
-    updateSegment,
-    deleteSegment,
-    mergeSegmentWithNext,
-    splitSegment,
-    updateSegmentTiming,
-    updateSegmentPause,
-    resolveOverlaps,
-    extendSegmentToSpeech,
-    extendSegmentAndShift,
-    shiftSegmentEarlier,
-    extendSafeMismatchSegments,
-    applySegmentSuggestion,
-    dismissSegmentSuggestion,
-    countMatches,
-    findAndReplace,
-    attachSegmentVoiceTake,
-    clearSegmentVoiceTakes,
-  };
-}
-
-/**
  * Coordinates Function 2 (Video -> Subtitles, Editing, Translation, Burn-in, and TTS handoff).
  * Inputs: `{ onStateChange, onNotify, onUnlockSound }`.
  * Outputs: state flags, refs, domain derived tracks, segment editors, and async handlers.
@@ -879,7 +287,7 @@ function useSegmentEditingActions({ segments, stateRef, setState, setActiveSegme
  * @param {{ onStateChange?: Function, onNotify?: Function, onUnlockSound?: Function }} [config] - Hook callbacks.
  * @returns {object} Subtitle workspace controller bundle.
  */
-export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidden = false, effectiveTermsRef = null } = {}) {
+export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidden = false, effectiveTermsRef = null, autoRestoreLatest = true } = {}) {
   const internalTermsRef = useRef([]);
   const activeEffectiveTermsRef = effectiveTermsRef || internalTermsRef;
   const services = useStudioServices();
@@ -889,19 +297,28 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
   const videoRef = useRef(null);
   const abortRef = useRef(null);
   const [busyMeta, setBusyMeta] = useState(null);
-  const [activeSegmentId, setActiveSegmentId] = useState('');
+  const [playbackStore] = useState(createSubtitlePlaybackStore);
+  const activeSegmentId = useStore(playbackStore, state => state.activeSegmentId);
+  const currentTime = useStore(playbackStore, state => state.currentTime);
+  const { setPlaybackPosition, setActiveSegmentId } = playbackStore.getState();
   const [ttsSpeakerId, setTtsSpeakerId] = useState('');
-  const [currentTime, setCurrentTime] = useState(0);
   const [mediaDuration, setMediaDuration] = useState(0);
   const [transcriptEpoch, setTranscriptEpoch] = useState(0);
   const bumpTranscriptEpoch = useCallback(() => setTranscriptEpoch(n => n + 1), []);
   const [state, setState] = useState({
     videoFile: null,
     videoFileName: null,
+    sourceAssetId: null,
+    sourceAsset: null,
+    sourceMediaFingerprint: null,
+    sourceMediaStatus: { state: 'empty', message: '' },
+    relinkSourceMedia: false,
+    sourceMediaChanged: false,
     videoUrl: '',
     isAudioOnly: false,
     hasAudioStream: true,
     jobId: '',
+    vocalSeparationJobId: '',
     detectedLanguage: '',
     videoSize: null,
     segments: [],
@@ -910,6 +327,7 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
     speakerNames: {},
     terminology: createEmptyProjectTerminology(),
     exportHistory: [],
+    history: createEmptySubtitleHistory(),
     projectId: '',
     projectTitle: '',
     revision: 1,
@@ -920,8 +338,27 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
   });
   const stateRef = useRef(state);
   stateRef.current = state;
+  const sourceMediaEpochRef = useRef(0);
+  const autosaveRef = useRef(null);
+  const sourceMediaPersistence = useSubtitleSourceMediaPersistence({
+    stateRef,
+    setState,
+    sourceMediaEpochRef,
+    autosaveRef,
+    services,
+  });
+  const {
+    ensureSourceMediaPersisted,
+    invalidatePendingUpload,
+    prepareForProjectTransition,
+    persistCurrentProject,
+    preserveSourceMediaForNewProject,
+  } = sourceMediaPersistence;
 
-  useEffect(() => () => abortRef.current?.abort(), []);
+  useEffect(() => () => {
+    abortRef.current?.abort();
+    sourceMediaEpochRef.current += 1;
+  }, []);
   useEffect(() => () => revokeUrl(state.videoUrl), [state.videoUrl]);
 
   useEffect(() => {
@@ -975,65 +412,11 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
     language: previewLanguageMeta.bcp47,
   });
 
-  const selectVideoFile = useCallback(file => {
-    if (!file) return { accepted: false, relinked: false };
-    if (!ALLOWED_EXT_PATTERN.test(file.name || '') && !String(file.type || '').startsWith('video/') && !String(file.type || '').startsWith('audio/')) {
-      const msg = 'Choose a valid video or audio file (.mp4, .mov, .mkv, .webm, .wav, .mp3).';
-      setState(prev => ({ ...prev, status: { message: msg, error: true } }));
-      onNotify?.({ kind: 'error', title: 'Unsupported file', message: msg });
-      return { accepted: false, relinked: false };
-    }
-    if (file.size > MAX_CLIENT_VIDEO_BYTES) {
-      const msg = 'Media exceeds the 500 MB local processing cap.';
-      setState(prev => ({ ...prev, status: { message: msg, error: true } }));
-      onNotify?.({ kind: 'error', title: 'File too large', message: msg });
-      return { accepted: false, relinked: false };
-    }
-    const controller = abortRef.current;
-    abortRef.current = null;
-    controller?.abort();
-    const nextUrl = typeof URL !== 'undefined' ? URL.createObjectURL(file) : '';
-    const audioOnly = isAudioOnlyFile(file);
-    setBusyMeta(null);
-    setActiveSegmentId('');
-    setTtsSpeakerId('');
-    setCurrentTime(0);
-    setMediaDuration(0);
-    const cur = stateRef.current;
-    const isReattachingMedia = Boolean(!cur.videoFile && (cur.projectId || cur.videoFileName || cur.segments.length));
-    if (!isReattachingMedia) bumpTranscriptEpoch();
-    setState(prev => {
-      const keepExistingWork = Boolean(!prev.videoFile && (prev.projectId || prev.videoFileName || prev.segments.length));
-      const defaultPreview = prev.options.translateToKhmer && !isSameSubtitleLanguage(prev.options.sourceLanguage, prev.options.targetLanguage)
-        ? 'translated'
-        : 'original';
-      return {
-        ...prev,
-        videoFile: file,
-        videoFileName: file.name || null,
-        videoUrl: nextUrl,
-        isAudioOnly: audioOnly,
-        hasAudioStream: true,
-        jobId: '',
-        detectedLanguage: keepExistingWork ? prev.detectedLanguage : '',
-        videoSize: null,
-        segments: keepExistingWork ? prev.segments : [],
-        hasTranslation: keepExistingWork ? prev.hasTranslation : false,
-        translatedLanguage: keepExistingWork ? prev.translatedLanguage : '',
-        speakerNames: keepExistingWork ? prev.speakerNames : {},
-        exportHistory: keepExistingWork ? prev.exportHistory : [],
-        busyAction: '',
-        options: {
-          ...prev.options,
-          includeSpeaker: (keepExistingWork || prev.options.detectSpeakers) ? prev.options.includeSpeaker : false,
-          previewMode: keepExistingWork ? prev.options.previewMode : defaultPreview,
-          spillApprovals: keepExistingWork ? prev.options.spillApprovals : DEFAULT_OPTIONS.spillApprovals,
-        },
-        status: { message: `Loaded ${file.name}. Ready to extract subtitles.`, error: false },
-      };
-    });
-    return { accepted: true, relinked: isReattachingMedia };
-  }, [onNotify, bumpTranscriptEpoch]);
+  const selectVideoFile = useSubtitleMediaSelection({
+    stateRef, setState, sourceMediaEpochRef, abortRef, invalidatePendingUpload,
+    prepareMediaReplacement: sourceMediaPersistence.prepareMediaReplacement,
+    setBusyMeta, setPlaybackPosition, setTtsSpeakerId, setMediaDuration, onNotify,
+  });
 
   const importSubtitleFile = useCallback(async file => {
     try {
@@ -1062,6 +445,7 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
         hasTranslation: false,
         translatedLanguage: '',
         speakerNames,
+        history: createEmptySubtitleHistory(),
         options: { ...prev.options, previewMode: 'original', spillApprovals: DEFAULT_OPTIONS.spillApprovals },
         status: { message: `Imported ${segments.length} subtitle cues from ${file.name}.`, error: false },
       }));
@@ -1078,26 +462,34 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
       onNotify?.({ kind: 'error', title: 'Subtitle import failed', message });
       return false;
     }
-  }, [onNotify, services, bumpTranscriptEpoch]);
+  }, [onNotify, services, bumpTranscriptEpoch, setActiveSegmentId]);
 
   const clearWorkspace = useCallback(() => {
+    sourceMediaEpochRef.current += 1;
+    invalidatePendingUpload();
     const controller = abortRef.current;
     abortRef.current = null;
     controller?.abort();
     setBusyMeta(null);
-    setActiveSegmentId('');
+    setPlaybackPosition(0, '');
     setTtsSpeakerId('');
-    setCurrentTime(0);
     setMediaDuration(0);
     bumpTranscriptEpoch();
     setState(prev => ({
       ...prev,
       videoFile: null,
       videoFileName: null,
+      sourceAssetId: null,
+      sourceAsset: null,
+      sourceMediaFingerprint: null,
+      sourceMediaStatus: { state: 'empty', message: '' },
+      relinkSourceMedia: false,
+      sourceMediaChanged: false,
       videoUrl: '',
       isAudioOnly: false,
       hasAudioStream: true,
       jobId: '',
+      vocalSeparationJobId: '',
       detectedLanguage: '',
       videoSize: null,
       segments: [],
@@ -1106,13 +498,15 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
       speakerNames: {},
       terminology: createEmptyProjectTerminology(),
       exportHistory: [],
+      history: createEmptySubtitleHistory(),
       projectId: '',
       projectTitle: '',
+      revision: 1,
       busyAction: '',
-      options: { ...prev.options, spillApprovals: DEFAULT_OPTIONS.spillApprovals },
+      options: { ...prev.options, separateVocals: false, spillApprovals: DEFAULT_OPTIONS.spillApprovals },
       status: { message: '', error: false },
     }));
-  }, [bumpTranscriptEpoch]);
+  }, [bumpTranscriptEpoch, invalidatePendingUpload, setPlaybackPosition]);
 
   const updateOption = useCallback((key, value) => {
     setState(prev => {
@@ -1144,6 +538,14 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
     }));
   }, []);
 
+  const applySubtitleStylePreset = useCallback(style => {
+    if (!style || typeof style !== 'object') return;
+    setState(prev => ({
+      ...prev,
+      options: { ...prev.options, subtitleStyle: { ...prev.options.subtitleStyle, ...style } },
+    }));
+  }, []);
+
   const updateSpeakerName = useCallback((speakerId, name) => {
     setState(prev => ({ ...prev, speakerNames: { ...prev.speakerNames, [speakerId]: name } }));
   }, []);
@@ -1156,20 +558,18 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
       el.currentTime = safeSec;
       void el.play?.().catch(err => services?.logger?.debug?.('useVideoSubtitles.seekToSegment', err?.message || 'Playback skipped'));
     }
-    setCurrentTime(safeSec);
     const targetId = segmentId || findActiveSegmentId(state.segments, safeSec);
-    if (targetId) setActiveSegmentId(targetId);
-  }, [services, state.segments]);
+    setPlaybackPosition(safeSec, targetId || undefined);
+  }, [services, state.segments, setPlaybackPosition]);
 
   const seekToTime = useCallback(seconds => {
     const el = videoRef.current;
     if (!Number.isFinite(seconds)) return;
     const safeSec = Math.max(0, seconds);
     if (el) el.currentTime = safeSec;
-    setCurrentTime(safeSec);
     const nextId = findActiveSegmentId(state.segments, safeSec);
-    setActiveSegmentId(prev => (prev === nextId ? prev : nextId));
-  }, [state.segments]);
+    setPlaybackPosition(safeSec, nextId);
+  }, [state.segments, setPlaybackPosition]);
 
   const handleVideoMetadata = useCallback(videoEl => {
     const width = Number(videoEl?.videoWidth) || 0;
@@ -1182,12 +582,11 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
 
   const handleVideoTimeUpdate = useCallback((currTime, dur) => {
     if (Number.isFinite(currTime)) {
-      setCurrentTime(currTime);
       const nextId = findActiveSegmentId(state.segments, currTime);
-      setActiveSegmentId(prev => (prev === nextId ? prev : nextId));
+      setPlaybackPosition(currTime, nextId);
     }
     if (Number.isFinite(dur) && dur > 0) setMediaDuration(dur);
-  }, [state.segments]);
+  }, [state.segments, setPlaybackPosition]);
 
   const recordExportHistory = useCallback((presetId, spec = {}) => {
     setState(prev => ({
@@ -1307,8 +706,131 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
   }, []);
 
   const clearExpiredJobId = useCallback(() => {
-    setState(prev => (prev.jobId ? { ...prev, jobId: '' } : prev));
+    setState(prev => (
+      prev.jobId
+        ? {
+          ...prev,
+          jobId: '',
+          vocalSeparationJobId: '',
+          relinkSourceMedia: Boolean(prev.segments.length && prev.videoFile && !prev.sourceMediaChanged),
+        }
+        : prev
+    ));
   }, []);
+
+  const hydrateSourceMediaAsset = useCallback(async ({ projectId, assetId, epoch, snapshot }) => {
+    const isCurrent = () => (
+      sourceMediaEpochRef.current === epoch
+      && stateRef.current.projectId === projectId
+      && stateRef.current.sourceAssetId === assetId
+    );
+    const setRestoreState = next => {
+      if (!isCurrent()) return;
+      const updated = { ...stateRef.current, ...next };
+      stateRef.current = updated;
+      setState(prev => (
+        prev.projectId === projectId && prev.sourceAssetId === assetId
+          ? { ...prev, ...next }
+          : prev
+      ));
+    };
+
+    try {
+      const assetRepository = services?.assetRepository;
+      if (typeof assetRepository?.getAssetBinary !== 'function') {
+        throw new Error('Media storage is unavailable. Re-link the source file or try again when storage is ready.');
+      }
+      const binary = await assetRepository.getAssetBinary(assetId);
+      if (!isCurrent()) return false;
+      if (!binary) {
+        const message = 'Saved source media is missing. Re-link the original file to preview or process it; subtitle text exports remain available.';
+        setRestoreState({
+          sourceMediaStatus: { state: 'missing', message },
+          status: { message, error: true },
+        });
+        return false;
+      }
+
+      const file = createSourceMediaFile(binary, snapshot);
+      const actualFingerprint = await fingerprintMediaFile(file);
+      const savedFingerprint = snapshot?.payload?.sourceMediaFingerprint || null;
+      const restoredIdentity = classifySourceMediaIdentity({
+        savedFingerprint,
+        candidateFingerprint: actualFingerprint,
+      });
+      const identityMismatch = Boolean(savedFingerprint)
+        && restoredIdentity !== SOURCE_MEDIA_IDENTITY.SAME;
+      const videoUrl = typeof URL?.createObjectURL === 'function' ? URL.createObjectURL(file) : '';
+      if (!isCurrent()) {
+        revokeUrl(videoUrl);
+        return false;
+      }
+      setRestoreState({
+        videoFile: file,
+        videoFileName: file.name || snapshot?.payload?.videoFileName || null,
+        sourceMediaFingerprint: actualFingerprint || savedFingerprint,
+        ...(identityMismatch ? { sourceMediaChanged: true } : {}),
+        videoUrl,
+        isAudioOnly: isAudioOnlyFile(file),
+        hasAudioStream: true,
+        sourceMediaStatus: {
+          state: 'ready',
+          message: identityMismatch
+            ? `The restored media does not match the project's saved fingerprint. Review the subtitles before processing.`
+            : `Restored ${file.name || 'saved media'} from project storage.`,
+        },
+        status: {
+          message: identityMismatch
+            ? 'Saved media identity changed; review the source and current subtitles.'
+            : `Source media restored: ${file.name || 'saved media'}.`,
+          error: identityMismatch,
+        },
+      });
+      return true;
+    } catch (error) {
+      if (!isCurrent()) return false;
+      const message = error?.message || 'Saved source media could not be restored. Retry or re-link the original file.';
+      services?.logger?.warn?.('useVideoSubtitles.restoreSourceMedia', message, { projectId, assetId });
+      setRestoreState({
+        sourceMediaStatus: { state: 'error', message },
+        status: { message, error: true },
+      });
+      return false;
+    }
+  }, [services]);
+
+  const retrySourceMediaRestore = useCallback(async () => {
+    const current = stateRef.current;
+    if (!current.sourceAssetId) {
+      const message = 'This project has no saved source-media asset. Choose the original video or audio file to re-link it.';
+      setState(prev => ({
+        ...prev,
+        sourceMediaStatus: { state: 'missing', message },
+        status: { message, error: true },
+      }));
+      return false;
+    }
+    const epoch = ++sourceMediaEpochRef.current;
+    const snapshot = {
+      id: current.projectId,
+      sourceAssetId: current.sourceAssetId,
+      sourceAsset: current.sourceAsset,
+      payload: {
+        videoFileName: current.videoFileName,
+        sourceMediaFingerprint: current.sourceMediaFingerprint,
+      },
+    };
+    setState(prev => ({
+      ...prev,
+      sourceMediaStatus: { state: 'restoring', message: 'Restoring saved source media…' },
+    }));
+    return hydrateSourceMediaAsset({
+      projectId: current.projectId,
+      assetId: current.sourceAssetId,
+      epoch,
+      snapshot,
+    });
+  }, [hydrateSourceMediaAsset]);
 
   const loadProjectFromSnapshot = useCallback(snapshot => {
     if (!snapshot) return;
@@ -1317,21 +839,43 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
     const payload = snapshot.payload || {};
     const title = snapshot.title || snapshot.name || 'Untitled project';
     const snapshotDuration = Number(payload.mediaDuration);
-    setActiveSegmentId('');
-    setCurrentTime(0);
+    const projectId = snapshot.id || '';
+    const sourceAssetId = snapshot.sourceAssetId || snapshot.sourceAsset?.id || null;
+    const videoFileName = typeof payload.videoFileName === 'string' ? payload.videoFileName : null;
+    const sourceMediaFingerprint = typeof payload.sourceMediaFingerprint === 'string'
+      ? payload.sourceMediaFingerprint
+      : null;
+    const epoch = ++sourceMediaEpochRef.current;
+    invalidatePendingUpload();
+    const activeTask = abortRef.current;
+    abortRef.current = null;
+    activeTask?.abort();
+    setBusyMeta(null);
+    setPlaybackPosition(0, '');
     setMediaDuration(Number.isFinite(snapshotDuration) && snapshotDuration > 0 ? snapshotDuration : 0);
     bumpTranscriptEpoch();
-    setState(prev => ({
-      ...prev,
-      projectId: snapshot.id || '',
+    const nextState = {
+      ...stateRef.current,
+      projectId,
       projectTitle: title,
       revision: snapshot.revision || 1,
+      sourceAssetId,
+      sourceAsset: snapshot.sourceAsset || null,
+      sourceMediaFingerprint,
       videoFile: null,
-      videoFileName: typeof payload.videoFileName === 'string' ? payload.videoFileName : null,
+      videoFileName,
       videoUrl: '',
-      isAudioOnly: false,
+      isAudioOnly: snapshot.sourceAsset?.kind === 'audio',
       hasAudioStream: true,
       jobId: '',
+      vocalSeparationJobId: '',
+      relinkSourceMedia: Boolean(
+        sourceAssetId
+        && (payload.segments?.length || snapshot.segments?.length)
+        && !payload.sourceReviewRequired
+      ),
+      sourceMediaChanged: Boolean(payload.sourceReviewRequired),
+      busyAction: '',
       detectedLanguage: payload.detectedLanguage || '',
       segments: Array.isArray(payload.segments) ? payload.segments : (Array.isArray(snapshot.segments) ? snapshot.segments : []),
       hasTranslation: Boolean(payload.hasTranslation),
@@ -1339,10 +883,26 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
       speakerNames: typeof payload.speakerNames === 'object' && payload.speakerNames ? payload.speakerNames : {},
       terminology: normalizeProjectTerminology(snapshot.terminology ?? payload.terminology ?? payload.subtitleOptions?.terminology),
       exportHistory: normalizeExportHistory(snapshot.exportHistory ?? payload.exportHistory ?? payload.subtitleOptions?.exportHistory),
-      options: normalizeRestoredSubtitleOptions(payload.subtitleOptions, prev.options),
-      status: { message: `Project loaded: ${title}`, error: false },
-    }));
-  }, [bumpTranscriptEpoch]);
+      history: createEmptySubtitleHistory(),
+      options: normalizeRestoredSubtitleOptions(payload.subtitleOptions, stateRef.current.options),
+      sourceMediaStatus: sourceAssetId
+        ? { state: 'restoring', message: 'Restoring saved source media…' }
+        : videoFileName
+          ? { state: 'missing', message: 'This project has no durable source-media asset. Re-link the original file to preview or process it.' }
+          : { state: 'empty', message: '' },
+      status: {
+        message: sourceAssetId
+          ? `Project loaded: ${title}. Restoring its saved media…`
+          : `Project loaded: ${title}`,
+        error: false,
+      },
+    };
+    stateRef.current = nextState;
+    setState(nextState);
+    if (sourceAssetId) {
+      void hydrateSourceMediaAsset({ projectId, assetId: sourceAssetId, epoch, snapshot });
+    }
+  }, [bumpTranscriptEpoch, hydrateSourceMediaAsset, invalidatePendingUpload, setPlaybackPosition]);
 
   const applyExternalProjectUpdate = useCallback(snapshot => {
     if (!snapshot) return;
@@ -1361,7 +921,14 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
         segments: nextSegments ?? prev.segments,
         hasTranslation: payload.hasTranslation !== undefined ? Boolean(payload.hasTranslation) : prev.hasTranslation,
         translatedLanguage: payload.translatedLanguage || prev.translatedLanguage,
+        sourceMediaChanged: payload.sourceReviewRequired !== undefined
+          ? Boolean(payload.sourceReviewRequired)
+          : prev.sourceMediaChanged,
+        sourceMediaFingerprint: payload.sourceMediaFingerprint !== undefined
+          ? payload.sourceMediaFingerprint
+          : prev.sourceMediaFingerprint,
         speakerNames: typeof payload.speakerNames === 'object' && payload.speakerNames ? payload.speakerNames : prev.speakerNames,
+        history: nextSegments !== null ? createEmptySubtitleHistory() : prev.history,
         options: rawOpts ? normalizeRestoredSubtitleOptions(rawOpts, prev.options) : prev.options,
         terminology: snapshot.terminology !== undefined || payload.terminology !== undefined
           ? normalizeProjectTerminology(snapshot.terminology ?? payload.terminology ?? payload.subtitleOptions?.terminology)
@@ -1374,7 +941,7 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
   }, []);
 
   useEffect(() => {
-    if (!projectRepository) {
+    if (!autoRestoreLatest || !projectRepository) {
       setState(prev => ({ ...prev, projectsReady: true }));
       return undefined;
     }
@@ -1397,41 +964,35 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
     };
     void restoreLatestProject();
     return () => { active = false; };
-  }, [projectRepository, loadProjectFromSnapshot, services]);
+  }, [autoRestoreLatest, projectRepository, loadProjectFromSnapshot, services]);
 
-  const buildProjectSnapshot = useCallback(() => createSubtitleProjectSnapshot({
-    id: state.projectId || undefined,
-    title: state.projectTitle || state.videoFileName || state.videoFile?.name || 'Untitled project',
-    videoFileName: state.videoFileName || state.videoFile?.name || null,
-    mediaDuration: Number.isFinite(Number(mediaDuration)) && Number(mediaDuration) > 0 ? Number(mediaDuration) : undefined,
-    segments: state.segments,
-    speakerNames: state.speakerNames,
-    subtitleOptions: state.options,
-    detectedLanguage: state.detectedLanguage,
-    translatedLanguage: state.translatedLanguage,
-    hasTranslation: state.hasTranslation,
-    terminology: state.terminology,
-    exportHistory: state.exportHistory,
-  }), [
-    state.projectId,
-    state.projectTitle,
-    state.videoFileName,
-    state.videoFile?.name,
-    mediaDuration,
-    state.segments,
-    state.speakerNames,
-    state.options,
-    state.detectedLanguage,
-    state.translatedLanguage,
-    state.hasTranslation,
-    state.terminology,
-    state.exportHistory,
-  ]);
+  const buildProjectSnapshot = useCallback(() => {
+    const current = stateRef.current;
+    return createSubtitleProjectSnapshot({
+      id: current.projectId || undefined,
+      title: current.projectTitle || current.videoFileName || current.videoFile?.name || 'Untitled project',
+      videoFileName: current.videoFileName || current.videoFile?.name || null,
+      sourceAssetId: current.sourceAssetId || null,
+      sourceAsset: current.sourceAsset || null,
+      sourceMediaFingerprint: current.sourceMediaFingerprint || null,
+      mediaDuration: Number.isFinite(Number(mediaDuration)) && Number(mediaDuration) > 0 ? Number(mediaDuration) : undefined,
+      segments: current.segments,
+      speakerNames: current.speakerNames,
+      subtitleOptions: current.options,
+      detectedLanguage: current.detectedLanguage,
+      translatedLanguage: current.translatedLanguage,
+      hasTranslation: current.hasTranslation,
+      sourceReviewRequired: current.sourceMediaChanged,
+      terminology: current.terminology,
+      exportHistory: current.exportHistory,
+    });
+  }, [mediaDuration]);
 
   const buildSnapshot = useCallback(() => {
-    if (!state.projectId && !state.videoFileName && !state.segments.length) return null;
+    const current = stateRef.current;
+    if (!current.projectId && !current.videoFileName && !current.videoFile && !current.segments.length && !current.sourceAssetId) return null;
     return buildProjectSnapshot();
-  }, [state.projectId, state.videoFileName, state.segments.length, buildProjectSnapshot]);
+  }, [buildProjectSnapshot]);
 
   const autosave = useProjectAutosave({
     projectId: state.projectId,
@@ -1443,6 +1004,10 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
     deps: [
       state.segments,
       state.videoFileName,
+      state.sourceAssetId,
+      state.sourceAsset,
+      state.sourceMediaFingerprint,
+      state.sourceMediaChanged,
       mediaDuration,
       state.speakerNames,
       state.options,
@@ -1455,6 +1020,7 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
     hidden,
     projectRepository,
     logger: services?.logger,
+    beforeSave: () => ensureSourceMediaPersisted({ markDirty: false }),
     onSaveSuccess: saved => {
       const nextId = saved?.id;
       const nextTitle = saved?.title || state.projectTitle || buildSnapshot()?.title;
@@ -1473,11 +1039,11 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
       });
     },
   });
+  autosaveRef.current = autosave;
 
   const handleRestoreDraft = useCallback(snapshot => {
-    autosave.resetProject(snapshot?.id || '', snapshot?.revision || 1);
+    autosave.resetProject(snapshot?.id || '', snapshot?.revision || 1, { saveAfterRestore: true });
     loadProjectFromSnapshot(snapshot);
-    autosave.markDirty();
   }, [autosave, loadProjectFromSnapshot]);
 
   const currentProjectSnapshot = useMemo(() => ({
@@ -1489,15 +1055,17 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
     segments: state.segments,
     terminology: state.terminology,
     exportHistory: state.exportHistory,
-    payload: {
-      segments: state.segments,
-      videoFileName: state.videoFileName,
-      speakerNames: state.speakerNames,
+      payload: {
+        segments: state.segments,
+        videoFileName: state.videoFileName,
+        sourceReviewRequired: Boolean(state.sourceMediaChanged),
+        sourceMediaFingerprint: state.sourceMediaFingerprint || null,
+        speakerNames: state.speakerNames,
       subtitleOptions: state.options,
       terminology: state.terminology,
       exportHistory: state.exportHistory,
     },
-  }), [state.projectId, state.projectTitle, state.revision, state.sourceAssetId, state.sourceAsset, state.segments, state.videoFileName, state.speakerNames, state.options, state.terminology, state.exportHistory]);
+  }), [state.projectId, state.projectTitle, state.revision, state.sourceAssetId, state.sourceAsset, state.sourceMediaFingerprint, state.segments, state.videoFileName, state.speakerNames, state.options, state.terminology, state.exportHistory, state.sourceMediaChanged]);
 
   const recovery = useProjectRecovery({
     projectId: state.projectId,
@@ -1511,9 +1079,81 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
     onNotify,
   });
 
-  const persistCurrentProject = useCallback(async () => {
-    return autosave.saveNow();
-  }, [autosave]);
+  const conflictResolution = useProjectConflictResolution({
+    autosave,
+    projectRepository,
+    workspace: 'subtitles',
+    buildSnapshot,
+    prepareSnapshotForNewProject: async () => {
+      const persisted = await ensureSourceMediaPersisted({
+        markDirty: false,
+        requireAvailable: true,
+      });
+      if (!persisted) throw new Error('Source media could not be preserved for the new project.');
+      return buildProjectSnapshot();
+    },
+    onSaveAsNew: (saved, forkSnapshot) => {
+      const current = stateRef.current;
+      const next = {
+        ...current,
+        projectId: saved.id,
+        projectTitle: saved.title || current.projectTitle,
+        revision: saved.revision || 1,
+        sourceAssetId: saved.sourceAssetId || forkSnapshot.sourceAssetId || current.sourceAssetId,
+        sourceAsset: saved.sourceAsset || forkSnapshot.sourceAsset || current.sourceAsset,
+      };
+      stateRef.current = next;
+      setState(prev => ({
+        ...prev,
+        projectId: next.projectId,
+        projectTitle: next.projectTitle,
+        revision: next.revision,
+        sourceAssetId: next.sourceAssetId,
+        sourceAsset: next.sourceAsset,
+      }));
+      onNotify?.({
+        kind: 'success',
+        title: 'Local edits saved as a new project',
+        message: 'The remote version was left unchanged.',
+      });
+    },
+    onLoadLatest: latest => {
+      loadProjectFromSnapshot(latest);
+      recovery.checkForDraft(latest);
+      void recovery.verifyAssets(latest);
+      onNotify?.({
+        kind: 'info',
+        title: 'Latest project loaded',
+        message: 'Your local edits are available in the recovery banner as a separate draft.',
+      });
+    },
+    logger: services?.logger,
+  });
+  const autosaveWithConflictResolution = { ...autosave, ...conflictResolution };
+
+  const confirmSourceMediaReview = useCallback(() => {
+    const current = stateRef.current;
+    if (!current.sourceMediaChanged) return true;
+    const next = {
+      ...current,
+      sourceMediaChanged: false,
+      relinkSourceMedia: Boolean(current.videoFile && current.segments.length && !current.jobId),
+      status: { message: 'Existing subtitles were reviewed for the current media source.', error: false },
+    };
+    stateRef.current = next;
+    setState(prev => (
+      prev.projectId === current.projectId && prev.videoFile === current.videoFile
+        ? {
+          ...prev,
+          sourceMediaChanged: false,
+          relinkSourceMedia: next.relinkSourceMedia,
+          status: next.status,
+        }
+        : prev
+    ));
+    autosaveRef.current?.markDirty?.();
+    return true;
+  }, []);
 
   const getTtsHandoff = useCallback((speakerId = ttsSpeakerId, selectedIds = null) => {
     const idSet = selectedIds?.length ? new Set(selectedIds) : null;
@@ -1521,7 +1161,7 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
     return buildBoundedTtsHandoff({ segments: scopedSegments, useTranslation, speakerId });
   }, [state.segments, useTranslation, ttsSpeakerId]);
 
-  const editActions = useSegmentEditingActions({
+  const editActions = useSubtitleEditingActions({
     segments: state.segments,
     stateRef,
     setState,
@@ -1547,7 +1187,7 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
       return 0;
     }
     const msg = `Applied approved spelling to ${result.updatedCount} ${result.updatedCount === 1 ? 'cue' : 'cues'}.`;
-    setState(prev => ({ ...prev, segments: result.segments, status: { message: msg, error: false } }));
+    setState(prev => commitUndoableState(prev, { segments: result.segments, status: { message: msg, error: false } }));
     onNotify?.({ kind: 'success', title: 'Spelling terminology applied', message: msg });
     return result.updatedCount;
   }, [activeEffectiveTermsRef, stateRef, onNotify]);
@@ -1558,6 +1198,7 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
     const sourceLang = resolveSubtitleSourceLanguage(current);
     const targetLang = current.translatedLanguage || normalizeTargetLanguageCode(current.options.targetLanguage);
     const origById = new Map(current.segments.map(seg => [seg.id, seg.translatedText || '']));
+    const origSourceById = new Map(current.segments.map(seg => [seg.id, seg.text || '']));
     const localResult = applyTranslationTermsToSegments(current.segments, terms, { sourceLanguage: sourceLang, targetLanguage: targetLang, segmentId });
     const updatesById = collectTranslatedUpdates(current.segments, localResult.segments);
     const unresolved = localResult.segments.filter(seg => (
@@ -1565,17 +1206,24 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
       inspectSegmentTerminology(seg, terms, { sourceLanguage: sourceLang, targetLanguage: targetLang }).translationGaps.length > 0
     ));
     let mtError = null;
+    const retranslatedIds = new Set();
     const mediaTerms = unresolved.length > 0 ? toMediaTerminologyPayload(terms) : null;
     if (unresolved.length > 0 && mediaTerms && gateway?.translateSegments && !current.busyAction) {
       try {
+        if (!sourceLang || sourceLang === 'auto') {
+          throw new Error('Choose the source language before re-translating cues.');
+        }
         const res = await gateway.translateSegments({
           segments: unresolved,
-          sourceLanguage: (!sourceLang || sourceLang === 'auto') ? 'en' : sourceLang,
+          sourceLanguage: sourceLang,
           targetLanguage: targetLang,
           terminology: mediaTerms,
         });
         for (const item of (res?.segments || [])) {
-          if (item?.id && typeof item.translatedText === 'string') updatesById.set(item.id, item.translatedText);
+          if (item?.id && typeof item.translatedText === 'string') {
+            updatesById.set(item.id, item.translatedText);
+            retranslatedIds.add(item.id);
+          }
         }
       } catch (err) {
         mtError = err;
@@ -1589,9 +1237,8 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
       return inspectSegmentTerminology(candidate, terms, { sourceLanguage: sourceLang, targetLanguage: targetLang }).translationGaps.length > 0;
     }).length;
     const outcome = buildTranslationTermOutcome({ changedCount: changedIds.length, mtError, unresolvedCount });
-    setState(prev => ({
-      ...prev,
-      segments: changedIds.length > 0 ? mergeTranslationUpdates(prev.segments, updatesById, origById) : prev.segments,
+    setState(prev => commitUndoableState(prev, {
+      segments: changedIds.length > 0 ? mergeTranslationUpdates(prev.segments, updatesById, origById, retranslatedIds, origSourceById) : prev.segments,
       status: outcome.status,
     }));
     if (outcome.notify) onNotify?.(outcome.notify);
@@ -1599,14 +1246,30 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
   }, [activeEffectiveTermsRef, stateRef, gateway, services, onNotify]);
 
   const asyncActions = useSubtitleAsyncActions({
-    state, stateRef, setState, setBusyMeta, setActiveSegmentId, mediaDuration, setMediaDuration, bumpTranscriptEpoch, effectiveIncludeSpeaker, hasSubtitleText, effectiveTermsRef: activeEffectiveTermsRef, gateway, abortRef, health, refreshHealth, markOnline, onNotify, onUnlockSound,
+    state, stateRef, setState, setBusyMeta, setActiveSegmentId, mediaDuration, setMediaDuration, bumpTranscriptEpoch, effectiveIncludeSpeaker, hasSubtitleText, effectiveTermsRef: activeEffectiveTermsRef, gateway, abortRef, health, refreshHealth, markOnline, onNotify, onUnlockSound, emptySpillApprovals: DEFAULT_OPTIONS.spillApprovals,
   });
+
+  const applyProjectRename = useCallback(snapshot => {
+    if (!snapshot?.id) return;
+    const nextRevision = Number(snapshot.revision) > 0 ? Number(snapshot.revision) : 1;
+    setState(prev => {
+      if (prev.projectId !== snapshot.id) return prev;
+      return {
+        ...prev,
+        projectTitle: snapshot.title || snapshot.name || prev.projectTitle,
+        revision: nextRevision,
+      };
+    });
+    autosave.resetProject(snapshot.id, nextRevision);
+  }, [autosave.resetProject]);
 
   return {
     videoRef,
     health,
+    vocalSeparatorStatus: resolveVocalSeparatorStatus(health),
     refreshHealth,
     state,
+    retrySourceMediaRestore,
     busyMeta,
     activeSegmentId,
     currentTime,
@@ -1616,16 +1279,20 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
     setTtsSpeakerId,
     projectId: state.projectId,
     projectTitle: state.projectTitle,
-    autosave,
+    autosave: autosaveWithConflictResolution,
     recovery,
     flushProjectSave: persistCurrentProject,
+    prepareForProjectTransition,
     loadProjectFromSnapshot,
     applyExternalProjectUpdate,
+    applyProjectRename,
     setProjectTerminology,
     applySpellingTerminology,
     applyTranslationTerminology,
     exportHistory: state.exportHistory,
     recordExportHistory,
+    preserveSourceMediaForNewProject,
+    confirmSourceMediaReview,
     projectRepository,
     speakers,
     effectiveIncludeSpeaker,
@@ -1638,12 +1305,31 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
     bilingual,
     vttUrl,
     setStatus,
+    hasPersistableWork: () => Boolean(
+      stateRef.current.projectId
+      || stateRef.current.videoFile
+      || stateRef.current.videoFileName
+      || stateRef.current.sourceAssetId
+      || stateRef.current.segments.length
+      || stateRef.current.exportHistory.length
+    ),
+    getCurrentProjectSnapshot: () => (
+      stateRef.current.projectId
+      || stateRef.current.videoFile
+      || stateRef.current.videoFileName
+      || stateRef.current.sourceAssetId
+      || stateRef.current.segments.length
+      || stateRef.current.exportHistory.length
+        ? currentProjectSnapshot
+        : null
+    ),
     clearExpiredJobId,
     selectVideoFile,
     importSubtitleFile,
     clearWorkspace,
     updateOption,
     updateSubtitleStyle,
+    applySubtitleStylePreset,
     updateSpeakerName,
     seekToSegment,
     seekToTime,
@@ -1652,6 +1338,10 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
     exportFile,
     copyDialogue,
     getTtsHandoff,
+    canUndo: (state.history?.past?.length || 0) > 0,
+    canRedo: (state.history?.future?.length || 0) > 0,
+    undoCount: state.history?.past?.length || 0,
+    redoCount: state.history?.future?.length || 0,
     ...editActions,
     ...asyncActions,
   };
@@ -1675,15 +1365,25 @@ function collectTranslatedUpdates(prevSegments, nextSegments) {
   return updates;
 }
 
-function mergeTranslationUpdates(prevSegments, updatesById, origById) {
+function mergeTranslationUpdates(prevSegments, updatesById, origById, retranslatedIds = null, origSourceById = null) {
   let changed = false;
   const segments = prevSegments.map(seg => {
     if (!updatesById.has(seg.id)) return seg;
     const nextText = updatesById.get(seg.id);
     if (nextText === (seg.translatedText || '')) return seg;
     if ((seg.translatedText || '') !== (origById.get(seg.id) || '')) return seg;
+    const sourceChangedInFlight = Boolean(origSourceById && (seg.text || '') !== (origSourceById.get(seg.id) || ''));
+    const wasRetranslated = Boolean(retranslatedIds?.has(seg.id));
+    if (wasRetranslated && sourceChangedInFlight) return seg;
     changed = true;
-    return { ...seg, translatedText: nextText };
+    if ((!wasRetranslated && seg.translationStale) || sourceChangedInFlight) {
+      return applySubtitleSegmentPatch(seg, {
+        translatedText: nextText,
+        translationStale: true,
+        keepTranslationBaseline: true,
+      });
+    }
+    return applySubtitleSegmentPatch(seg, { translatedText: nextText });
   });
   return changed ? segments : prevSegments;
 }

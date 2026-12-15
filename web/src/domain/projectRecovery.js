@@ -84,7 +84,7 @@ export function buildDraftRecoveryPrompt(timestamp) {
  * @param {object} spec - Draft spec.
  * @returns {Readonly<object>} Frozen draft.
  */
-export function buildProjectDraft({ projectId = null, workspace, snapshot, revision = 1, timestamp } = {}) {
+export function buildProjectDraft({ projectId = null, workspace, snapshot, revision = 1, timestamp, conflict = false } = {}) {
   const validWorkspace = assertRecoveryWorkspace(workspace);
   if (!snapshot || typeof snapshot !== 'object' || Array.isArray(snapshot)) {
     throw new ValidationError('Draft snapshot must be an object.', 'snapshot', 'INVALID_DRAFT_SNAPSHOT');
@@ -98,6 +98,7 @@ export function buildProjectDraft({ projectId = null, workspace, snapshot, revis
     snapshot: Object.freeze({ ...snapshot }),
     revision: numRev,
     timestamp: time,
+    ...(conflict ? { conflict: true } : {}),
   });
 }
 
@@ -145,6 +146,7 @@ function isDraftDifferentFromConfirmed(draftSnapshot, confirmedProject, workspac
 export function shouldOfferDraftRecovery({ draft, confirmedProject = null } = {}) {
   if (!draft || typeof draft !== 'object' || !draft.snapshot) return false;
   const workspace = draft.workspace || 'tts';
+  if (draft.conflict === true) return true;
   if (!confirmedProject) return hasSubstantiveDraftContent(draft.snapshot, workspace);
   const draftTime = new Date(draft.timestamp || 0).getTime();
   const confirmedTime = new Date(confirmedProject.updatedAt || confirmedProject.createdAt || 0).getTime();

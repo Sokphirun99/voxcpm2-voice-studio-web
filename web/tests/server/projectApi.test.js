@@ -171,7 +171,7 @@ test('DELETE /api/v1/projects/:id soft-deletes with revision check and returns 4
       method: 'PUT',
       urlPath: `/api/v1/projects/${TEST_PROJECT_ID_A}`,
       headers: { 'content-type': JSON_TYPE },
-      body: JSON.stringify({ type: 'subtitles', title: 'Delete Test' }),
+      body: JSON.stringify({ type: 'tts', title: 'Delete Test', settings: { voiceId: 'char-pisey' } }),
     });
 
     const conflictDel = await invokeApp(handler, {
@@ -189,6 +189,18 @@ test('DELETE /api/v1/projects/:id soft-deletes with revision check and returns 4
 
     const getDel = await invokeApp(handler, { urlPath: `/api/v1/projects/${TEST_PROJECT_ID_A}` });
     assert.equal(getDel.status, 404);
+
+    const recoverableList = await invokeApp(handler, { urlPath: '/api/v1/projects?includeDeleted=true' });
+    assert.equal(recoverableList.status, 200);
+    assert.equal(recoverableList.json().meta.total, 1);
+    assert.equal(recoverableList.json().data.items[0].id, TEST_PROJECT_ID_A);
+
+    const recoverableSnapshot = await invokeApp(handler, {
+      urlPath: `/api/v1/projects/${TEST_PROJECT_ID_A}?includeDeleted=true`,
+    });
+    assert.equal(recoverableSnapshot.status, 200);
+    assert.equal(recoverableSnapshot.json().data.project.deletedAt !== null, true);
+    assert.equal(recoverableSnapshot.json().data.project.payload.voiceId, 'char-pisey');
   });
 });
 

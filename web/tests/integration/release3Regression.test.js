@@ -23,7 +23,7 @@ import { createHttpProjectRepository } from '../../src/data/httpProjectRepositor
 import { createHttpTerminologyRepository } from '../../src/data/httpTerminologyRepository.js';
 import { createVoiceAnchorUseCases, createVoiceLibraryUseCases } from '../../src/domain/useCases.js';
 import { JOB_STATUS } from '../../src/domain/productionJobs.js';
-import { assembleTimelineAlignedVoiceover } from '../../src/domain/subtitleTts.js';
+import { assembleTimelineAlignedVoiceover, buildSubtitleSpeechSignature } from '../../src/domain/subtitleTts.js';
 import { splitSubtitleSegment } from '../../src/domain/subtitles.js';
 import { validateSubtitleSegments } from '../../src/domain/subtitleValidation.js';
 import { inspectWavBuffer } from '../../src/domain/wavCodec.js';
@@ -373,7 +373,7 @@ function createDiskRepositories(handlerRef, storage, logger) {
   };
 }
 
-function createRealisticMediaServices({ repos, logger, synthCalls, dubCalls, burnCalls, shouldCancelCue2 = false }) {
+function createRealisticMediaServices({ repos, logger, synthCalls, dubCalls, burnCalls, transcriptionCalls = [], shouldCancelCue2 = false }) {
   let takeSeq = 0;
   let blockCue2 = shouldCancelCue2;
   return {
@@ -388,6 +388,7 @@ function createRealisticMediaServices({ repos, logger, synthCalls, dubCalls, bur
     mediaSubtitleGateway: {
       checkHealth: async () => ({ online: true, burnInSupported: true, diarizationReady: true, models: {} }),
       transcribeVideo: async ({ file }) => {
+        transcriptionCalls.push(file?.name || '');
         if (String(file?.name || '').includes('khmer')) {
           return {
             jobId: 'media-km-001',
@@ -496,6 +497,7 @@ test('R3-10 end-to-end Release 3 validation: Khmer/multilingual import, edit, al
   const synthCalls = [];
   const dubCalls = [];
   const burnCalls = [];
+  const transcriptionCalls = [];
   const origCreateElement = dom.doc.createElement.bind(dom.doc);
   dom.doc.createElement = tag => {
     const el = origCreateElement(tag);
@@ -529,6 +531,7 @@ test('R3-10 end-to-end Release 3 validation: Khmer/multilingual import, edit, al
     const actionsRef = { current: null };
     let subtitleCtrl = null;
     let voiceCtrl = null;
+    let reloadTerminology;
 
     function WorkspaceHarness() {
       const effectiveTermsRef = React.useRef([]);
@@ -542,9 +545,10 @@ test('R3-10 end-to-end Release 3 validation: Khmer/multilingual import, edit, al
         speechLanguage: subtitleCtrl.state.options.sourceLanguage,
       });
       effectiveTermsRef.current = terminologyCtrl.effectiveTerms;
+      reloadTerminology = terminologyCtrl.reload;
       voiceCtrl = useSubtitleVoiceover({
         segments: subtitleCtrl.state.segments,
-        useTranslation: subtitleCtrl.useTranslation,
+        useTranslation: subtitleCtrl.state.options.dubbingSpeechMode === 'translated',
         videoFile: subtitleCtrl.state.videoFile,
         videoFileName: subtitleCtrl.state.videoFileName,
         jobId: subtitleCtrl.state.jobId,
@@ -555,8 +559,13 @@ test('R3-10 end-to-end Release 3 validation: Khmer/multilingual import, edit, al
         transcriptEpoch: subtitleCtrl.transcriptEpoch,
         terminology: terminologyCtrl.effectiveTerms,
         pronunciationSignature: terminologyCtrl.pronunciationSignature,
-        speechLanguage: subtitleCtrl.state.options.sourceLanguage,
-        audioLanguage: subtitleCtrl.state.options.sourceLanguage,
+        speechLanguage: subtitleCtrl.state.options.dubbingSpeechMode === 'translated'
+          ? (subtitleCtrl.state.translatedLanguage || subtitleCtrl.state.options.targetLanguage)
+          : subtitleCtrl.state.options.sourceLanguage,
+        audioLanguage: subtitleCtrl.state.options.dubbingSpeechMode === 'translated'
+          ? (subtitleCtrl.state.translatedLanguage || subtitleCtrl.state.options.targetLanguage)
+          : subtitleCtrl.state.options.sourceLanguage,
+        speakerVoiceMap: subtitleCtrl.state.options.speakerVoiceMap,
         subtitleContext: {
           speakerNames: subtitleCtrl.state.speakerNames,
           includeSpeaker: subtitleCtrl.effectiveIncludeSpeaker,
@@ -585,7 +594,7 @@ test('R3-10 end-to-end Release 3 validation: Khmer/multilingual import, edit, al
     }
 
     // 1. Mount full VideoSubtitleWorkspace -> Import Khmer & multilingual videos, ASR, Edit, Terminology, Translation, Voiceover
-    let services = createRealisticMediaServices({ repos, logger: silentLogger, synthCalls, dubCalls, burnCalls });
+    let services = createRealisticMediaServices({ repos, logger: silentLogger, synthCalls, dubCalls, burnCalls, transcriptionCalls });
     root = createRoot(dom.container);
     await act(async () => {
       root.render(React.createElement(StudioProvider, { services }, React.createElement(VideoSubtitleWorkspace, { actionsRef })));
@@ -598,15 +607,86 @@ test('R3-10 end-to-end Release 3 validation: Khmer/multilingual import, edit, al
       fileInput.files = [new File(['multi'], 'multilingual-clip.mp4', { type: 'video/mp4' })];
       fileInput.dispatchEvent({ type: 'change', bubbles: true });
     });
-    await act(async () => { dom.container.querySelector('#subtitle-extract-btn').click(); });
+    await act(async () => {
+      dom.container.querySelector('#subtitle-extract-btn').click();
+      await new Promise(r => setTimeout(r, 20));
+    });
     assert.equal(dom.container.querySelectorAll('.subtitle-line-input').length, 1);
 
     await act(async () => {
       fileInput.files = [new File(['khmermp4'], 'khmer-lesson.mp4', { type: 'video/mp4' })];
       fileInput.dispatchEvent({ type: 'change', bubbles: true });
     });
-    await act(async () => { dom.container.querySelector('#subtitle-extract-btn').click(); });
-    assert.equal(dom.container.querySelectorAll('.subtitle-line-input').length, 3);
+    const replacementMediaReady = await waitForCondition(
+      act,
+      () => dom.container.querySelector('.subtitle-upload-copy')?.textContent.includes('khmer-lesson.mp4')
+    );
+    assert.equal(
+      replacementMediaReady,
+      true,
+      `replacement media is not active until current work has been saved; status=${dom.container.querySelector('.subtitle-source-media-notice')?.textContent || dom.container.querySelector('.subtitle-status')?.textContent || 'none'}`
+    );
+    const replacementPrepared = await act(async () => actionsRef.current.prepareForProjectTransition());
+    assert.equal(replacementPrepared, true, 'preparing a project transition must persist the selected source');
+    const replacementMediaDurable = await waitForCondition(act, () => {
+      const snapshot = actionsRef.current?.getCurrentProjectSnapshot?.();
+      const autosave = actionsRef.current?.autosave;
+      return Boolean(
+        snapshot?.sourceAssetId
+        && snapshot.payload?.videoFileName === 'khmer-lesson.mp4'
+        && autosave?.getProjectId?.()
+        && !autosave.isSaving
+        && !autosave.isDirty
+      );
+    });
+    assert.equal(
+      replacementMediaDurable,
+      true,
+      `the replacement source must reach durable storage before teardown; snapshot=${JSON.stringify(actionsRef.current.getCurrentProjectSnapshot())}; autosave=${actionsRef.current.autosave.status}; error=${actionsRef.current.autosave.error?.message || 'none'}`
+    );
+    assert.equal(actionsRef.current.getCurrentProjectSnapshot().payload.sourceReviewRequired, true);
+    const savedReplacementProject = await repos.projectRepository.getProject(
+      actionsRef.current.getCurrentProjectSnapshot().id
+    );
+    assert.equal(savedReplacementProject.payload.sourceReviewRequired, true, 'review requirement must survive the project save');
+    const extractButtonReady = await waitForCondition(
+      act,
+      () => dom.container.querySelector('#subtitle-extract-btn')?.disabled === false
+    );
+    assert.equal(extractButtonReady, true, 'the media action should become available after the replacement source is saved');
+    await act(async () => {
+      dom.container.querySelector('#subtitle-extract-btn').click();
+    });
+    const replacementConfirmationVisible = await waitForCondition(
+      act,
+      () => Boolean(dom.container.querySelector('#subtitle-media-replacement-title'))
+    );
+    assert.equal(
+      replacementConfirmationVisible,
+      true,
+      `changed-source transcript confirmation missing; disabled=${dom.container.querySelector('#subtitle-extract-btn')?.disabled}; sourceReview=${actionsRef.current.getCurrentProjectSnapshot().payload.sourceReviewRequired}`
+    );
+    assert.match(
+      dom.container.querySelector('#subtitle-media-replacement-title')?.textContent || '',
+      /Replace subtitles with a transcript/
+    );
+    await act(async () => {
+      [...dom.container.querySelectorAll('.subtitle-destructive-confirm')]
+        .find(section => section.querySelector('#subtitle-media-replacement-title'))
+        .querySelectorAll('button')
+        .find(button => button.textContent.includes('Generate and replace subtitles'))
+        .click();
+    });
+    const replacementTranscriptReady = await waitForCondition(
+      act,
+      () => dom.container.querySelectorAll('.subtitle-line-input').length === 3
+    );
+    assert.equal(
+      replacementTranscriptReady,
+      true,
+      `replacement transcript did not complete; calls=${transcriptionCalls.join(',')}; disabled=${dom.container.querySelector('#subtitle-extract-btn')?.disabled}; status=${dom.container.querySelector('.subtitle-status')?.textContent || 'none'}`
+    );
+    assert.equal(transcriptionCalls.at(-1), 'khmer-lesson.mp4');
 
     // Mounted ExportProjectModal check: export WebVTT and check expected outputs before running deep hook assertions
     await act(async () => { dom.container.querySelector('#subtitle-export-project-btn').click(); });
@@ -618,6 +698,9 @@ test('R3-10 end-to-end Release 3 validation: Khmer/multilingual import, edit, al
     await act(async () => { modalDialog.querySelector('#export-project-close-btn').click(); });
 
     // Unmount WorkspaceHarness test vs mounted DOM: run core validation/edit/voice/reopen via VideoSubtitleWorkspace + WorkspaceHarness!
+    await act(async () => {
+      assert.equal(await actionsRef.current.prepareForProjectTransition(), true);
+    });
     await act(async () => { root.unmount(); });
     root = createRoot(dom.container);
     await act(async () => {
@@ -628,13 +711,15 @@ test('R3-10 end-to-end Release 3 validation: Khmer/multilingual import, edit, al
     await act(async () => {
       subtitleCtrl.updateOption('sourceLanguage', 'km');
       subtitleCtrl.updateOption('targetLanguage', 'eng_Latn');
+      subtitleCtrl.updateOption('dubbingSpeechMode', 'original');
       subtitleCtrl.updateOption('detectSpeakers', true);
-      subtitleCtrl.selectVideoFile(new File(['khmer'], 'khmer-lesson.mp4', { type: 'video/mp4' }));
+      await subtitleCtrl.selectVideoFile(new File(['khmer'], 'khmer-lesson.mp4', { type: 'video/mp4' }));
     });
     await act(async () => { await subtitleCtrl.extractSubtitles(); });
     assert.equal(subtitleCtrl.state.segments.length, 3);
 
     // Criterion 2 & 4: Terminology spelling check, voiceover generation, translation preserves takes, and mismatch/overlap remedies
+    await act(async () => { await reloadTerminology(); });
     await act(async () => { subtitleCtrl.applySpellingTerminology(); });
     assert.match(subtitleCtrl.state.segments[0].text, /អេស៊ីអិល/);
 
@@ -691,6 +776,8 @@ test('R3-10 end-to-end Release 3 validation: Khmer/multilingual import, edit, al
       voiceCtrl.setDubSubtitleMode('soft');
       voiceCtrl.updateDubMixSetting('duckVolume', 0.2);
       voiceCtrl.setPauseGapMs(500);
+      voiceCtrl.selectSegments(['km-1', 'km-2']);
+      voiceCtrl.setDubNarrationScope('selected');
     });
     await act(async () => { await voiceCtrl.exportDubbedVideo({ throwOnError: true }); });
     assert.equal(dubCalls.length, 1);
@@ -708,14 +795,21 @@ test('R3-10 end-to-end Release 3 validation: Khmer/multilingual import, edit, al
     assert.ok(projectId);
 
     // Criterion 6: Batch job persistence, restart recovery & retry without re-synthesizing completed frames
+    const voiceSignature = text => buildSubtitleSpeechSignature({
+      text,
+      characterId: voiceCtrl.selectedVoiceId,
+      languageTag: 'km',
+    });
+    const retryText = subtitleCtrl.state.segments[2].text;
     const { job: crashedJob } = await repos.jobRepository.enqueueJob({
       type: 'subtitle_voiceover',
       title: 'Recovery check',
       projectId,
+      metadata: { speechLanguage: 'km' },
       items: [
         { itemId: 'km-1', segmentId: 'km-1', label: 'Cue 1', status: 'completed', outputAssetId: subtitleCtrl.state.segments[0].takes[0].audioAssetId },
-        { itemId: 'km-2', segmentId: 'km-2', label: 'Cue 2', status: 'pending', outputAssetId: null, metadata: { text: subtitleCtrl.state.segments[1].text, voiceId: voiceCtrl.selectedVoiceId } },
-        { itemId: 'km-3', segmentId: 'km-3', label: 'Cue 3', status: 'pending', outputAssetId: null, metadata: { text: subtitleCtrl.state.segments[2].translatedText, voiceId: voiceCtrl.selectedVoiceId } },
+        { itemId: 'km-2', segmentId: 'km-2', label: 'Cue 2', status: 'pending', outputAssetId: null, inputSignature: voiceSignature(subtitleCtrl.state.segments[1].text), metadata: { text: subtitleCtrl.state.segments[1].text, voiceId: voiceCtrl.selectedVoiceId, signature: voiceSignature(subtitleCtrl.state.segments[1].text) } },
+        { itemId: 'km-3', segmentId: 'km-3', label: 'Cue 3', status: 'pending', outputAssetId: null, inputSignature: voiceSignature(retryText), metadata: { text: retryText, voiceId: voiceCtrl.selectedVoiceId, signature: voiceSignature(retryText) } },
       ],
     });
     await repos.jobRepository.updateJob(crashedJob.id, { action: 'prepare', workerSessionId: 'old-worker' });
@@ -740,7 +834,7 @@ test('R3-10 end-to-end Release 3 validation: Khmer/multilingual import, edit, al
       jobsCtrl = useProductionJobs({ autoRun: true });
       return null;
     }
-    const jobsServices = createRealisticMediaServices({ repos, logger: silentLogger, synthCalls, dubCalls, burnCalls });
+    const jobsServices = createRealisticMediaServices({ repos, logger: silentLogger, synthCalls, dubCalls, burnCalls, transcriptionCalls });
     root = createRoot(dom.container);
     await act(async () => {
       root.render(React.createElement(StudioProvider, { services: jobsServices }, React.createElement(JobsRetryHarness)));
@@ -757,7 +851,7 @@ test('R3-10 end-to-end Release 3 validation: Khmer/multilingual import, edit, al
     await act(async () => { root.unmount(); root = null; });
 
     // Criterion 8: Reopen in fresh UI session -> automatic take hydration from assetStore + intact spillApprovals + immediate export!
-    services = createRealisticMediaServices({ repos, logger: silentLogger, synthCalls, dubCalls, burnCalls });
+    services = createRealisticMediaServices({ repos, logger: silentLogger, synthCalls, dubCalls, burnCalls, transcriptionCalls });
     const reopenedDoc = await repos.projectRepository.getProject(projectId);
     assert.ok(reopenedDoc.segments[2].takes?.[0]?.audioAssetId, 'Batch job retry must persist generated km-3 take onto subtitle project');
     root = createRoot(dom.container);
@@ -781,7 +875,11 @@ test('R3-10 end-to-end Release 3 validation: Khmer/multilingual import, edit, al
 
     // Relink video and immediately export dubbed MP4 with zero regeneration or manual repair
     await act(async () => {
-      subtitleCtrl.selectVideoFile(new File(['khmer-relinked'], 'khmer-lesson.mp4', { type: 'video/mp4' }));
+      await subtitleCtrl.selectVideoFile(new File(['khmer'], 'khmer-lesson.mp4', { type: 'video/mp4' }));
+    });
+    await act(async () => {
+      const saved = await subtitleCtrl.flushProjectSave();
+      assert.ok(saved?.id || subtitleCtrl.projectId, 'relinked project and source bytes must be durably saved');
     });
     await act(async () => { await subtitleCtrl.extractSubtitles(); });
     await act(async () => { await voiceCtrl.exportDubbedVideo({ throwOnError: true }); });
@@ -790,10 +888,16 @@ test('R3-10 end-to-end Release 3 validation: Khmer/multilingual import, edit, al
     assert.equal(dubCalls[1].originalAudioMode, 'duck');
     assert.equal(dubCalls[1].subtitleMode, 'soft');
     assert.equal(subtitleCtrl.exportHistory.length, 2);
+    await act(async () => {
+      const saved = await subtitleCtrl.flushProjectSave();
+      assert.ok(saved?.id || subtitleCtrl.projectId, 'final export history and source association must be saved before teardown');
+    });
+    assert.equal(subtitleCtrl.state.sourceMediaStatus?.state, 'ready', 'the relinked source must be durably attached before teardown');
+    assert.equal(subtitleCtrl.autosave.isDirty, false, 'the reopened project must be clean before teardown');
   } finally {
     if (root) await act(async () => { root.unmount(); });
     await vite.close();
     dom.restore();
-    await rm(dataDir, { recursive: true, force: true });
+    await rm(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });

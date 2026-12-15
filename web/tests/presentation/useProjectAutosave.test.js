@@ -270,6 +270,103 @@ test('useProjectAutosave initial status is idle and does not call saveProject be
   }
 });
 
+test('useProjectAutosave awaits beforeSave and builds the saved snapshot after preparation', async () => {
+  const dom = createDomShim();
+  const vite = await createServer({
+    root: WEB_ROOT,
+    server: { middlewareMode: true, hmr: false, ws: false, watch: null },
+    appType: 'custom',
+    optimizeDeps: { noDiscovery: true },
+  });
+  let root = null;
+  try {
+    const { useProjectAutosave } = await vite.ssrLoadModule('/src/presentation/hooks/useProjectAutosave.js');
+    const order = [];
+    const savedSnapshots = [];
+    let preparedSourceAssetId = null;
+    let hookResult = null;
+    const projectRepository = {
+      saveProject: async (_id, snapshot) => {
+        order.push('save');
+        savedSnapshots.push(snapshot);
+        return { project: { id: 'subtitle-1', revision: 2 } };
+      },
+    };
+    function TestHost() {
+      hookResult = useProjectAutosave({
+        projectId: 'subtitle-1',
+        initialRevision: 1,
+        buildSnapshot: () => ({ id: 'subtitle-1', sourceAssetId: preparedSourceAssetId }),
+        beforeSave: async () => {
+          order.push('prepare');
+          await Promise.resolve();
+          preparedSourceAssetId = 'durable-source-asset';
+        },
+        debounceMs: 1000,
+        projectRepository,
+      });
+      return React.createElement('div', null, hookResult.status);
+    }
+
+    root = createRoot(dom.container);
+    await act(async () => { root.render(React.createElement(TestHost)); });
+    await act(async () => {
+      hookResult.markDirty();
+      assert.equal(await hookResult.flush(), true);
+    });
+
+    assert.deepEqual(order, ['prepare', 'save']);
+    assert.equal(savedSnapshots[0]?.sourceAssetId, 'durable-source-asset');
+  } finally {
+    await act(async () => root?.unmount());
+    await vite.close();
+    dom.restore();
+  }
+});
+
+test('useProjectAutosave blocks project persistence when beforeSave fails and retains dirty work', async () => {
+  const dom = createDomShim();
+  const vite = await createServer({
+    root: WEB_ROOT,
+    server: { middlewareMode: true, hmr: false, ws: false, watch: null },
+    appType: 'custom',
+    optimizeDeps: { noDiscovery: true },
+  });
+  let root = null;
+  try {
+    const { useProjectAutosave } = await vite.ssrLoadModule('/src/presentation/hooks/useProjectAutosave.js');
+    let hookResult = null;
+    let saveCalls = 0;
+    function TestHost() {
+      hookResult = useProjectAutosave({
+        buildSnapshot: () => ({ title: 'Media project' }),
+        beforeSave: async () => { throw new Error('Source media upload failed.'); },
+        debounceMs: 1000,
+        projectRepository: {
+          saveProject: async () => { saveCalls += 1; return { project: { id: 'project-1', revision: 1 } }; },
+        },
+      });
+      return React.createElement('div', null, hookResult.status);
+    }
+
+    root = createRoot(dom.container);
+    await act(async () => { root.render(React.createElement(TestHost)); });
+    await act(async () => {
+      hookResult.markDirty();
+      assert.equal(await hookResult.flush(), false);
+    });
+
+    assert.equal(saveCalls, 0, 'a project must not claim to be saved before source media is durable');
+    assert.equal(hookResult.isError, true);
+    assert.equal(hookResult.hasUnsavedChanges(), true);
+    assert.match(hookResult.error?.message || '', /Source media upload failed/);
+  } finally {
+    await act(async () => root?.unmount());
+    await vite.close();
+    dom.restore();
+  }
+});
+
 test('useProjectAutosave debounces save and transitions dirty -> saving -> saved', async () => {
   const dom = createDomShim();
   const vite = await createServer({
@@ -666,6 +763,116 @@ test('useProjectAutosave prevents race condition when edits occur during in-flig
   }
 });
 
+test('useProjectAutosave flush waits for an in-flight write and persists the newest edits before switching', async () => {
+  const dom = createDomShim();
+  const vite = await createServer({
+    root: WEB_ROOT,
+    server: { middlewareMode: true, hmr: false, ws: false, watch: null },
+    appType: 'custom',
+    optimizeDeps: { noDiscovery: true },
+  });
+  let root = null;
+  try {
+    const { useProjectAutosave, AUTOSAVE_STATUS } = await vite.ssrLoadModule('/src/presentation/hooks/useProjectAutosave.js');
+    let releaseFirstSave;
+    const firstSave = new Promise(resolve => { releaseFirstSave = resolve; });
+    const savedScripts = [];
+    const repo = {
+      async saveProject(id, snapshot) {
+        savedScripts.push(snapshot.script);
+        if (savedScripts.length === 1) await firstSave;
+        return { project: { id, revision: savedScripts.length + 1 } };
+      },
+    };
+    let hookResult;
+    let setScript;
+    function TestHost() {
+      const [script, updateScript] = useState('Initial');
+      setScript = updateScript;
+      hookResult = useProjectAutosave({
+        projectId: 'flush-race-project',
+        initialRevision: 1,
+        buildSnapshot: () => ({ id: 'flush-race-project', script }),
+        deps: [script],
+        debounceMs: 25,
+        projectRepository: repo,
+      });
+      return React.createElement('div', null, hookResult.status);
+    }
+    root = createRoot(dom.container);
+    await act(async () => { root.render(React.createElement(TestHost)); });
+    await act(async () => { setScript('Saved first'); });
+    await act(async () => { await wait(35); });
+    assert.equal(hookResult.status, AUTOSAVE_STATUS.SAVING);
+    assert.deepEqual(savedScripts, ['Saved first']);
+
+    let flushResult;
+    let flushPromise;
+    await act(async () => {
+      flushPromise = hookResult.flush();
+      setScript('Newest edit');
+    });
+    await act(async () => {
+      releaseFirstSave();
+      flushResult = await flushPromise;
+    });
+
+    assert.equal(flushResult, true);
+    assert.deepEqual(savedScripts, ['Saved first', 'Newest edit']);
+    assert.equal(hookResult.status, AUTOSAVE_STATUS.SAVED);
+    assert.equal(hookResult.hasUnsavedChanges(), false);
+  } finally {
+    await act(async () => root?.unmount());
+    await vite.close();
+    dom.restore();
+  }
+});
+
+test('useProjectAutosave flush reports failure and conflict without discarding pending edits', async () => {
+  const dom = createDomShim();
+  const vite = await createServer({
+    root: WEB_ROOT,
+    server: { middlewareMode: true, hmr: false, ws: false, watch: null },
+    appType: 'custom',
+    optimizeDeps: { noDiscovery: true },
+  });
+  let root = null;
+  try {
+    const { useProjectAutosave, AUTOSAVE_STATUS } = await vite.ssrLoadModule('/src/presentation/hooks/useProjectAutosave.js');
+    const conflict = new ConflictError('Revision conflict.', {
+      code: 'REVISION_CONFLICT',
+      expectedRevision: 1,
+      currentRevision: 2,
+    });
+    let hookResult;
+    function TestHost() {
+      hookResult = useProjectAutosave({
+        projectId: 'flush-conflict-project',
+        initialRevision: 1,
+        buildSnapshot: () => ({ id: 'flush-conflict-project', script: 'Keep this text' }),
+        projectRepository: { saveProject: async () => { throw conflict; } },
+      });
+      return React.createElement('div', null, hookResult.status);
+    }
+    root = createRoot(dom.container);
+    await act(async () => { root.render(React.createElement(TestHost)); });
+    await act(async () => { hookResult.markDirty(); });
+
+    let result;
+    await act(async () => { result = await hookResult.flush(); });
+
+    assert.equal(result, false);
+    assert.equal(hookResult.status, AUTOSAVE_STATUS.ERROR);
+    assert.equal(hookResult.isConflict, true);
+    assert.equal(hookResult.hasUnsavedChanges(), true);
+    assert.match(hookResult.error.message, /Revision conflict/);
+  } finally {
+    await act(async () => root?.unmount());
+    await vite.close();
+    dom.restore();
+  }
+});
+
 test('useProjectAutosave flushes pending edits on unmount without losing data', async () => {
   const dom = createDomShim();
   const vite = await createServer({
@@ -937,23 +1144,31 @@ test('useProjectAutosave resetProject cleanly loads project without triggering d
   let root = null;
   try {
     const { useProjectAutosave, AUTOSAVE_STATUS } = await vite.ssrLoadModule('/src/presentation/hooks/useProjectAutosave.js');
+    const { createMemoryStorage, getProjectDraft, saveProjectDraft } = await vite.ssrLoadModule('/src/data/projectRecoveryStorage.js');
+    const storage = createMemoryStorage(new Map());
+    const initialId = '11111111-1111-4111-8111-111111111111';
+    const nextId = '22222222-2222-4222-8222-222222222222';
     let saveCount = 0;
     const mockRepo = {
       saveProject: async () => {
         saveCount += 1;
-        return { project: { id: 'p1', revision: 2 } };
+        return { project: { id: initialId, revision: 2 } };
       },
     };
 
     let hookResult = null;
     let setContent = null;
+    let setEditorProjectId = null;
     function TestHost() {
       const [content, updateContent] = useState('Existing loaded script');
       setContent = updateContent;
+      const [editorProjectId, updateEditorProjectId] = useState(initialId);
+      setEditorProjectId = updateEditorProjectId;
       hookResult = useProjectAutosave({
-        projectId: 'p1',
+        projectId: editorProjectId,
         initialRevision: 1,
-        buildSnapshot: () => ({ id: 'p1', script: content }),
+        buildSnapshot: () => ({ id: editorProjectId, script: content }),
+        recoveryStorage: storage,
         deps: [content],
         debounceMs: 50,
         projectRepository: mockRepo,
@@ -971,13 +1186,14 @@ test('useProjectAutosave resetProject cleanly loads project without triggering d
 
     // Simulate loading another project via resetProject
     await act(async () => {
-      hookResult.resetProject('p2', 3);
+      hookResult.resetProject(nextId, 3);
+      setEditorProjectId(nextId);
       setContent('Switched project text');
     });
 
     // Must remain IDLE, NOT DIRTY!
     assert.equal(hookResult.status, AUTOSAVE_STATUS.IDLE);
-    assert.equal(hookResult.projectId, 'p2');
+    assert.equal(hookResult.projectId, nextId);
     assert.equal(hookResult.revision, 3);
 
     // Wait for timer that shouldn't exist
@@ -986,6 +1202,15 @@ test('useProjectAutosave resetProject cleanly loads project without triggering d
     });
 
     assert.equal(saveCount, 0, 'Loading a project via resetProject must not trigger autosave');
+    saveProjectDraft({ draft: { projectId: nextId, workspace: 'tts', snapshot: { script: 'Independent ordinary draft' } }, storage });
+    await act(async () => {
+      hookResult.resetProject('', 1, { saveAfterRestore: true });
+      setEditorProjectId('');
+      setContent('Restored conflict draft text');
+    });
+    assert.equal(getProjectDraft({ projectId: nextId, storage }).snapshot.script, 'Independent ordinary draft');
+    assert.equal(getProjectDraft({ projectId: null, storage }).snapshot.script, 'Restored conflict draft text');
+
   } finally {
     await act(async () => root?.unmount());
     await vite.close();
@@ -993,7 +1218,87 @@ test('useProjectAutosave resetProject cleanly loads project without triggering d
   }
 });
 
-test('useProjectAutosave conflict retry recovers latest remote revision and persists uncommitted changes', async () => {
+test('useProjectAutosave exposes a monotonic edit version for guarding asynchronous project loads', async () => {
+  const dom = createDomShim();
+  const vite = await createServer({
+    root: WEB_ROOT,
+    server: { middlewareMode: true, hmr: false, ws: false, watch: null },
+    appType: 'custom',
+    optimizeDeps: { noDiscovery: true },
+  });
+  let root = null;
+  try {
+    const { useProjectAutosave } = await vite.ssrLoadModule('/src/presentation/hooks/useProjectAutosave.js');
+    let hookResult = null;
+    function TestHost() {
+      hookResult = useProjectAutosave({
+        buildSnapshot: () => ({ title: 'Draft' }),
+        enabled: false,
+        enableDraftBackup: false,
+        projectRepository: { saveProject: async () => ({ project: { id: 'saved', revision: 1 } }) },
+      });
+      return React.createElement('div', null);
+    }
+
+    root = createRoot(dom.container);
+    await act(async () => { root.render(React.createElement(TestHost)); });
+    const initialVersion = hookResult.getChangeVersion();
+
+    await act(async () => { hookResult.markDirty(); });
+    const editedVersion = hookResult.getChangeVersion();
+    assert.ok(editedVersion > initialVersion);
+
+    await act(async () => { hookResult.resetProject('loaded-project', 2); });
+    assert.ok(hookResult.getChangeVersion() >= editedVersion, 'loading a project must not rewind the edit version');
+  } finally {
+    await act(async () => root?.unmount());
+    await vite.close();
+    dom.restore();
+  }
+});
+
+test('useProjectAutosave clears the original new-draft recovery backup only after save succeeds', async () => {
+  const dom = createDomShim();
+  const vite = await createServer({
+    root: WEB_ROOT,
+    server: { middlewareMode: true, hmr: false, ws: false, watch: null },
+    appType: 'custom',
+    optimizeDeps: { noDiscovery: true },
+  });
+  let root = null;
+  try {
+    const { useProjectAutosave } = await vite.ssrLoadModule('/src/presentation/hooks/useProjectAutosave.js');
+    const { clearInMemoryRecoveryStorage, getProjectDraft } = await vite.ssrLoadModule('/src/data/projectRecoveryStorage.js');
+    clearInMemoryRecoveryStorage();
+    let hookResult = null;
+    const assignedProjectId = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+    function TestHost() {
+      hookResult = useProjectAutosave({
+        buildSnapshot: () => ({ kind: 'tts', title: 'Untitled TTS project', payload: { script: 'Recovered safely' } }),
+        projectRepository: {
+          saveProject: async () => ({ project: { id: assignedProjectId, revision: 1 } }),
+        },
+        workspace: 'tts',
+      });
+      return React.createElement('div', null);
+    }
+
+    root = createRoot(dom.container);
+    await act(async () => { root.render(React.createElement(TestHost)); });
+    await act(async () => { hookResult.markDirty(); });
+    assert.ok(getProjectDraft({ projectId: null, workspace: 'tts' }));
+
+    await act(async () => { assert.equal(await hookResult.flush(), true); });
+    assert.equal(getProjectDraft({ projectId: null, workspace: 'tts' }), null);
+    assert.equal(getProjectDraft({ projectId: assignedProjectId, workspace: 'tts' }), null);
+  } finally {
+    await act(async () => root?.unmount());
+    await vite.close();
+    dom.restore();
+  }
+});
+
+test('useProjectAutosave never retries a revision conflict against an unverified remote revision', async () => {
   const dom = createDomShim();
   const vite = await createServer({
     root: WEB_ROOT,
@@ -1004,26 +1309,25 @@ test('useProjectAutosave conflict retry recovers latest remote revision and pers
   let root = null;
   try {
     const { useProjectAutosave, AUTOSAVE_STATUS } = await vite.ssrLoadModule('/src/presentation/hooks/useProjectAutosave.js');
-    let attempt = 0;
-    let passedExpectedRev = null;
+    let saveAttempts = 0;
+    let remoteReads = 0;
     const mockRepo = {
-      getProject: async () => ({ id: 'conflict-proj', revision: 5, title: 'Server Project' }),
-      saveProject: async (id, snapshot, options) => {
-        attempt += 1;
-        passedExpectedRev = options?.expectedRevision;
-        if (attempt === 1) {
-          throw new ConflictError('Revision mismatch', { code: 'REVISION_CONFLICT', status: 409 });
-        }
-        return { project: { id, revision: 6, title: snapshot.title } };
+      getProject: async () => {
+        remoteReads += 1;
+        return { id: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc', revision: 5, title: 'Server Project' };
+      },
+      saveProject: async () => {
+        saveAttempts += 1;
+        throw new ConflictError('Revision mismatch', { code: 'REVISION_CONFLICT', status: 409 });
       },
     };
 
     let hookResult = null;
     function TestHost() {
       hookResult = useProjectAutosave({
-        projectId: 'conflict-proj',
+        projectId: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc',
         initialRevision: 2,
-        buildSnapshot: () => ({ id: 'conflict-proj', title: 'Local Edits Kept' }),
+        buildSnapshot: () => ({ id: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc', title: 'Local Edits Kept' }),
         debounceMs: 30,
         projectRepository: mockRepo,
       });
@@ -1035,23 +1339,409 @@ test('useProjectAutosave conflict retry recovers latest remote revision and pers
       root.render(React.createElement(TestHost));
     });
 
-    // Attempt 1 causes 409 conflict
     await act(async () => {
       await hookResult.saveNow();
     });
     assert.equal(hookResult.status, AUTOSAVE_STATUS.ERROR);
     assert.equal(hookResult.isConflict, true);
 
-    // Attempt 2 via retry: recovers remote revision (5) and successfully saves
     await act(async () => {
       await hookResult.retry();
     });
 
-    assert.equal(attempt, 2);
-    assert.equal(passedExpectedRev, 5, 'Retry after conflict should query and use latest remote revision');
-    assert.equal(hookResult.status, AUTOSAVE_STATUS.SAVED);
-    assert.equal(hookResult.revision, 6);
-    assert.equal(hookResult.isConflict, false);
+    assert.equal(saveAttempts, 1, 'Retry must not write local stale content over remote edits');
+    assert.equal(remoteReads, 0, 'autosave retry must not silently rebase onto the latest revision');
+    assert.equal(hookResult.status, AUTOSAVE_STATUS.ERROR);
+    assert.equal(hookResult.isConflict, true);
+  } finally {
+    await act(async () => root?.unmount());
+    await vite.close();
+    dom.restore();
+  }
+});
+
+test('ProjectAutosaveBadge presents explicit conflict choices instead of a blind Retry', async () => {
+  const dom = createDomShim();
+  const vite = await createServer({
+    root: WEB_ROOT,
+    server: { middlewareMode: true, hmr: false, ws: false, watch: null },
+    appType: 'custom',
+    optimizeDeps: { noDiscovery: true },
+  });
+  let root = null;
+  try {
+    const { ProjectAutosaveBadge } = await vite.ssrLoadModule('/src/presentation/components/ProjectAutosaveBadge.jsx');
+    const { AUTOSAVE_STATUS } = await vite.ssrLoadModule('/src/presentation/hooks/useProjectAutosave.js');
+    let savedAsNew = false;
+    let loadedLatest = false;
+    root = createRoot(dom.container);
+
+    const autosave = {
+      status: AUTOSAVE_STATUS.ERROR,
+      isConflict: true,
+      saveLocalAsNewProject: () => { savedAsNew = true; },
+      loadLatestProject: () => { loadedLatest = true; },
+    };
+    await act(async () => {
+      root.render(React.createElement(ProjectAutosaveBadge, { autosave }));
+    });
+
+    const badge = dom.container.querySelector('#project-autosave-status');
+    assert.match(badge.textContent, /Conflict/);
+    assert.equal(dom.container.querySelector('#autosave-retry-button'), null);
+    const saveCopy = dom.container.querySelector('#autosave-save-local-copy');
+    const loadLatest = dom.container.querySelector('#autosave-load-latest');
+    assert.ok(saveCopy);
+    assert.ok(loadLatest);
+    await act(async () => { saveCopy.click(); });
+    await act(async () => { loadLatest.click(); });
+    assert.equal(savedAsNew, true);
+    assert.equal(loadedLatest, true);
+  } finally {
+    await act(async () => root?.unmount());
+    await vite.close();
+    dom.restore();
+  }
+});
+
+test('project conflict resolution forks local edits without overwriting the remote project', async () => {
+  const dom = createDomShim();
+  const vite = await createServer({
+    root: WEB_ROOT,
+    server: { middlewareMode: true, hmr: false, ws: false, watch: null },
+    appType: 'custom',
+    optimizeDeps: { noDiscovery: true },
+  });
+  let root = null;
+  try {
+    const { useProjectAutosave } = await vite.ssrLoadModule('/src/presentation/hooks/useProjectAutosave.js');
+    const { useProjectConflictResolution } = await vite.ssrLoadModule('/src/presentation/hooks/useProjectConflictResolution.js');
+    const initialId = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+    const forkId = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
+    const remoteProject = { id: initialId, revision: 5, kind: 'tts', title: 'Remote', payload: { script: 'Remote edits' } };
+    let localId = initialId;
+    let localRevision = 2;
+    let createdSnapshot = null;
+    let result = null;
+    const repository = {
+      saveProject: async () => {
+        throw new ConflictError('The remote project changed.', { code: 'REVISION_CONFLICT', status: 409 });
+      },
+      createProject: async snapshot => {
+        createdSnapshot = snapshot;
+        return { project: { ...snapshot, id: forkId, revision: 1 } };
+      },
+      getProject: async () => remoteProject,
+    };
+    const buildSnapshot = () => ({
+      id: localId,
+      revision: localRevision,
+      kind: 'tts',
+      title: 'Local',
+      payload: { script: 'Local edits', segments: [{ id: 'seg-1', text: 'Local edits' }] },
+    });
+
+    function TestHost() {
+      const [projectId, setProjectId] = useState(localId);
+      const [revision, setRevision] = useState(localRevision);
+      localId = projectId;
+      localRevision = revision;
+      const autosave = useProjectAutosave({
+        projectId,
+        initialRevision: revision,
+        buildSnapshot,
+        projectRepository: repository,
+      });
+      const conflict = useProjectConflictResolution({
+        autosave,
+        projectRepository: repository,
+        workspace: 'tts',
+        buildSnapshot,
+        onSaveAsNew: saved => {
+          setProjectId(saved.id);
+          setRevision(saved.revision);
+        },
+        onLoadLatest: saved => {
+          setProjectId(saved.id);
+          setRevision(saved.revision);
+        },
+      });
+      result = { ...autosave, ...conflict };
+      return React.createElement('div');
+    }
+
+    root = createRoot(dom.container);
+    await act(async () => { root.render(React.createElement(TestHost)); });
+    await act(async () => { await result.saveNow(); });
+    assert.equal(result.isConflict, true);
+
+    await act(async () => { assert.equal(await result.saveLocalAsNewProject(), true); });
+
+    assert.equal(createdSnapshot.id, '');
+    assert.equal(createdSnapshot.revision, undefined);
+    assert.equal(createdSnapshot.payload.script, 'Local edits');
+    assert.equal(result.projectId, forkId);
+    assert.equal(result.revision, 1);
+    assert.equal(result.isConflict, false);
+    assert.equal(remoteProject.revision, 5);
+    assert.equal(remoteProject.payload.script, 'Remote edits');
+  } finally {
+    await act(async () => root?.unmount());
+    await vite.close();
+    dom.restore();
+  }
+});
+
+test('loading the latest remote revision first stores local conflict edits as a recoverable draft', async () => {
+  const dom = createDomShim();
+  const vite = await createServer({
+    root: WEB_ROOT,
+    server: { middlewareMode: true, hmr: false, ws: false, watch: null },
+    appType: 'custom',
+    optimizeDeps: { noDiscovery: true },
+  });
+  let root = null;
+  try {
+    const { useProjectAutosave } = await vite.ssrLoadModule('/src/presentation/hooks/useProjectAutosave.js');
+    const { useProjectConflictResolution } = await vite.ssrLoadModule('/src/presentation/hooks/useProjectConflictResolution.js');
+    const { getProjectDraft } = await vite.ssrLoadModule('/src/data/projectRecoveryStorage.js');
+    const records = new Map();
+    const storage = {
+      getItem: key => records.get(key) ?? null,
+      setItem: (key, value) => records.set(key, String(value)),
+      removeItem: key => records.delete(key),
+    };
+    const projectId = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+    const remoteProject = { id: projectId, revision: 5, kind: 'tts', title: 'Remote', updatedAt: new Date(Date.now() - 60_000).toISOString(), payload: { script: 'Remote edits' } };
+    let remoteLoaded = null;
+    let result = null;
+    let currentScript = 'Local edits';
+    let setCurrentScript = null;
+    let latestReadOptions = null;
+    let firstSave = true;
+    const buildSnapshot = () => ({
+      id: projectId,
+      revision: 2,
+      kind: 'tts',
+      title: 'Local',
+      payload: { script: currentScript },
+    });
+    const repository = {
+      saveProject: async (_id, snapshot) => {
+        if (firstSave) {
+          firstSave = false;
+          throw new ConflictError('The remote project changed.', { code: 'REVISION_CONFLICT', status: 409 });
+        }
+        return { project: { ...snapshot, id: projectId, revision: 6 } };
+      },
+      getProject: async (_id, options) => {
+        latestReadOptions = options;
+        return remoteProject;
+      },
+    };
+
+    function TestHost() {
+      const [activeProjectId, setActiveProjectId] = useState(projectId);
+      const [activeRevision, setActiveRevision] = useState(2);
+      const [script, updateScript] = useState('Local edits');
+      currentScript = script;
+      setCurrentScript = updateScript;
+      const autosave = useProjectAutosave({
+        projectId: activeProjectId,
+        initialRevision: activeRevision,
+        buildSnapshot,
+        projectRepository: repository,
+        recoveryStorage: storage,
+      });
+      const conflict = useProjectConflictResolution({
+        autosave,
+        projectRepository: repository,
+        workspace: 'tts',
+        buildSnapshot,
+        storage,
+        onLoadLatest: project => {
+          remoteLoaded = project;
+          setActiveProjectId(project.id);
+          setActiveRevision(project.revision);
+        },
+      });
+      result = { ...autosave, ...conflict };
+      return React.createElement('div');
+    }
+
+    root = createRoot(dom.container);
+    await act(async () => { root.render(React.createElement(TestHost)); });
+    await act(async () => { await result.saveNow(); });
+    assert.equal(result.isConflict, true);
+
+    await act(async () => { assert.equal(await result.loadLatestProject(), true); });
+    assert.deepEqual(latestReadOptions, { requireAuthoritative: true });
+
+    const draft = getProjectDraft({ projectId, workspace: 'tts', storage });
+    assert.equal(draft.snapshot.payload.script, 'Local edits');
+    assert.equal(draft.snapshot.id, '', 'recovering conflict edits must not target the remote project');
+    assert.equal(draft.conflict, true);
+    assert.equal(draft.revision, remoteProject.revision);
+    assert.equal(remoteLoaded.payload.script, 'Remote edits');
+    assert.equal(result.revision, remoteProject.revision);
+    assert.equal(result.isConflict, false);
+
+    await act(async () => { setCurrentScript('Edits after loading latest'); });
+    await act(async () => { result.markDirty(); });
+    await act(async () => { await result.saveNow(); });
+    assert.equal(result.revision, 6);
+    assert.equal(getProjectDraft({ projectId, workspace: 'tts', storage }).snapshot.payload.script, 'Local edits');
+  } finally {
+    await act(async () => root?.unmount());
+    await vite.close();
+    dom.restore();
+  }
+});
+
+test('loading latest stays blocked when conflict recovery storage fails', async () => {
+  const dom = createDomShim();
+  const initialLocalStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  const vite = await createServer({
+    root: WEB_ROOT,
+    server: { middlewareMode: true, hmr: false, ws: false, watch: null },
+    appType: 'custom',
+    optimizeDeps: { noDiscovery: true },
+  });
+  let root = null;
+  try {
+    const { useProjectAutosave } = await vite.ssrLoadModule('/src/presentation/hooks/useProjectAutosave.js');
+    const { useProjectConflictResolution } = await vite.ssrLoadModule('/src/presentation/hooks/useProjectConflictResolution.js');
+    const projectId = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+    const unwritable = {
+      getItem: () => null,
+      setItem: () => { throw new Error('quota exceeded'); },
+      removeItem: () => {},
+    };
+    let storage = unwritable;
+    let loadedLatest = false;
+    let result = null;
+    const repository = {
+      saveProject: async () => { throw new ConflictError('Revision conflict', { code: 'REVISION_CONFLICT', status: 409 }); },
+      createProject: async () => ({ project: { id: 'offline-copy', revision: 1, localOnly: true } }),
+      getProject: async () => ({ id: projectId, revision: 5, kind: 'tts', payload: { script: 'Remote' } }),
+    };
+    const buildSnapshot = () => ({ id: projectId, kind: 'tts', payload: { script: 'Local' } });
+    function TestHost() {
+      const autosave = useProjectAutosave({
+        projectId,
+        initialRevision: 2,
+        buildSnapshot,
+        projectRepository: repository,
+        recoveryStorage: storage,
+      });
+      const conflict = useProjectConflictResolution({
+        autosave,
+        projectRepository: repository,
+        buildSnapshot,
+        storage,
+        onLoadLatest: () => { loadedLatest = true; },
+      });
+      result = { ...autosave, ...conflict };
+      return React.createElement('div');
+    }
+    root = createRoot(dom.container);
+    await act(async () => { root.render(React.createElement(TestHost)); });
+    await act(async () => { await result.saveNow(); });
+    assert.equal(result.isConflict, true);
+    const { createMemoryStorage } = await vite.ssrLoadModule('/src/data/projectRecoveryStorage.js');
+    const ignoredWrites = { ...unwritable, setItem() {} };
+    Object.defineProperty(globalThis, 'localStorage', {
+      configurable: true,
+      get() { throw new Error('browser storage disabled'); },
+    });
+    for (const adapter of [unwritable, ignoredWrites, createMemoryStorage(new Map()), undefined]) {
+      storage = adapter;
+      await act(async () => { root.render(React.createElement(TestHost)); });
+      await act(async () => { assert.equal(await result.loadLatestProject(), false); });
+      assert.match(result.resolutionError, /durable recovery storage/i);
+      assert.equal(result.revision, 2);
+    }
+    await act(async () => { assert.equal(await result.saveLocalAsNewProject(), false); });
+    assert.equal(result.projectId, projectId);
+    assert.equal(loadedLatest, false);
+    assert.equal(result.isConflict, true);
+  } finally {
+    await act(async () => root?.unmount());
+    await vite.close();
+    dom.restore();
+    if (initialLocalStorage) Object.defineProperty(globalThis, 'localStorage', initialLocalStorage);
+    else delete globalThis.localStorage;
+  }
+});
+
+test('edits made while saving a conflict copy keep the editor on the conflicted project', async () => {
+  const dom = createDomShim();
+  const vite = await createServer({
+    root: WEB_ROOT,
+    server: { middlewareMode: true, hmr: false, ws: false, watch: null },
+    appType: 'custom',
+    optimizeDeps: { noDiscovery: true },
+  });
+  let root = null;
+  try {
+    const { useProjectAutosave } = await vite.ssrLoadModule('/src/presentation/hooks/useProjectAutosave.js');
+    const { useProjectConflictResolution } = await vite.ssrLoadModule('/src/presentation/hooks/useProjectConflictResolution.js');
+    const { createMemoryStorage, getProjectDraft } = await vite.ssrLoadModule('/src/data/projectRecoveryStorage.js');
+    const projectId = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+    const forkId = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
+    const storage = createMemoryStorage(new Map());
+    let currentScript = 'Initial local edits';
+    let setCurrentScript = null;
+    let finishCreate = null;
+    let createdSnapshot = null;
+    let result = null;
+    const repository = {
+      saveProject: async () => { throw new ConflictError('Revision conflict', { code: 'REVISION_CONFLICT', status: 409 }); },
+      createProject: snapshot => {
+        createdSnapshot = snapshot;
+        return new Promise(resolve => { finishCreate = () => resolve({ project: { ...snapshot, id: forkId, revision: 1 } }); });
+      },
+    };
+    function TestHost() {
+      const [script, updateScript] = useState('Initial local edits');
+      currentScript = script;
+      setCurrentScript = updateScript;
+      const autosave = useProjectAutosave({
+        projectId,
+        initialRevision: 2,
+        buildSnapshot: () => ({ id: projectId, kind: 'tts', payload: { script: currentScript } }),
+        projectRepository: repository,
+        recoveryStorage: storage,
+      });
+      const conflict = useProjectConflictResolution({
+        autosave,
+        projectRepository: repository,
+        buildSnapshot: () => ({ id: projectId, kind: 'tts', payload: { script: currentScript } }),
+        storage,
+      });
+      result = { ...autosave, ...conflict };
+      return React.createElement('div');
+    }
+    root = createRoot(dom.container);
+    await act(async () => { root.render(React.createElement(TestHost)); });
+    await act(async () => { await result.saveNow(); });
+    assert.equal(result.isConflict, true);
+
+    let resolution;
+    await act(async () => {
+      resolution = result.saveLocalAsNewProject();
+      await new Promise(resolve => setImmediate(resolve));
+    });
+    assert.ok(finishCreate, 'the repository create should be pending');
+    await act(async () => { setCurrentScript('Newer edit during save'); });
+    await act(async () => { result.markDirty(); });
+    await act(async () => { finishCreate(); await resolution; });
+
+    assert.equal(result.projectId, projectId);
+    assert.equal(result.isConflict, true);
+    assert.equal(createdSnapshot.payload.script, 'Initial local edits');
+    assert.equal(getProjectDraft({ projectId, workspace: 'tts', storage }).snapshot.payload.script, 'Newer edit during save');
+    assert.match(result.resolutionError, /editor changed while storage was responding/i);
   } finally {
     await act(async () => root?.unmount());
     await vite.close();
@@ -1108,6 +1798,79 @@ test('useProjectAutosave flushes on document visibilityState hidden', async () =
     });
 
     assert.equal(flushed, true, 'Visibility change to hidden must immediately flush pending edits');
+  } finally {
+    await act(async () => root?.unmount());
+    await vite.close();
+    dom.restore();
+  }
+});
+
+test('useProjectAutosave adopts a confirmed rename revision without scheduling a stale title write', async () => {
+  const dom = createDomShim();
+  const vite = await createServer({
+    root: WEB_ROOT,
+    server: { middlewareMode: true, hmr: false, ws: false, watch: null },
+    appType: 'custom',
+    optimizeDeps: { noDiscovery: true },
+  });
+  let root = null;
+  try {
+    const { useProjectAutosave, AUTOSAVE_STATUS } = await vite.ssrLoadModule('/src/presentation/hooks/useProjectAutosave.js');
+    const calls = [];
+    const mockRepo = {
+      saveProject: async (id, snapshot, options) => {
+        calls.push({ id, snapshot, options });
+        return { project: { id, revision: (options?.expectedRevision || 1) + 1, title: snapshot.title } };
+      },
+    };
+
+    let hookResult = null;
+    let setTitle = null;
+    let setText = null;
+    function TestHost() {
+      const [title, updateTitle] = useState('Original title');
+      const [text, updateText] = useState('Original script');
+      setTitle = updateTitle;
+      setText = updateText;
+      hookResult = useProjectAutosave({
+        projectId: 'rename-proj',
+        initialRevision: 4,
+        buildSnapshot: () => ({ id: 'rename-proj', title, script: text }),
+        deps: [title, text],
+        debounceMs: 30,
+        projectRepository: mockRepo,
+      });
+      return React.createElement('div', null, hookResult.status);
+    }
+
+    root = createRoot(dom.container);
+    await act(async () => {
+      root.render(React.createElement(TestHost));
+    });
+
+    await act(async () => {
+      hookResult.resetProject('rename-proj', 7);
+      setTitle('Renamed title');
+    });
+    await act(async () => {
+      await wait(70);
+    });
+    assert.equal(calls.length, 0, 'Adopting the rename must not trigger a redundant save');
+    assert.equal(hookResult.revision, 7);
+    assert.equal(hookResult.status, AUTOSAVE_STATUS.IDLE);
+
+    await act(async () => {
+      setText('Edited after rename');
+    });
+    await act(async () => {
+      await wait(70);
+    });
+
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].options.expectedRevision, 7, 'The next edit must use the confirmed rename revision');
+    assert.equal(calls[0].snapshot.title, 'Renamed title', 'The editor must keep the confirmed title');
+    assert.equal(calls[0].snapshot.script, 'Edited after rename');
+    assert.equal(hookResult.revision, 8);
   } finally {
     await act(async () => root?.unmount());
     await vite.close();

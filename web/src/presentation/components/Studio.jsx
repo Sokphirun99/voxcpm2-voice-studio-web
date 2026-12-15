@@ -11,18 +11,23 @@ import { useCharacterActions } from '../hooks/useCharacterActions.js';
 import { useEngineStatus } from '../hooks/useEngineStatus.js';
 import { useNotifications } from '../hooks/useNotifications.js';
 import { useOfflineReadiness } from '../hooks/useOfflineReadiness.js';
+import { useRecentProjects } from '../hooks/useProjects.js';
 import { useProductionJobs } from '../hooks/useProductionJobs.js';
 import { useGlobalTerminology } from '../hooks/useTerminology.js';
 import { useVoiceAnchors } from '../hooks/useVoiceAnchors.js';
 import { useVoiceLibrary } from '../hooks/useVoiceLibrary.js';
 import { BatchJobsWorkspace } from './BatchJobsWorkspace.jsx';
+import { HomeWorkspace } from './HomeWorkspace.jsx';
 import { Icon } from './Icon.jsx';
+import { OfflineReadinessBadge } from './OfflineReadinessBadge.jsx';
 import { ModelsSetupWorkspace } from './ModelsSetupWorkspace.jsx';
 import { ProjectsWorkspace } from './ProjectsWorkspace.jsx';
 import { DEFAULT_WORKSPACES, Sidebar } from './Sidebar.jsx';
 import { TextToSpeechWorkspace, buildVoiceActions, clearCharacterLockedSeed, finalizeCharacterGeneration } from './TextToSpeechWorkspace.jsx';
 import { ToastRegion } from './ToastRegion.jsx';
 import { VideoSubtitleWorkspace } from './VideoSubtitleWorkspace.jsx';
+import { VoiceLibraryWorkspace } from './VoiceLibraryWorkspace.jsx';
+import { DEFAULT_WORKSPACE_ID, isMediaWorkspace, isWorkspaceId } from '../workspaceRegistry.js';
 
 export { buildVoiceActions, finalizeCharacterGeneration };
 
@@ -77,16 +82,74 @@ function WorkspaceNotices({ engineMeta, refreshEngine, versionCheck }) {
   );
 }
 
+function StartNewProjectDialog({ workspace, busy = false, error = '', onContinue, onStart, onClose }) {
+  const dialogRef = useRef(null);
+  const isOpen = Boolean(workspace);
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    if (!dialog) return;
+    if (isOpen && !dialog.open) {
+      if (typeof dialog.showModal === 'function') dialog.showModal();
+      else dialog.setAttribute('open', '');
+    } else if (!isOpen && dialog.open) {
+      dialog.close?.();
+    } else if (!isOpen) {
+      dialog.removeAttribute('open');
+    }
+  }, [isOpen]);
+
+  const close = () => {
+    if (dialogRef.current?.open) dialogRef.current.close?.();
+    onClose?.();
+  };
+  const workflow = workspace === 'tts' ? 'audio' : 'subtitle';
+  return (
+    <dialog
+      ref={dialogRef}
+      className="project-modal"
+      id="start-new-project-dialog"
+      aria-labelledby="start-new-project-title"
+      aria-describedby="start-new-project-description"
+      onCancel={event => { event.preventDefault?.(); close(); }}
+      onClose={onClose}
+    >
+      <div className="project-modal-header">
+        <h2 id="start-new-project-title">Start a new {workflow} project?</h2>
+        <button type="button" className="button subtle-button close-btn" aria-label="Close dialog" onClick={close} disabled={busy}>
+          <Icon name="xmark" />
+        </button>
+      </div>
+      <div className="project-modal-body">
+        <p id="start-new-project-description">
+          Your current work will be saved before this editor is cleared. Linked media, recoverable project data, and generated output stay with the current project.
+        </p>
+        {error && <div className="project-modal-error" role="alert">{error}</div>}
+      </div>
+      <div className="project-modal-actions">
+        <button type="button" className="button subtle-button" onClick={onContinue} disabled={busy} autoFocus>
+          Continue current project
+        </button>
+        <button type="button" id="start-new-project-confirm" className="button button-primary" onClick={onStart} disabled={busy}>
+          {busy ? 'Saving current work…' : 'Start a new project'}
+        </button>
+      </div>
+    </dialog>
+  );
+}
+
 function selectWorkspace(id, setActiveWorkspace, ttsRef) {
+  if (!isWorkspaceId(id)) return;
   setActiveWorkspace(id);
   if (id === 'tts') ttsRef.current?.focusScript?.();
 }
 
-function useSharedCharacterCatalog({ ttsRef, onNotify, onUnlockSound }) {
+function useSharedCharacterCatalog({ ttsRef, subtitlesRef, onNotify, onUnlockSound, canVerifyProjectReferences }) {
   const library = useVoiceLibrary();
   const anchorApi = useVoiceAnchors();
   const [selectedCharacterId, setSelectedCharacterId] = useState(DEFAULT_CHARACTER_ID);
   const [lockedSeeds, setLockedSeeds] = useState({});
+  const [actionStatus, setActionStatus] = useState(null);
+  const [mutationBusy, setMutationBusy] = useState(false);
 
   const activeCharacter = useMemo(
     () => findCharacterById(library.allVoices, selectedCharacterId),
@@ -101,137 +164,209 @@ function useSharedCharacterCatalog({ ttsRef, onNotify, onUnlockSound }) {
     onClearLockedSeed: id => clearCharacterLockedSeed(setLockedSeeds, id),
     onCancelCharacterSynthesis: id => ttsRef.current?.cancelIfCharacter?.(id),
     onCloseLibrary: () => ttsRef.current?.closeLibrary?.(),
-    onStatus: next => ttsRef.current?.setStatus?.(next),
+    onStatus: next => {
+      setActionStatus(next);
+      ttsRef.current?.setStatus?.(next);
+    },
     onNotify,
     onUnlockSound,
+    onMutationLockChange: setMutationBusy,
+    canVerifyProjectReferences,
+    getCurrentProjectSnapshots: () => [
+      ttsRef.current?.getCurrentProjectSnapshot?.(),
+      subtitlesRef.current?.getCurrentProjectSnapshot?.(),
+    ],
   });
 
-  return { library, anchorApi, activeCharacter, activeAnchor, lockedSeeds, setLockedSeeds, actions };
+  return { library, anchorApi, activeCharacter, activeAnchor, lockedSeeds, setLockedSeeds, actions, actionStatus, mutationBusy };
 }
 
-async function resolveProjectSnapshot(project, repo, logger) {
-  if (!project) return null;
-  if (!repo || project.payload || project.segments) return project;
-  try {
-    const fetched = await repo.getProject(project.id);
-    return fetched || project;
-  } catch (error) {
-    logger?.error?.('Studio.resolveProjectSnapshot', error, { projectId: project.id });
-    return project;
-  }
-}
+import {
+  flushWorkspaceBeforeProjectSwitch,
+  flushWorkspaceEditorBeforeProjectSwitch,
+  notifyProjectSwitchBlocked,
+  openWorkspaceProject,
+  shouldConfirmNewWorkspace,
+  startNewWorkspace,
+} from '../projectTransitions.js';
+import {
+  PROJECT_MUTATION,
+  assessProjectMutation as assessProjectMutationState,
+  describeProjectMutationBlockers,
+} from '../projectMutationGuards.js';
+export {
+  flushWorkspaceBeforeProjectSwitch,
+  openWorkspaceProject,
+  shouldConfirmNewWorkspace,
+  startNewWorkspace,
+} from '../projectTransitions.js';
 
-async function flushWorkspaceBeforeProjectSwitch(ttsRef, subtitlesRef) {
-  const saves = [];
-  if (ttsRef.current?.autosave?.isDirty) saves.push(ttsRef.current.autosave.saveNow());
-  if (subtitlesRef.current?.autosave?.isDirty) saves.push(subtitlesRef.current.autosave.saveNow());
-  if (saves.length > 0) await Promise.all(saves);
-}
-
-async function openWorkspaceProject({ project, repo, logger, ttsRef, subtitlesRef, setActiveWorkspace }) {
-  if (!project) return;
-  await flushWorkspaceBeforeProjectSwitch(ttsRef, subtitlesRef);
-  const snapshot = await resolveProjectSnapshot(project, repo, logger);
-  const type = snapshot?.type || (snapshot?.kind === 'subtitle' ? 'subtitles' : 'tts');
-  if (snapshot?.id) saveLastActiveProject({ projectId: snapshot.id, workspace: type, logger });
-  if (type === 'tts') {
-    ttsRef.current?.loadProject?.(snapshot);
-    setActiveWorkspace('tts');
-    ttsRef.current?.focusScript?.();
-    return;
-  }
-  subtitlesRef.current?.loadProject?.(snapshot);
-  setActiveWorkspace('subtitles');
-}
-
-function useRestoreLastActiveProject({ services, ttsRef, subtitlesRef, setActiveWorkspace }) {
-  useEffect(() => {
-    let mounted = true;
-    const restoreActive = async () => {
-      const record = getLastActiveProject({ logger: services?.logger });
-      if (!record?.projectId || !services?.projectRepository) return;
-      try {
-        const project = await services.projectRepository.getProject(record.projectId);
-        if (!mounted || !project) return;
-        await openWorkspaceProject({
-          project,
-          repo: services.projectRepository,
-          logger: services.logger,
-          ttsRef,
-          subtitlesRef,
-          setActiveWorkspace,
-        });
-      } catch (err) {
-        services?.logger?.error?.('Studio.restoreLastActiveProject', err, { projectId: record.projectId });
-        clearLastActiveProject({ logger: services?.logger });
-      }
-    };
-    void restoreActive();
-    return () => { mounted = false; };
-  }, [services, ttsRef, subtitlesRef, setActiveWorkspace]);
-}
-
-/**
- * Coordinates the top-level Voice Studio function workspaces (`Text to speech`, `Video to subtitle`) and shared character data.
- * Inputs: none (consumes Studio services via hooks).
- * Outputs: complete Voice Studio application shell.
- * Side effects: mounts function workspaces plus update and engine monitors.
- * Failure modes: per-workspace errors surface cleanly inside each workspace's status bar/banner.
- * @returns {React.ReactElement} Studio application root.
- */
 export function Studio() {
   const ttsRef = useRef(null);
   const subtitlesRef = useRef(null);
-  const [activeWorkspace, setActiveWorkspace] = useState(() => {
-    const initial = getLastActiveProject();
-    return initial?.workspace === 'subtitles' ? 'subtitles' : 'tts';
-  });
+  const projectTransitionRef = useRef(0);
+  const [speechWorkflowRun, setSpeechWorkflowRun] = useState(null);
+  const [activeWorkspace, setActiveWorkspace] = useState(DEFAULT_WORKSPACE_ID);
+  const [projectTransitionPending, setProjectTransitionPending] = useState(false);
+  const [newProjectTarget, setNewProjectTarget] = useState(null);
+  const [newProjectError, setNewProjectError] = useState('');
+  const [sidebarOpen, setSidebarOpen] = useState(() => !globalThis.matchMedia?.('(max-width: 1024px)').matches);
   const [externalScript, setExternalScript] = useState('');
-  const [ttsState, setTtsState] = useState({ busy: false, hasScript: false, libraryOpen: false });
-  const [subtitleState, setSubtitleState] = useState({ busy: false, hasVideo: false });
+  const [ttsState, setTtsState] = useState({ busy: false, hasScript: false, libraryOpen: false, projectId: '' });
+  const [subtitleState, setSubtitleState] = useState({ busy: false, hasVideo: false, projectId: '' });
   const notifications = useNotifications();
   const services = useStudioServices();
+  const recentProjects = useRecentProjects({
+    projectRepository: services?.projectRepository,
+    logger: services?.logger,
+  });
+  const [lastActiveProjectId, setLastActiveProjectId] = useState(
+    () => getLastActiveProject({ logger: services?.logger })?.projectId || ''
+  );
+  const activateProject = useCallback((projectId, workspace) => {
+    if (!projectId) return false;
+    const saved = saveLastActiveProject({
+      projectId,
+      workspace: workspace === 'subtitles' ? 'subtitles' : 'tts',
+      logger: services?.logger,
+    });
+    if (!saved) return false;
+    setLastActiveProjectId(projectId);
+    return true;
+  }, [services?.logger]);
   const globalTerminology = useGlobalTerminology({
     terminologyRepository: services?.terminologyRepository,
     glossaryRepository: services?.glossaryRepository,
     logger: services?.logger,
   });
-  useRestoreLastActiveProject({ services, ttsRef, subtitlesRef, setActiveWorkspace });
   const handleTtsStateChange = useCallback(next => {
-    setTtsState(prev => (prev.busy === next.busy && prev.hasScript === next.hasScript && prev.libraryOpen === next.libraryOpen ? prev : next));
+    setTtsState(prev => (
+      prev.busy === next.busy && prev.hasScript === next.hasScript
+      && prev.libraryOpen === next.libraryOpen && prev.projectId === next.projectId
+        ? prev
+        : next
+    ));
   }, []);
   const handleSubtitleStateChange = useCallback(next => {
-    setSubtitleState(prev => (prev.busy === next.busy && prev.hasVideo === next.hasVideo ? prev : next));
+    setSubtitleState(prev => (
+      prev.busy === next.busy && prev.hasVideo === next.hasVideo && prev.projectId === next.projectId
+        ? prev
+        : next
+    ));
   }, []);
+  const isWorkspaceBusy = useCallback(
+    workspace => workspace === 'tts' ? ttsState.busy : subtitleState.busy,
+    [ttsState.busy, subtitleState.busy]
+  );
+  useEffect(() => {
+    if (activeWorkspace === 'tts' && ttsState.projectId) {
+      activateProject(ttsState.projectId, 'tts');
+    }
+  }, [activeWorkspace, ttsState.projectId, activateProject]);
+  useEffect(() => {
+    if (isMediaWorkspace(activeWorkspace) && subtitleState.projectId) {
+      activateProject(subtitleState.projectId, 'subtitles');
+    }
+  }, [activeWorkspace, subtitleState.projectId, activateProject]);
   const handleSendToTts = useCallback(script => {
     setExternalScript(script);
     selectWorkspace('tts', setActiveWorkspace, ttsRef);
   }, []);
   const handleOpenProject = useCallback(project => {
-    void openWorkspaceProject({ project, repo: services?.projectRepository, logger: services?.logger, ttsRef, subtitlesRef, setActiveWorkspace });
-  }, [services, setActiveWorkspace]);
+    return openWorkspaceProject({
+      project, repo: services?.projectRepository, logger: services?.logger,
+      ttsRef, subtitlesRef, setActiveWorkspace, activateProject,
+      onNotify: notifications.notify,
+      isWorkspaceBusy,
+      transitionRef: projectTransitionRef,
+      onTransitionChange: setProjectTransitionPending,
+    });
+  }, [services, setActiveWorkspace, activateProject, notifications.notify, isWorkspaceBusy]);
+  const beginNewProject = useCallback(workspace => startNewWorkspace({
+    workspace,
+    ttsRef,
+    subtitlesRef,
+    setActiveWorkspace,
+    isWorkspaceBusy,
+    onNotify: notifications.notify,
+    transitionRef: projectTransitionRef,
+    onTransitionChange: setProjectTransitionPending,
+  }), [setActiveWorkspace, isWorkspaceBusy, notifications.notify]);
+  const handleRequestNewProject = useCallback(workspace => {
+    setNewProjectError('');
+    if (shouldConfirmNewWorkspace(workspace, ttsRef, subtitlesRef)) {
+      setNewProjectTarget(workspace);
+      return;
+    }
+    void beginNewProject(workspace);
+  }, [beginNewProject]);
   const handleDeleteProject = useCallback(deletedId => {
     if (!deletedId) return;
     if (getLastActiveProject({ logger: services?.logger })?.projectId === deletedId) {
       clearLastActiveProject({ logger: services?.logger });
+      setLastActiveProjectId('');
     }
     ttsRef.current?.detachDeletedProject?.(deletedId);
     subtitlesRef.current?.detachDeletedProject?.(deletedId);
   }, [services]);
   const handleOpenProjectById = useCallback(async projectId => {
     if (!projectId || !services?.projectRepository) return;
+    const { ref, requestId } = reserveProjectTransition(projectTransitionRef, setProjectTransitionPending);
     try {
       const project = await services.projectRepository.getProject(projectId);
+      if (!isCurrentProjectTransition(ref, requestId)) return false;
       if (!project) {
         notifications.notify({ kind: 'error', title: 'Project not found', message: 'This batch job project was deleted or is unavailable.' });
-        return;
+        return false;
       }
-      await openWorkspaceProject({ project, repo: services.projectRepository, logger: services.logger, ttsRef, subtitlesRef, setActiveWorkspace });
+      return await openWorkspaceProject({
+        project, repo: services.projectRepository, logger: services.logger,
+        ttsRef, subtitlesRef, setActiveWorkspace, activateProject,
+        onNotify: notifications.notify,
+        isWorkspaceBusy,
+        transitionRef: ref,
+        transitionId: requestId,
+        onTransitionChange: setProjectTransitionPending,
+      });
     } catch (err) {
-      services?.logger?.error?.('Studio.handleOpenProjectById', err, { projectId });
-      notifications.notify({ kind: 'error', title: 'Could not open project', message: err?.message || 'Project failed to load.' });
+      if (isCurrentProjectTransition(ref, requestId)) {
+        services?.logger?.error?.('Studio.handleOpenProjectById', err, { projectId });
+        notifications.notify({ kind: 'error', title: 'Could not open project', message: err?.message || 'Project failed to load.' });
+      }
+      return false;
+    } finally {
+      finishProjectTransition(ref, requestId, setProjectTransitionPending);
     }
-  }, [services, setActiveWorkspace, notifications]);
+  }, [services, setActiveWorkspace, notifications, activateProject, isWorkspaceBusy]);
+  const handleResumeLastProject = useCallback(async () => {
+    if (!lastActiveProjectId || !services?.projectRepository) return;
+    const { ref, requestId } = reserveProjectTransition(projectTransitionRef, setProjectTransitionPending);
+    try {
+      const project = await services.projectRepository.getProject(lastActiveProjectId);
+      if (!isCurrentProjectTransition(ref, requestId)) return false;
+      if (!project) {
+        notifications.notify({ kind: 'error', title: 'Project not found', message: 'Your last project is unavailable right now. Check Projects or try again when storage is available.' });
+        return false;
+      }
+      return await openWorkspaceProject({
+        project, repo: services.projectRepository, logger: services.logger,
+        ttsRef, subtitlesRef, setActiveWorkspace, activateProject,
+        onNotify: notifications.notify,
+        isWorkspaceBusy,
+        transitionRef: ref,
+        transitionId: requestId,
+        onTransitionChange: setProjectTransitionPending,
+      });
+    } catch (err) {
+      if (isCurrentProjectTransition(ref, requestId)) {
+        services?.logger?.error?.('Studio.handleResumeLastProject', err, { projectId: lastActiveProjectId });
+        notifications.notify({ kind: 'error', title: 'Could not open project', message: err?.message || 'Project failed to load.' });
+      }
+      return false;
+    } finally {
+      finishProjectTransition(ref, requestId, setProjectTransitionPending);
+    }
+  }, [lastActiveProjectId, services, setActiveWorkspace, notifications, activateProject, isWorkspaceBusy]);
   const syncProjectFromJob = useCallback(async job => {
     if (!job) return;
     if (job.type === 'subtitle_voiceover') {
@@ -252,17 +387,117 @@ export function Studio() {
     onJobCompleted: job => { void syncProjectFromJob(job); },
     onProjectUpdated: job => { void syncProjectFromJob(job); },
   });
+  const describeLiveEditors = useCallback(() => {
+    const describe = (ref) => {
+      const editor = ref.current;
+      const autosave = editor?.autosave;
+      const projectId = autosave?.getProjectId?.() || autosave?.projectId || '';
+      return {
+        projectId: typeof projectId === 'string' ? projectId : '',
+        isDirty: Boolean(autosave?.isDirty || autosave?.hasUnsavedChanges?.()),
+        isSaving: Boolean(autosave?.isSaving),
+        isConflict: Boolean(autosave?.isConflict || autosave?.isResolvingConflict),
+        hasRecoveryDraft: Boolean(editor?.recovery?.showDraftBanner),
+      };
+    };
+    return [describe(ttsRef), describe(subtitlesRef)];
+  }, []);
+  const assessProjectMutation = useCallback((projectOrId, action = PROJECT_MUTATION.DELETE) => (
+    assessProjectMutationState({
+      projectId: typeof projectOrId === 'string' ? projectOrId : projectOrId?.id,
+      action,
+      jobs: productionJobs.jobs,
+      editors: describeLiveEditors(),
+    })
+  ), [productionJobs.jobs, describeLiveEditors]);
+  const prepareProjectRename = useCallback(async projectId => {
+    if (!projectId) return { ok: false, message: 'This project is no longer available.' };
+    const editorRef = [ttsRef, subtitlesRef].find(ref => {
+      const autosave = ref.current?.autosave;
+      return (autosave?.getProjectId?.() || autosave?.projectId || '') === projectId;
+    });
+    if (!editorRef) return { ok: true };
+    const autosave = editorRef.current?.autosave;
+    if (autosave?.isConflict || autosave?.isResolvingConflict) {
+      const message = 'Resolve the revision conflict in the editor before renaming this project.';
+      notifications.notify({ kind: 'error', title: 'Rename blocked', message });
+      return { ok: false, message };
+    }
+    const outcome = await flushWorkspaceEditorBeforeProjectSwitch(editorRef);
+    if (!outcome.ok) {
+      const message = 'The editor could not be saved before renaming this project. Retry saving, then rename again.';
+      notifyProjectSwitchBlocked(notifications.notify, outcome.reason);
+      return { ok: false, message };
+    }
+    return { ok: true };
+  }, [notifications]);
+  const applyProjectRename = useCallback(project => {
+    if (!project?.id) return;
+    ttsRef.current?.applyProjectRename?.(project);
+    subtitlesRef.current?.applyProjectRename?.(project);
+  }, []);
+  const prepareProjectDelete = useCallback(async projectId => {
+    const assessment = assessProjectMutation(projectId, PROJECT_MUTATION.DELETE);
+    if (!assessment.canMutate) {
+      const message = describeProjectMutationBlockers(assessment);
+      notifications.notify({ kind: 'error', title: 'Delete blocked', message });
+      return { ok: false, message };
+    }
+    return { ok: true };
+  }, [assessProjectMutation, notifications]);
   const handleConsumeExternalScript = useCallback(() => setExternalScript(''), []);
   const [, refreshEngine, engineMeta] = useEngineStatus();
   const { readiness: offlineReadiness } = useOfflineReadiness({ gateway: services?.diagnosticsGateway });
   const handleSelectModels = useCallback(() => {
     selectWorkspace('models', setActiveWorkspace, ttsRef);
   }, []);
+  const handleWorkspaceSelection = useCallback(id => {
+    if (!isWorkspaceId(id)) return;
+    selectWorkspace(id, setActiveWorkspace, ttsRef);
+    if (id === 'home' && activeWorkspace !== 'home') {
+      void flushWorkspaceBeforeProjectSwitch(ttsRef, subtitlesRef)
+        .then(outcome => {
+          if (outcome.ok) return recentProjects.refresh();
+          notifyProjectSwitchBlocked(notifications.notify, outcome.reason);
+          return undefined;
+        })
+        .catch(error => services?.logger?.error?.('Studio.refreshHomeProjects', error));
+    }
+    if (globalThis.matchMedia?.('(max-width: 1024px)').matches) {
+      setSidebarOpen(false);
+      if (id !== 'tts') globalThis.document?.getElementById?.('sidebar-toggle')?.focus();
+    }
+  }, [activeWorkspace, services, recentProjects.refresh, notifications.notify]);
+  const handleContinueCurrentProject = useCallback(() => {
+    if (!newProjectTarget) return;
+    const target = newProjectTarget;
+    setNewProjectTarget(null);
+    setNewProjectError('');
+    handleWorkspaceSelection(target);
+  }, [newProjectTarget, handleWorkspaceSelection]);
+  const handleConfirmNewProject = useCallback(async () => {
+    if (!newProjectTarget) return;
+    setNewProjectError('');
+    const started = await beginNewProject(newProjectTarget);
+    if (started) {
+      setNewProjectTarget(null);
+      return;
+    }
+    setNewProjectError('The current work could not be safely saved. It remains open and unchanged.');
+  }, [newProjectTarget, beginNewProject]);
   const catalog = useSharedCharacterCatalog({
     ttsRef,
+    subtitlesRef,
     onNotify: notifications.notify,
     onUnlockSound: notifications.unlockSound,
+    canVerifyProjectReferences: () => (
+      !ttsState.busy
+      && !subtitleState.busy
+      && productionJobs.summary.active === 0
+      && !projectTransitionPending
+    ),
   });
+  const voiceManagementBusy = Boolean(catalog.mutationBusy || ttsState.busy || subtitleState.busy || productionJobs.summary.active > 0);
   const canAutoReload = !ttsState.libraryOpen && !ttsState.busy && !ttsState.hasScript && !subtitleState.busy && !subtitleState.hasVideo && !(productionJobs.summary.active > 0);
   const versionCheck = useAppVersionCheck({ canAutoReload });
   const ttsNotices = <WorkspaceNotices engineMeta={engineMeta} refreshEngine={refreshEngine} versionCheck={versionCheck} />;
@@ -272,17 +507,20 @@ export function Studio() {
     anchorApi: catalog.anchorApi,
     activeCharacter: catalog.activeCharacter,
     activeAnchor: catalog.activeAnchor,
+    actionStatus: catalog.actionStatus,
     lockedSeeds: catalog.lockedSeeds,
     setLockedSeeds: catalog.setLockedSeeds,
     characterActions: catalog.actions,
     refreshEngine,
     offlineReadiness,
-    onSelectModels: handleSelectModels,
+    onWorkflowRun: setSpeechWorkflowRun,
+    workflowRun: speechWorkflowRun,
     onTtsStateChange: handleTtsStateChange,
     onNotify: notifications.notify,
     onUnlockSound: notifications.unlockSound,
     globalTerminology,
     productionJobs,
+    voiceManagementBusy,
   };
 
   const subtitleVoiceCatalog = useMemo(() => ({
@@ -293,16 +531,71 @@ export function Studio() {
   }), [catalog.library.allVoices, catalog.anchorApi.anchors, catalog.activeCharacter.id, catalog.lockedSeeds]);
 
   return (
-    <div className="studio-window">
+    <div className={`studio-window${sidebarOpen ? '' : ' sidebar-collapsed'}`}>
       <Sidebar
         activeWorkspace={activeWorkspace}
         workspaces={DEFAULT_WORKSPACES}
-        onSelectWorkspace={id => selectWorkspace(id, setActiveWorkspace, ttsRef)}
-        jobsBadgeCount={productionJobs.badgeCount}
-        soundMuted={notifications.soundMuted}
-        onToggleSoundMuted={notifications.toggleSoundMuted}
+        onSelectWorkspace={handleWorkspaceSelection}
+         jobsBadgeCount={productionJobs.badgeCount}
+         onClose={() => {
+           setSidebarOpen(false);
+           globalThis.document?.getElementById?.('sidebar-toggle')?.focus();
+         }}
       />
-      <main className="studio-workspace">
+      <div className="studio-sidebar-backdrop" aria-hidden="true" onClick={() => setSidebarOpen(false)} />
+      <header className="studio-compact-header">
+        <button
+          type="button"
+          id="sidebar-toggle"
+          className="button sidebar-open"
+          aria-label={sidebarOpen ? 'Collapse sidebar' : 'Open sidebar'}
+          aria-controls="studio-sidebar"
+          aria-expanded={sidebarOpen}
+           title={sidebarOpen ? 'Collapse sidebar' : 'Open sidebar'}
+           onClick={() => setSidebarOpen(open => !open)}
+           onKeyDown={event => {
+             if (event.key === 'Escape' && sidebarOpen) setSidebarOpen(false);
+           }}
+        >
+          <Icon name="menu" />
+        </button>
+        <span>Voice Studio</span>
+        <div className="studio-header-actions">
+          <OfflineReadinessBadge readiness={offlineReadiness} onSelect={handleSelectModels} />
+          <button
+            type="button"
+            id="notification-sound-toggle"
+            className="button sound-toggle-button"
+            aria-label="Sound alerts"
+            aria-pressed={!notifications.soundMuted}
+            title={notifications.soundMuted ? 'Unmute completion alert sound' : 'Mute completion alert sound'}
+            onClick={notifications.toggleSoundMuted}
+          >
+            <Icon name={notifications.soundMuted ? 'volume_off' : 'volume_on'} />
+          </button>
+        </div>
+      </header>
+      <main className="studio-workspace" inert={projectTransitionPending || catalog.mutationBusy} aria-busy={projectTransitionPending || catalog.mutationBusy}>
+        <HomeWorkspace
+          hidden={activeWorkspace !== 'home'}
+          projects={recentProjects.projects}
+          projectsLoaded={recentProjects.loaded}
+          projectsLoading={recentProjects.loading}
+          projectsError={recentProjects.error}
+          lastActiveProjectId={lastActiveProjectId}
+          readiness={offlineReadiness}
+          onCreateAudio={() => handleRequestNewProject('tts')}
+          onCreateSubtitles={() => handleRequestNewProject('subtitles')}
+          onInsertSample={text => {
+            const inserted = ttsRef.current?.insertSampleIfEmpty?.(text) || false;
+            if (inserted) handleWorkspaceSelection('tts');
+            return inserted;
+          }}
+          onOpenProject={handleOpenProject}
+          onResumeLastProject={handleResumeLastProject}
+          onOpenProjects={() => handleWorkspaceSelection('projects')}
+          onSelectModels={handleSelectModels}
+        />
         <ProjectsWorkspace
           hidden={activeWorkspace !== 'projects'}
           onOpenProject={handleOpenProject}
@@ -310,13 +603,30 @@ export function Studio() {
           onNotify={notifications.notify}
           projectRepository={services?.projectRepository}
           globalTerminology={globalTerminology}
+          beforeProjectRename={prepareProjectRename}
+          onProjectRenamed={applyProjectRename}
+          beforeProjectDelete={prepareProjectDelete}
+          assessProjectMutation={assessProjectMutation}
+        />
+        <VoiceLibraryWorkspace
+          hidden={activeWorkspace !== 'voices'}
+          busy={voiceManagementBusy}
+          library={catalog.library}
+          anchors={catalog.anchorApi.anchors}
+          selectedCharacterId={catalog.activeCharacter.id}
+          actionStatus={catalog.actionStatus}
+          onSelectVoice={voice => catalog.actions.handleSelectCharacter(voice, { fromLibrary: true })}
+          onCreateCharacter={catalog.actions.handleCreateCharacter}
+          onDeleteCharacter={catalog.actions.handleDeleteCharacter}
+          onUnpinAnchor={catalog.actions.handleResetVoice}
         />
         <TextToSpeechWorkspace shared={sharedTts} notices={ttsNotices} hidden={activeWorkspace !== 'tts'} actionsRef={ttsRef}
-          externalScript={externalScript} onConsumeExternalScript={handleConsumeExternalScript} />
+          externalScript={externalScript} onConsumeExternalScript={handleConsumeExternalScript} autoRestoreLatest={false} />
         <VideoSubtitleWorkspace
           notices={updateBanner}
-          hidden={activeWorkspace !== 'subtitles'}
+          hidden={!isMediaWorkspace(activeWorkspace)}
           voiceCatalog={subtitleVoiceCatalog}
+          autoRestoreLatest={false}
           globalTerminology={globalTerminology}
           productionJobs={productionJobs}
           actionsRef={subtitlesRef}
@@ -325,8 +635,6 @@ export function Studio() {
           onStateChange={handleSubtitleStateChange}
           onNotify={notifications.notify}
           onUnlockSound={notifications.unlockSound}
-          offlineReadiness={offlineReadiness}
-          onSelectModels={handleSelectModels}
         />
         <BatchJobsWorkspace
           hidden={activeWorkspace !== 'jobs'}
@@ -337,8 +645,22 @@ export function Studio() {
         <ModelsSetupWorkspace
           hidden={activeWorkspace !== 'models'}
           diagnosticsGateway={services?.diagnosticsGateway}
+          speechWorkflowRun={speechWorkflowRun}
         />
       </main>
+      <StartNewProjectDialog
+        workspace={newProjectTarget}
+        busy={projectTransitionPending}
+        error={newProjectError}
+        onContinue={handleContinueCurrentProject}
+        onStart={() => { void handleConfirmNewProject(); }}
+        onClose={() => {
+          if (!projectTransitionPending) {
+            setNewProjectTarget(null);
+            setNewProjectError('');
+          }
+        }}
+      />
       <ToastRegion toasts={notifications.toasts} onDismiss={notifications.dismiss} />
     </div>
   );

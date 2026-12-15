@@ -277,12 +277,17 @@ function normalizeSegmentProps(spec, interval, pauseDuration, takes) {
     id: typeof spec.id === 'string' ? spec.id.trim() : '',
     text: typeof spec.text === 'string' ? spec.text : '',
     translatedText: typeof spec.translatedText === 'string' ? spec.translatedText : '',
+    ...(spec.translationStale ? { translationStale: true } : {}),
+    ...(typeof spec.translatedFromText === 'string' ? { translatedFromText: spec.translatedFromText } : {}),
     start: interval.numStart,
     end: interval.numEnd,
     speaker: typeof speaker === 'string' ? speaker : null,
     speakerId: typeof speaker === 'string' ? speaker : null,
     speakerName: typeof spec.speakerName === 'string' ? spec.speakerName : null,
     voiceId: typeof spec.voiceId === 'string' ? spec.voiceId : null,
+    ...(Object.prototype.hasOwnProperty.call(spec, 'voiceOverrideId')
+      ? { voiceOverrideId: typeof spec.voiceOverrideId === 'string' && spec.voiceOverrideId.trim() ? spec.voiceOverrideId.trim() : null }
+      : {}),
     status: typeof spec.status === 'string' && spec.status ? spec.status : 'draft',
     takes,
     pauseDuration,
@@ -432,12 +437,17 @@ function mapLegacySegment(seg, idx) {
     id,
     text: typeof seg.text === 'string' ? seg.text : '',
     translatedText: typeof seg.translatedText === 'string' ? seg.translatedText : '',
+    ...(seg.translationStale ? { translationStale: true } : {}),
+    ...(typeof seg.translatedFromText === 'string' ? { translatedFromText: seg.translatedFromText } : {}),
     start,
     end: validEnd,
     speaker: seg.speaker || seg.speakerId || null,
     speakerId: seg.speakerId || seg.speaker || null,
     speakerName: seg.speakerName || null,
     voiceId: seg.voiceId || null,
+    ...(Object.prototype.hasOwnProperty.call(seg, 'voiceOverrideId')
+      ? { voiceOverrideId: typeof seg.voiceOverrideId === 'string' && seg.voiceOverrideId.trim() ? seg.voiceOverrideId.trim() : null }
+      : {}),
     takes: Array.isArray(seg.takes) ? seg.takes : [],
     pauseDuration: sanitizeMigratedTiming(seg.pauseDuration),
   };
@@ -580,7 +590,38 @@ export function toProjectSummary(record) {
     title: resolvedTitle,
     createdAt: record.createdAt,
     updatedAt: record.updatedAt,
+    deletedAt: record.deletedAt || null,
   };
+}
+
+/**
+ * Checks whether a saved project snapshot contains a voice profile reference.
+ * Inputs: a project snapshot and a voice profile identifier.
+ * Outputs: `true` when a voice identifier field or a `speakerVoiceMap` value matches.
+ * Side effects: none.
+ * Failure modes: returns `false` for invalid snapshots or identifiers.
+ * @param {object|null|undefined} project - Full project snapshot, including legacy nested payloads.
+ * @param {string} voiceId - Voice profile identifier to find.
+ * @returns {boolean} Whether the project references the voice profile.
+ */
+export function projectReferencesVoiceProfile(project, voiceId) {
+  if (!project || typeof project !== 'object' || !voiceId) return false;
+  const visited = new WeakSet();
+  const visit = value => {
+    if (!value || typeof value !== 'object' || visited.has(value)) return false;
+    visited.add(value);
+    if (Array.isArray(value)) return value.some(visit);
+    return Object.entries(value).some(([key, nested]) => {
+      const isVoiceReferenceField = key === 'voiceId' || key === 'voiceOverrideId' || key === 'characterId';
+      const isSpeakerVoiceAssignment = key === 'speakerVoiceMap'
+        && nested !== null
+        && typeof nested === 'object'
+        && !Array.isArray(nested)
+        && Object.values(nested).includes(voiceId);
+      return (isVoiceReferenceField && nested === voiceId) || isSpeakerVoiceAssignment || visit(nested);
+    });
+  };
+  return visit(project);
 }
 
 function buildSubtitleSnapshotPayload(spec) {
@@ -595,6 +636,10 @@ function buildSubtitleSnapshotPayload(spec) {
     detectedLanguage: typeof spec.detectedLanguage === 'string' ? spec.detectedLanguage : '',
     translatedLanguage: typeof spec.translatedLanguage === 'string' ? spec.translatedLanguage : '',
     hasTranslation: Boolean(spec.hasTranslation),
+    sourceReviewRequired: Boolean(spec.sourceReviewRequired ?? spec.payload?.sourceReviewRequired),
+    sourceMediaFingerprint: typeof spec.sourceMediaFingerprint === 'string'
+      ? spec.sourceMediaFingerprint
+      : (typeof spec.payload?.sourceMediaFingerprint === 'string' ? spec.payload.sourceMediaFingerprint : null),
     terminology: normalizeProjectTerminology(spec.terminology ?? spec.payload?.terminology),
     exportHistory: normalizeExportHistory(spec.exportHistory ?? spec.payload?.exportHistory),
   };
@@ -602,7 +647,7 @@ function buildSubtitleSnapshotPayload(spec) {
 
 /**
  * Builds a subtitle project snapshot for legacy workflows.
- * Inputs: `{ id, title, videoFileName, segments, speakerNames, subtitleOptions, detectedLanguage, translatedLanguage, hasTranslation, terminology, exportHistory, createdAt, updatedAt }`.
+ * Inputs: `{ id, title, videoFileName, segments, speakerNames, subtitleOptions, detectedLanguage, translatedLanguage, hasTranslation, sourceReviewRequired, terminology, exportHistory, createdAt, updatedAt }`.
  * Outputs: Legacy subtitle project snapshot.
  * Side effects: none.
  * Failure modes: Throws ValidationError on invalid title.
@@ -616,6 +661,8 @@ export function createSubtitleProjectSnapshot(spec = {}) {
     id: spec.id || '',
     kind: 'subtitle',
     title: assertProjectTitle(spec.title),
+    sourceAssetId: spec.sourceAssetId || null,
+    sourceAsset: spec.sourceAsset || null,
     terminology: payload.terminology,
     exportHistory: payload.exportHistory,
     payload,

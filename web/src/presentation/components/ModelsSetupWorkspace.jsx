@@ -4,6 +4,7 @@
 
 import React from 'react';
 import { useModelDiagnostics } from '../hooks/useModelDiagnostics.js';
+import { SpeechWorkflow } from './SpeechWorkflow.jsx';
 import { Icon } from './Icon.jsx';
 
 const MODEL_STATE_LABELS = Object.freeze({
@@ -39,7 +40,7 @@ function ModelsSetupToolbar({ loading, lastRefreshedAt, onRefresh }) {
           id="refresh-diagnostics-btn"
           className="button subtle-button refresh-diagnostics-btn"
           disabled={loading}
-          onClick={onRefresh}
+          onClick={() => onRefresh()}
           aria-label="Refresh diagnostics"
         >
           <Icon name="refresh" className={loading ? 'spinning' : ''} />
@@ -52,7 +53,6 @@ function ModelsSetupToolbar({ loading, lastRefreshedAt, onRefresh }) {
 
 function resolveHeroPillLabel(overall) {
   if (overall.status === 'offline_cached_available') return 'Offline (Cached Features Available)';
-  if (overall.isOfflineReady) return 'Offline Ready';
   if (overall.status === 'downloads_required') return 'Downloads Required';
   return 'Setup Required';
 }
@@ -79,7 +79,7 @@ function ReadinessHeroBanner({ overall }) {
       <div className="models-hero-body">
         <div className="models-hero-title-row">
           <strong id="readiness-label">{overall.label}</strong>
-          <span className={`status-pill status-${overall.status}`}>{pillLabel}</span>
+          {!isReady && <span className={`status-pill status-${overall.status}`}>{pillLabel}</span>}
         </div>
         <p id="readiness-description" className="models-hero-desc">{overall.description}</p>
       </div>
@@ -113,17 +113,16 @@ function InstructionsPanel({ instructions }) {
 
 function OfflineFeatureRow({ feature }) {
   const isReady = feature.isOfflineReady;
-  const statusLabel = isReady ? 'Cached (Offline Ready)' : `Requires Download (~${feature.approxSize})`;
+  const statusLabel = isReady ? 'Offline Ready' : `Download required (~${feature.approxSize})`;
   const statusClass = isReady ? 'ready' : 'downloads_required';
   return (
     <li className="instruction-item offline-feature-row">
       <div className="models-hero-title-row">
         <strong>{feature.name}</strong>
-        <span className={`status-pill status-${statusClass}`}>{isReady ? 'Offline Ready' : 'Download Required'}</span>
+        <span className={`status-pill status-${statusClass}`}>{statusLabel}</span>
       </div>
       <div className="card-meta">
         <span className="card-repo">{feature.repo}</span>
-        <span>{statusLabel}</span>
       </div>
       {!isReady && <p className="card-detail">{feature.firstUseRequirement}</p>}
     </li>
@@ -134,12 +133,12 @@ function OfflineBreakdownPanel({ offlineReadiness }) {
   const features = offlineReadiness?.features;
   if (!features || features.length === 0) return null;
   return (
-    <section className="diagnostics-instructions-panel offline-breakdown-panel" aria-label="Feature offline readiness">
+    <section className="models-section offline-breakdown-panel" aria-label="Feature offline readiness">
       <h2 className="section-title">
         <Icon name="cpu" />
         <span>Feature Offline Readiness</span>
       </h2>
-      <ul className="instructions-list">
+      <ul className="offline-feature-list">
         {features.map(feat => <OfflineFeatureRow key={feat.id} feature={feat} />)}
       </ul>
     </section>
@@ -243,7 +242,7 @@ function StorageMetricsCard({ storage }) {
 
 function ServicesSection({ services }) {
   return (
-    <section className="models-section" aria-label="Local backend services status">
+    <section className="models-section models-services" aria-label="Local backend services status">
       <h2 className="section-title">Local Backend Services</h2>
       <div className="services-grid">
         {services?.map(service => <ServiceCard key={service.id} service={service} />)}
@@ -270,15 +269,18 @@ function resolveHeroOverall(diagnostics) {
   return diagnostics?.overall || diagnostics?.offlineReadiness || null;
 }
 
-function ModelsWorkspaceContent({ diagnostics, error }) {
+function ModelsWorkspaceContent({ diagnostics, error, speechWorkflowRun }) {
   const heroOverall = resolveHeroOverall(diagnostics);
   return (
     <div className="models-workspace-content">
       {error && <div className="models-error-alert" role="alert">{error}</div>}
       <ReadinessHeroBanner overall={heroOverall} />
+      <SpeechWorkflow run={speechWorkflowRun} />
       <InstructionsPanel instructions={diagnostics?.instructions} />
-      <OfflineBreakdownPanel offlineReadiness={diagnostics?.offlineReadiness} />
-      <ServicesSection services={diagnostics?.services} />
+      <div className="models-overview">
+        <ServicesSection services={diagnostics?.services} />
+        <OfflineBreakdownPanel offlineReadiness={diagnostics?.offlineReadiness} />
+      </div>
       <ModelsSection models={diagnostics?.models} />
       <StorageMetricsCard storage={diagnostics?.storage} />
     </div>
@@ -294,12 +296,12 @@ function ModelsWorkspaceContent({ diagnostics, error }) {
  * @param {{ hidden?: boolean, diagnosticsGateway?: object, initialDiagnostics?: object|null }} props - Workspace props.
  * @returns {React.ReactElement} Models setup workspace.
  */
-export function ModelsSetupWorkspace({ hidden = false, diagnosticsGateway = null, initialDiagnostics = null }) {
+export function ModelsSetupWorkspace({ hidden = false, diagnosticsGateway = null, initialDiagnostics = null, speechWorkflowRun = null }) {
   const state = useModelDiagnostics({ gateway: diagnosticsGateway, initialDiagnostics, active: !hidden });
   return (
     <div className="workspace-panel models-workspace" id="models-workspace-pane" hidden={hidden} tabIndex={-1} aria-label="Models &amp; Setup">
       <ModelsSetupToolbar loading={state.loading} lastRefreshedAt={state.lastRefreshedAt} onRefresh={state.refresh} />
-      <ModelsWorkspaceContent diagnostics={state.diagnostics} error={state.error} />
+      <ModelsWorkspaceContent diagnostics={state.diagnostics} error={state.error} speechWorkflowRun={speechWorkflowRun} />
     </div>
   );
 }

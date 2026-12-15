@@ -2,136 +2,25 @@
  * @fileoverview Custom hook and utilities for listing, searching, filtering, and mutating Voice Studio projects.
  */
 
-import { useCallback, useContext, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { createProject, generateProjectId } from '../../domain/projects.js';
-import { StudioContext } from '../StudioContext.jsx';
+import {
+  PROJECT_MUTATION,
+  describeProjectMutationFailure,
+} from '../projectMutationGuards.js';
+import {
+  DEFAULT_PROJECT_STATUS,
+  DEFAULT_PROJECT_TYPE,
+  PROJECT_COPY_SUFFIX,
+  PROJECT_FILTER_ALL,
+  PROJECT_SORT_UPDATED,
+  resolveProjectTitle,
+  resolveContextServices,
+  useDeletedProjectListState,
+  useProjectListState,
+} from './useProjectList.js';
 
-export const PROJECT_FILTER_ALL = 'all';
-export const PROJECT_PAGE_SIZE = 50;
-export const DEFAULT_PROJECT_TYPE = 'tts';
-export const DEFAULT_PROJECT_STATUS = 'draft';
-export const DEFAULT_PROJECT_TITLE = 'Untitled project';
-export const PROJECT_COPY_SUFFIX = ' (Copy)';
-export const PROJECT_EMPTY_TIMESTAMP = '—';
-
-export const PROJECT_TYPE_OPTIONS = Object.freeze([
-  { id: 'all', label: 'All types' },
-  { id: 'tts', label: 'Text to speech' },
-  { id: 'subtitles', label: 'Video to subtitle' },
-  { id: 'dubbing', label: 'Dubbing' },
-]);
-
-export const PROJECT_TYPE_LABELS = Object.freeze({
-  tts: 'Text to speech',
-  subtitles: 'Video to subtitle',
-  dubbing: 'Dubbing',
-});
-
-export const PROJECT_STATUS_LABELS = Object.freeze({
-  draft: 'Draft',
-  ready: 'Ready',
-  archived: 'Archived',
-});
-
-/**
- * Normalizes project type from record.
- * @param {object|null|undefined} project - Candidate project object.
- * @returns {string} Normalized type string ('tts' | 'subtitles' | 'dubbing').
- */
-export function resolveProjectType(project) {
-  if (!project) return DEFAULT_PROJECT_TYPE;
-  const candidate = project.type || (project.kind === 'subtitle' ? 'subtitles' : project.kind);
-  if (candidate === 'subtitles' || candidate === 'subtitle') return 'subtitles';
-  if (candidate === 'dubbing' || candidate === 'dub') return 'dubbing';
-  return DEFAULT_PROJECT_TYPE;
-}
-
-/**
- * Normalizes project status.
- * @param {object|null|undefined} project - Candidate project object.
- * @returns {string} Status string ('draft' | 'ready' | 'archived').
- */
-export function resolveProjectStatus(project) {
-  if (!project?.status) return DEFAULT_PROJECT_STATUS;
-  const candidate = String(project.status).toLowerCase();
-  return PROJECT_STATUS_LABELS[candidate] ? candidate : DEFAULT_PROJECT_STATUS;
-}
-
-/**
- * Resolves project title or fallback name.
- * @param {object|null|undefined} project - Candidate project object.
- * @returns {string} Clean project title string.
- */
-export function resolveProjectTitle(project) {
-  if (!project) return DEFAULT_PROJECT_TITLE;
-  const title = (project.title || project.name || '').trim();
-  return title || DEFAULT_PROJECT_TITLE;
-}
-
-/**
- * Formats ISO timestamp for project list presentation.
- * @param {string|null|undefined} isoString - ISO date string.
- * @returns {string} Human-readable timestamp or fallback.
- */
-export function formatProjectTimestamp(isoString) {
-  if (!isoString) return PROJECT_EMPTY_TIMESTAMP;
-  const timestamp = Date.parse(isoString);
-  if (Number.isNaN(timestamp)) return PROJECT_EMPTY_TIMESTAMP;
-  const date = new Date(timestamp);
-  return date.toLocaleDateString(undefined, {
-    month: 'short',
-    day: 'numeric',
-    year: 'numeric',
-    hour: '2-digit',
-    minute: '2-digit',
-  });
-}
-
-function resolveContextServices(customRepo, customLogger) {
-  const context = useContext(StudioContext);
-  return {
-    repo: customRepo || context?.projectRepository || null,
-    logger: customLogger || context?.logger || null,
-  };
-}
-
-export function buildProjectFilterParams(filterType, searchQuery) {
-  const type = filterType === PROJECT_FILTER_ALL ? undefined : filterType;
-  const search = searchQuery.trim() || undefined;
-  return { type, search, limit: PROJECT_PAGE_SIZE, offset: 0 };
-}
-
-export async function fetchProjectList({ repo, filterType, searchQuery, currentId, requestIdRef, setProjects, setError, logger }) {
-  try {
-    const params = buildProjectFilterParams(filterType, searchQuery);
-    const result = await repo.listProjects(params);
-    if (currentId !== requestIdRef.current) return;
-    setProjects(result.items || []);
-  } catch (error) {
-    if (currentId !== requestIdRef.current) return;
-    setError(error?.message || 'Failed to load projects.');
-    logger?.error?.('useProjects.loadProjects', error);
-  }
-}
-
-function useProjectListState({ repo, filterType, searchQuery, logger, initialProjects = [] }) {
-  const [projects, setProjects] = useState(initialProjects);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState(null);
-  const requestIdRef = useRef(0);
-
-  const loadProjects = useCallback(async () => {
-    if (!repo) { setProjects([]); return; }
-    const currentId = ++requestIdRef.current;
-    setLoading(true);
-    setError(null);
-    await fetchProjectList({ repo, filterType, searchQuery, currentId, requestIdRef, setProjects, setError, logger });
-    if (currentId === requestIdRef.current) setLoading(false);
-  }, [repo, filterType, searchQuery, logger]);
-
-  useEffect(() => { void loadProjects(); }, [loadProjects]);
-  return { projects, loading, error, setError, loadProjects };
-}
+export * from './useProjectList.js';
 
 async function persistNewProject(repo, trimmed, type) {
   const id = generateProjectId();
@@ -167,30 +56,42 @@ function useCreateProjectHandler({ repo, loadProjects, onNotify, logger, setBusy
   }, [repo, loadProjects, onNotify, logger, setBusy, setError, setCreateModalOpen]);
 }
 
-async function persistProjectRename(repo, project, trimmed) {
+async function persistProjectRename(repo, project, trimmed, coordination) {
+  if (typeof coordination?.beforeRename === 'function') {
+    const gate = await coordination.beforeRename(project.id);
+    if (gate && gate.ok === false) {
+      return { blocked: true, message: gate.message || 'The project could not be renamed right now.' };
+    }
+  }
   const existing = await repo.getProject(project.id);
-  if (!existing) throw new Error('Project not found.');
+  if (!existing) throw new Error('Project not found. It may have been deleted in another session.');
   const updated = createProject({ ...existing, name: trimmed, title: trimmed });
-  await repo.saveProject(updated, { expectedRevision: existing.revision });
+  const saved = await repo.saveProject(updated, { expectedRevision: existing.revision });
+  return { project: saved?.project || updated };
 }
 
-function useRenameProjectHandler({ repo, loadProjects, onNotify, logger, setBusy, setError, setRenameTarget }) {
+function useRenameProjectHandler({ repo, loadProjects, onNotify, logger, setBusy, setError, setRenameTarget, coordination }) {
   return useCallback(async (project, newTitle) => {
     const trimmed = (newTitle || '').trim();
     if (!project?.id || !trimmed || !repo) return false;
     setBusy(true);
     try {
-      await persistProjectRename(repo, project, trimmed);
+      const outcome = await persistProjectRename(repo, project, trimmed, coordination);
+      if (outcome.blocked) {
+        setError(outcome.message);
+        return false;
+      }
       setRenameTarget(null);
+      coordination?.onRenamed?.(outcome.project);
       await loadProjects();
       onNotify?.({ kind: 'success', title: 'Project renamed', message: `Renamed to "${trimmed}".` });
       return true;
     } catch (error) {
-      setError(error?.message || 'Failed to rename project.');
+      setError(describeProjectMutationFailure(error, PROJECT_MUTATION.RENAME));
       logger?.error?.('useProjects.renameProject', error);
       return false;
     } finally { setBusy(false); }
-  }, [repo, loadProjects, onNotify, logger, setBusy, setError, setRenameTarget]);
+  }, [repo, loadProjects, onNotify, logger, setBusy, setError, setRenameTarget, coordination]);
 }
 
 function useDuplicateProjectHandler({ repo, loadProjects, onNotify, logger, setBusy, setError }) {
@@ -229,24 +130,58 @@ export function resolveProjectId(projectOrId) {
   return typeof projectOrId.id === 'string' ? projectOrId.id.trim() : '';
 }
 
-function useDeleteProjectHandler({ repo, loadProjects, onDeleteProject, onNotify, logger, setBusy, setError, setDeleteTarget }) {
+function useDeleteProjectHandler({ repo, loadProjects, onDeleteProject, onNotify, logger, setBusy, setError, setDeleteTarget, coordination }) {
   return useCallback(async projectOrId => {
     const resolvedId = resolveProjectId(projectOrId);
     if (!resolvedId || !repo) return false;
     setBusy(true);
     try {
-      await repo.deleteProject(resolvedId);
+      if (typeof coordination?.beforeDelete === 'function') {
+        const gate = await coordination.beforeDelete(resolvedId);
+        if (gate && gate.ok === false) {
+          setError(gate.message || 'The project could not be deleted right now.');
+          return false;
+        }
+      }
+      const existing = await repo.getProject(resolvedId);
+      if (existing) {
+        await repo.deleteProject(resolvedId, { expectedRevision: existing.revision });
+      } else {
+        onNotify?.({
+          kind: 'info',
+          title: 'Project already deleted',
+          message: 'This project was already removed in another session.',
+        });
+      }
       setDeleteTarget(null);
       onDeleteProject?.(resolvedId);
       await loadProjects();
-      onNotify?.({ kind: 'success', title: 'Project deleted', message: 'Project removed successfully.' });
+      onNotify?.({ kind: 'success', title: 'Project deleted', message: 'The project was removed from your library.' });
       return true;
     } catch (error) {
-      setError(error?.message || 'Failed to delete project.');
+      setError(describeProjectMutationFailure(error, PROJECT_MUTATION.DELETE));
       logger?.error?.('useProjects.deleteProject', error);
       return false;
     } finally { setBusy(false); }
-  }, [repo, loadProjects, onDeleteProject, onNotify, logger, setBusy, setError, setDeleteTarget]);
+  }, [repo, loadProjects, onDeleteProject, onNotify, logger, setBusy, setError, setDeleteTarget, coordination]);
+}
+
+function useRestoreProjectHandler({ repo, loadProjects, onNotify, logger, setBusy, setError }) {
+  return useCallback(async projectOrId => {
+    const resolvedId = resolveProjectId(projectOrId);
+    if (!resolvedId || !repo || typeof repo.restoreProject !== 'function') return false;
+    setBusy(true);
+    try {
+      await repo.restoreProject(resolvedId);
+      await loadProjects();
+      onNotify?.({ kind: 'success', title: 'Project restored', message: 'The project is back in your library.' });
+      return true;
+    } catch (error) {
+      setError(describeProjectMutationFailure(error, PROJECT_MUTATION.DELETE));
+      logger?.error?.('useProjects.restoreProject', error);
+      return false;
+    } finally { setBusy(false); }
+  }, [repo, loadProjects, onNotify, logger, setBusy, setError]);
 }
 
 function useOpenProjectHandler({ repo, onOpenProject, logger, setError }) {
@@ -258,7 +193,7 @@ function useOpenProjectHandler({ repo, onOpenProject, logger, setError }) {
         const fetched = await repo.getProject(project.id);
         if (fetched) fullProject = fetched;
       }
-      onOpenProject?.(fullProject);
+      return await onOpenProject?.(fullProject);
     } catch (error) {
       setError(error?.message || 'Failed to open project.');
       logger?.error?.('useProjects.openProject', error);
@@ -283,17 +218,23 @@ function useProjectModalState(setError) {
   };
 }
 
-function buildProjectsController({ list, modals, actions, busy, filterState }) {
+function buildProjectsController({ list, trash, modals, actions, busy, filterState, deleteActivity = null }) {
   return {
-    projects: list.projects, loading: list.loading, busy, error: list.error,
-    filterType: filterState.filterType, searchQuery: filterState.searchQuery,
+    projects: list.projects, loading: list.loading, loadingMore: list.loadingMore, loaded: list.loaded, busy, error: list.error,
+    total: list.total, hasMore: list.hasMore, offline: list.offline, sort: filterState.sort,
+    filterType: filterState.filterType, searchQuery: filterState.searchQuery, showDeleted: filterState.showDeleted,
     createModalOpen: modals.createModalOpen, renameTarget: modals.renameTarget, deleteTarget: modals.deleteTarget,
-    setFilterType: filterState.setFilterType, setSearchQuery: filterState.setSearchQuery,
-    setError: list.setError, loadProjects: list.loadProjects,
+    deleteActivity: deleteActivity || null,
+    deletedProjects: trash.projects, deletedLoading: trash.loading, deletedLoadingMore: trash.loadingMore,
+    deletedLoaded: trash.loaded, deletedError: trash.error, deletedTotal: trash.total, deletedHasMore: trash.hasMore,
+    setFilterType: filterState.setFilterType, setSearchQuery: filterState.setSearchQuery, setSort: filterState.setSort,
+    setShowDeleted: filterState.setShowDeleted, loadMoreDeleted: trash.loadMore,
+    setError: list.setError, loadProjects: list.loadProjects, loadMore: list.loadMore,
     openCreateModal: modals.openCreateModal, closeCreateModal: modals.closeCreateModal,
     openRenameModal: modals.openRenameModal, closeRenameModal: modals.closeRenameModal,
     openDeleteModal: modals.openDeleteModal, closeDeleteModal: modals.closeDeleteModal,
     createProject: actions.create, renameProject: actions.rename, duplicateProject: actions.duplicate, deleteProject: actions.remove,
+    restoreProject: actions.restore,
     confirmDelete: targetOrEvent => {
       const explicitId = resolveProjectId(targetOrEvent);
       return actions.remove(explicitId || resolveProjectId(modals.deleteTarget));
@@ -319,22 +260,55 @@ function useRefreshOnShow(hidden, loadProjects) {
  * @param {object} [options] - Hook options.
  * @returns {object} Projects controller bundle.
  */
-export function useProjects({ hidden = false, onOpenProject, onDeleteProject, onNotify, projectRepository: customRepo, initialProjects = [], logger: customLogger } = {}) {
+export function useProjects({
+  hidden = false,
+  onOpenProject,
+  onDeleteProject,
+  onNotify,
+  projectRepository: customRepo,
+  initialProjects = [],
+  logger: customLogger,
+  beforeProjectRename = null,
+  onProjectRenamed = null,
+  beforeProjectDelete = null,
+  assessProjectMutation = null,
+} = {}) {
   const { repo, logger } = resolveContextServices(customRepo, customLogger);
   const [filterType, setFilterType] = useState(PROJECT_FILTER_ALL);
   const [searchQuery, setSearchQuery] = useState('');
+  const [sort, setSort] = useState(PROJECT_SORT_UPDATED);
+  const [showDeleted, setShowDeleted] = useState(false);
   const [busy, setBusy] = useState(false);
-  const list = useProjectListState({ repo, filterType, searchQuery, logger, initialProjects });
+  const list = useProjectListState({ repo, filterType, searchQuery, sort, logger, initialProjects });
+  const trash = useDeletedProjectListState({ repo, filterType, searchQuery, sort, logger, enabled: showDeleted });
   useRefreshOnShow(hidden, list.loadProjects);
   const modals = useProjectModalState(list.setError);
+  const refreshLists = useCallback(async () => {
+    await list.loadProjects();
+    if (showDeleted) await trash.loadProjects();
+  }, [list.loadProjects, trash.loadProjects, showDeleted]);
   const create = useCreateProjectHandler({ repo, loadProjects: list.loadProjects, onNotify, logger, setBusy, setError: list.setError, setCreateModalOpen: modals.setCreateModalOpen });
-  const rename = useRenameProjectHandler({ repo, loadProjects: list.loadProjects, onNotify, logger, setBusy, setError: list.setError, setRenameTarget: modals.setRenameTarget });
+  const rename = useRenameProjectHandler({
+    repo, loadProjects: list.loadProjects, onNotify, logger, setBusy, setError: list.setError, setRenameTarget: modals.setRenameTarget,
+    coordination: beforeProjectRename || onProjectRenamed
+      ? { beforeRename: beforeProjectRename, onRenamed: onProjectRenamed }
+      : null,
+  });
   const duplicate = useDuplicateProjectHandler({ repo, loadProjects: list.loadProjects, onNotify, logger, setBusy, setError: list.setError });
-  const remove = useDeleteProjectHandler({ repo, loadProjects: list.loadProjects, onDeleteProject, onNotify, logger, setBusy, setError: list.setError, setDeleteTarget: modals.setDeleteTarget });
+  const remove = useDeleteProjectHandler({
+    repo, loadProjects: refreshLists, onDeleteProject, onNotify, logger, setBusy, setError: list.setError, setDeleteTarget: modals.setDeleteTarget,
+    coordination: beforeProjectDelete ? { beforeDelete: beforeProjectDelete } : null,
+  });
+  const restore = useRestoreProjectHandler({ repo, loadProjects: refreshLists, onNotify, logger, setBusy, setError: list.setError });
   const open = useOpenProjectHandler({ repo, onOpenProject, logger, setError: list.setError });
+  const deleteActivity = modals.deleteTarget && typeof assessProjectMutation === 'function'
+    ? assessProjectMutation(modals.deleteTarget, PROJECT_MUTATION.DELETE)
+    : null;
 
   return buildProjectsController({
-    list, modals, actions: { create, rename, duplicate, remove, open }, busy,
-    filterState: { filterType, searchQuery, setFilterType, setSearchQuery },
+    list, trash, modals, actions: { create, rename, duplicate, remove, restore, open }, busy, deleteActivity,
+    filterState: {
+      filterType, searchQuery, sort, showDeleted, setFilterType, setSearchQuery, setSort, setShowDeleted,
+    },
   });
 }

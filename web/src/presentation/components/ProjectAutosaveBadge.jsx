@@ -25,11 +25,41 @@ function renderSavedContent() {
 }
 
 function renderErrorContent(autosave) {
-  const label = autosave?.isConflict ? 'Conflict' : 'Save failed';
+  if (autosave?.isConflict) {
+    return (
+      <>
+        <Icon name="alert_circle" />
+        <span>Conflict — local edits are protected</span>
+        <div className="autosave-conflict-actions">
+          <button
+            type="button"
+            className="autosave-conflict-button"
+            id="autosave-save-local-copy"
+            disabled={Boolean(autosave.isResolvingConflict)}
+            onClick={autosave.saveLocalAsNewProject}
+          >
+            Save local edits as new project
+          </button>
+          <button
+            type="button"
+            className="autosave-conflict-button"
+            id="autosave-load-latest"
+            disabled={Boolean(autosave.isResolvingConflict)}
+            onClick={autosave.loadLatestProject}
+          >
+            Keep local edits, load latest
+          </button>
+        </div>
+        {autosave.resolutionError && (
+          <span className="autosave-conflict-error">{autosave.resolutionError}</span>
+        )}
+      </>
+    );
+  }
   return (
     <>
       <Icon name="alert_circle" />
-      <span>{label}</span>
+      <span>Save failed</span>
       <button
         type="button"
         className="autosave-retry-button"

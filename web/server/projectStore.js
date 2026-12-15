@@ -299,6 +299,7 @@ function toPublicProjectSummary(record) {
     status: record.status,
     createdAt: record.createdAt,
     updatedAt: record.updatedAt,
+    deletedAt: record.deletedAt || null,
   };
 }
 
@@ -309,6 +310,13 @@ async function saveProjectRecord(ctx, rawId, input, options = {}) {
     await ctx.init();
     const existing = await readProjectFile(ctx.projectsDir, id);
     checkRevisionConflict(existing, expectedRevision);
+    if (existing?.deletedAt) {
+      throw new ConflictError(`Project ${id} was deleted and must be restored before it can be saved.`, {
+        currentRevision: existing.revision,
+        expectedRevision,
+        code: 'PROJECT_DELETED',
+      });
+    }
     const row = buildProjectRow(id, input, existing, ctx.maxDocBytes);
     const projectPath = resolveSafeProjectPath(ctx.projectsDir, id);
     await writeAtomicFile(projectPath, JSON.stringify(row, null, 2));
@@ -379,8 +387,11 @@ async function createProjectRecord(ctx, input) {
   return ctx.enqueueWrite(async () => {
     await ctx.init();
     const existing = await readProjectFile(ctx.projectsDir, id);
-    if (existing && !existing.deletedAt) {
-      throw new ConflictError(`Project ${id} already exists.`, { code: 'PROJECT_ALREADY_EXISTS' });
+    if (existing) {
+      const message = existing.deletedAt
+        ? `Project ${id} was deleted. Restore it instead of recreating it.`
+        : `Project ${id} already exists.`;
+      throw new ConflictError(message, { code: 'PROJECT_ALREADY_EXISTS' });
     }
     const row = buildProjectRow(id, input, existing, ctx.maxDocBytes);
     const projectPath = resolveSafeProjectPath(ctx.projectsDir, id);
@@ -419,7 +430,11 @@ function matchesSearchQuery(record, search) {
 
 function shouldIncludeProject(record, query) {
   if (!record) return false;
-  if (record.deletedAt && !query?.includeDeleted) return false;
+  if (query?.deletedOnly) {
+    if (!record.deletedAt) return false;
+  } else if (record.deletedAt && !query?.includeDeleted) {
+    return false;
+  }
   if (query?.type && record.type !== query.type) return false;
   if (query?.kind && record.kind !== query.kind) return false;
   if (query?.status && record.status !== query.status) return false;
@@ -442,6 +457,21 @@ async function loadActiveProjects(projectsDir, files, query = {}) {
   return records;
 }
 
+function compareProjectRecords(left, right, sort = 'updated') {
+  if (sort === 'title') {
+    const comparison = String(left?.title || left?.name || '').localeCompare(
+      String(right?.title || right?.name || ''),
+      undefined,
+      { sensitivity: 'base' },
+    );
+    if (comparison !== 0) return comparison;
+  } else {
+    const comparison = String(right?.updatedAt || '').localeCompare(String(left?.updatedAt || ''));
+    if (comparison !== 0) return comparison;
+  }
+  return String(left?.id || '').localeCompare(String(right?.id || ''));
+}
+
 async function listProjectRecords(ctx, query = {}) {
   const { limit, offset } = normalizePagination(query);
   await ctx.init();
@@ -450,7 +480,7 @@ async function listProjectRecords(ctx, query = {}) {
     throw new StorageError('Could not list projects from disk.', error);
   });
   const records = await loadActiveProjects(ctx.projectsDir, files, query);
-  records.sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')));
+  records.sort((a, b) => compareProjectRecords(a, b, query?.sort));
   const total = records.length;
   const items = records.slice(offset, offset + limit).map(toPublicProjectSummary);
   return { items, total, limit, offset, hasMore: offset + items.length < total };

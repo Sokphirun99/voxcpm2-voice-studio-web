@@ -6,6 +6,7 @@ import React from 'react';
 import { createRoot } from 'react-dom/client';
 import '@fontsource-variable/noto-sans-khmer';
 import './presentation/styles/studio.css';
+import './presentation/styles/cleanStudio.css';
 import { createConsoleLogger } from './data/consoleLogger.js';
 import { createGradioSpeechGateway } from './data/gradioSpeechGateway.js';
 import { createHttpAudioMaster } from './data/httpAudioMaster.js';
@@ -23,12 +24,14 @@ import { createHttpProjectRepository } from './data/httpProjectRepository.js';
 import { createHttpAssetRepository } from './data/httpAssetRepository.js';
 import { createHttpJobRepository } from './data/httpJobRepository.js';
 import { createNotificationSoundPlayer } from './data/notificationSound.js';
+import { listProjectDrafts } from './data/projectRecoveryStorage.js';
 import { createWebAudioDecoder } from './data/webAudioDecoder.js';
 import {
   createLockReferenceAudioUseCase,
   createSynthesizeSpeechUseCase,
   createVoiceAnchorUseCases,
   createVoiceLibraryUseCases,
+  createVoiceProjectReferenceUseCase,
 } from './domain/useCases.js';
 import { StudioProvider } from './presentation/StudioContext.jsx';
 import { ErrorBoundary } from './presentation/components/ErrorBoundary.jsx';
@@ -46,7 +49,7 @@ function createStudioServices() {
   const logger = createConsoleLogger();
   const speechGateway = createGradioSpeechGateway({ logger });
   const audioMaster = createHttpAudioMaster({ logger });
-  const synthesisCache = createHttpSynthesisCache({ logger });
+  const synthesisCache = createHttpSynthesisCache({ logger, modelVersion: import.meta.env.VITE_VOXCPM_MODEL_VERSION || undefined });
   const localVoices = createLocalVoiceRepository({ logger });
   const remoteVoices = createHttpVoiceRepository({ logger });
   const localAnchors = createIndexedDbVoiceAnchorRepository({ logger });
@@ -67,6 +70,10 @@ function createStudioServices() {
     mediaSubtitleGateway,
     diagnosticsGateway,
     projectRepository,
+    voiceProjectReference: createVoiceProjectReferenceUseCase({
+      projectRepository,
+      listRecoverableDrafts: () => listProjectDrafts({ logger }),
+    }),
     assetRepository,
     jobRepository,
     glossaryRepository,
@@ -81,6 +88,8 @@ function createStudioServices() {
       synthesisCache,
       glossaryRepository,
       terminologyRepository,
+      voiceVerifier: mediaSubtitleGateway,
+      logger,
     }),
     lockReferenceAudio: createLockReferenceAudioUseCase(),
     voiceLibrary: createVoiceLibraryUseCases({ voiceRepository: localVoices, remoteRepository: remoteVoices }),

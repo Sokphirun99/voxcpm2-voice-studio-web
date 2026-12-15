@@ -5,24 +5,19 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Blocks } from 'loading-dev';
 import {
-  POPULAR_SOURCE_LANGUAGE_IDS,
-  POPULAR_TARGET_LANGUAGE_IDS,
-  SOURCE_LANGUAGE_OPTIONS,
-  SUBTITLE_BACKGROUND_OPTIONS,
-  SUBTITLE_FONT_SCALE_OPTIONS,
-  SUBTITLE_POSITION_OPTIONS,
-  TARGET_LANGUAGE_OPTIONS,
   filterSegmentsWithIssues,
   findNextSegmentWithIssue,
   findPreviousSegmentWithIssue,
   getSpeakerColor,
-  groupLanguageOptions,
+  isSegmentTranslationStale,
   isSameSubtitleLanguage,
   resolveModelReadinessHints,
   resolveSpeakerLabel,
   validateSubtitleSegments,
 } from '../../domain/subtitles.js';
-import { createSubtitleProjectSnapshot } from '../../domain/projects.js';
+import { buildSubtitleSpeakerAssignments, resolveSubtitleSpeechText, resolveSubtitleVoiceId } from '../../domain/subtitleTts.js';
+import {
+} from '../../domain/subtitleStylePresets.js';
 import {
   EXPORT_PRESET_IDS,
   VIDEO_AUDIO_MODES,
@@ -30,11 +25,14 @@ import {
   resolvePresetLanguageInfo,
 } from '../../domain/exportPresets.js';
 import { useStudioServices } from '../StudioContext.jsx';
+import { MAX_SCRIPT_LENGTH } from '../../domain/presets.js';
 import { useSubtitleVoiceover } from '../hooks/useSubtitleVoiceover.js';
 import { useTerminology } from '../hooks/useTerminology.js';
 import { useVideoSubtitles } from '../hooks/useVideoSubtitles.js';
 import { Icon } from './Icon.jsx';
-import { DraftRecoveryBanner } from './DraftRecoveryBanner.jsx';
+import { SubtitleSettingsForm } from './SubtitleSettingsForm.jsx';
+import { ProjectDraftRecoveryBanners } from './DraftRecoveryBanner.jsx';
+import { DubbingWorkflowGuide } from './DubbingWorkflowGuide.jsx';
 import { ExportProjectModal } from './ExportProjectModal.jsx';
 import { MissingAssetBanner } from './MissingAssetBanner.jsx';
 import { OfflineReadinessBadge } from './OfflineReadinessBadge.jsx';
@@ -42,18 +40,11 @@ import { ProjectAutosaveBadge } from './ProjectAutosaveBadge.jsx';
 import { SubtitleExportDock } from './SubtitleExportDock.jsx';
 import { SubtitleSegmentRow } from './SubtitleSegmentRow.jsx';
 import { SubtitleTimeline } from './SubtitleTimeline.jsx';
+import { SubtitleWorkflowGuide } from './SubtitleWorkflowGuide.jsx';
 import { SubtitleVoiceOutputCard, SubtitleVoiceToolbar } from './SubtitleVoiceControls.jsx';
 import { TerminologyManagerModal } from './TerminologyManagerModal.jsx';
 
 const GENERATE_SPINNER_SIZE_PX = 16;
-
-const SPEAKER_COUNT_OPTIONS = Object.freeze([
-  { id: '0', label: 'Auto-detect speakers' },
-  { id: '2', label: '2 speakers (Dialogue)' },
-  { id: '3', label: '3 speakers' },
-  { id: '4', label: '4 speakers' },
-  { id: '6', label: '5+ speakers' },
-]);
 
 function SubtitleToolbar({ busy, extracting, relinking, hasFile, hasSegments, onClear, onCancel, onExtract, autosave, offlineReadiness, onSelectModels, onOpenTerminology, terminologyCount = 0 }) {
   return (
@@ -80,10 +71,16 @@ function SubtitleToolbar({ busy, extracting, relinking, hasFile, hasSegments, on
             <Icon name="stop_fill" /><span>Cancel</span>
           </button>
         )}
-        <button type="button" id="subtitle-extract-btn" className={extracting ? 'button generate is-generating' : 'button generate'}
-          disabled={!hasFile || busy} aria-busy={extracting || undefined} onClick={onExtract}>
+        <button
+          type="button"
+          id="subtitle-extract-btn"
+          className={extracting ? 'button generate is-generating' : 'button generate'}
+          disabled={!hasFile || busy}
+          aria-busy={extracting || undefined}
+          onClick={onExtract}
+        >
           {extracting ? <Blocks size={GENERATE_SPINNER_SIZE_PX} className="generate-spinner" /> : <Icon name="subtitles" />}
-          <span>{extracting ? (relinking ? 'Linking…' : 'Extracting…') : relinking ? 'Link video for burn-in' : 'Extract subtitles'}</span>
+          <span>{extracting ? (relinking ? 'Linking…' : 'Generating subtitles…') : relinking ? 'Link video for burn-in' : 'Generate subtitles from media'}</span>
         </button>
       </div>
     </header>
@@ -106,7 +103,7 @@ function MediaOfflineBanner({ health, onRefresh }) {
   );
 }
 
-function VideoPreviewCard({ ctrl, busy = false, onSelectFile, onImportSubtitle }) {
+function VideoPreviewCard({ ctrl, busy = false, mediaLocked = false, onSelectFile, onImportSubtitle }) {
   const { videoRef, vttUrl, useTranslation, bilingual, translatedLanguageMeta, handleVideoMetadata, handleVideoTimeUpdate } = ctrl;
   const { videoFile, videoFileName, videoUrl, videoSize, isAudioOnly, detectedLanguage } = ctrl.state;
   const trackRef = useRef(null);
@@ -158,13 +155,13 @@ function VideoPreviewCard({ ctrl, busy = false, onSelectFile, onImportSubtitle }
           </video>
         </div>
       ) : null}
-      <label className="subtitle-upload-dropzone" htmlFor="subtitle-video-input">
+      <label id="subtitle-upload-dropzone" className="subtitle-upload-dropzone" htmlFor="subtitle-video-input">
         <input id="subtitle-video-input" type="file" accept="video/*,audio/*,.mkv,.avi,.m4v,.aac,.ogg,.flac"
-          disabled={busy} onChange={e => { onSelectFile(e.target.files?.[0]); e.target.value = ''; }} />
+          disabled={busy || mediaLocked} onChange={e => { onSelectFile(e.target.files?.[0]); e.target.value = ''; }} />
         <Icon name="upload" />
         <span className="subtitle-upload-copy">
-          <strong>{videoFile?.name || (videoFileName ? `Re-link ${videoFileName}` : 'Choose a video or audio clip')}</strong>
-          <span>{videoFile || videoFileName ? 'Click to replace or re-link file (.mp4, .mov, .mkv, .webm, .mp3, .wav)' : 'Movies, news, podcasts, or audio clips (max 500 MB)'}</span>
+          <strong>{videoFile?.name || (videoFileName ? `Re-link ${videoFileName}` : 'Choose video or audio')}</strong>
+          <span>{videoFile || videoFileName ? 'Select to replace or re-link media · up to 500 MB' : 'Video or audio file · up to 500 MB'}</span>
         </span>
       </label>
       <div className="subtitle-file-import">
@@ -183,11 +180,12 @@ function VideoPreviewCard({ ctrl, busy = false, onSelectFile, onImportSubtitle }
         />
         <button
           type="button"
+          id="subtitle-import-file-btn"
           className="button subtle-button subtitle-file-import-button"
           disabled={busy}
           onClick={() => subtitleFileInputRef.current?.click()}
         >
-          Import .srt / .vtt
+          Import existing captions (.srt/.vtt)
         </button>
       </div>
     </section>
@@ -210,324 +208,6 @@ function SpeakerRosterCard({ speakers, speakerNames, includeSpeaker, busy, onRen
           </label>
         ))}
       </div>
-    </div>
-  );
-}
-
-function BurnStyleControls({ subtitleStyle, busy, onChangeStyle }) {
-  const [open, setOpen] = useState(false);
-  return (
-    <div className="subtitle-style-section">
-      <button type="button" className="advanced-button" aria-expanded={open} onClick={() => setOpen(v => !v)}>
-        <span>Burn-in subtitle style</span>
-        <Icon name="chevron_down" />
-      </button>
-      <div className="subtitle-style-grid" hidden={!open}>
-        <label className="field-compact">
-          <span className="field-label">Position</span>
-          <div className="select-field select-field--plain">
-            <select id="subtitle-style-position" value={subtitleStyle.position} disabled={busy}
-              onChange={e => onChangeStyle('position', e.target.value)}>
-              {SUBTITLE_POSITION_OPTIONS.map(opt => <option key={opt.id} value={opt.id}>{opt.label}</option>)}
-            </select>
-            <Icon name="chevron_down" className="select-chevron" />
-          </div>
-        </label>
-        <label className="field-compact">
-          <span className="field-label">Text size</span>
-          <div className="select-field select-field--plain">
-            <select id="subtitle-style-scale" value={subtitleStyle.fontScale} disabled={busy}
-              onChange={e => onChangeStyle('fontScale', e.target.value)}>
-              {SUBTITLE_FONT_SCALE_OPTIONS.map(opt => <option key={opt.id} value={opt.id}>{opt.label}</option>)}
-            </select>
-            <Icon name="chevron_down" className="select-chevron" />
-          </div>
-        </label>
-        <label className="field-compact">
-          <span className="field-label">Background</span>
-          <div className="select-field select-field--plain">
-            <select id="subtitle-style-bg" value={subtitleStyle.backgroundStyle} disabled={busy}
-              onChange={e => onChangeStyle('backgroundStyle', e.target.value)}>
-              {SUBTITLE_BACKGROUND_OPTIONS.map(opt => <option key={opt.id} value={opt.id}>{opt.label}</option>)}
-            </select>
-            <Icon name="chevron_down" className="select-chevron" />
-          </div>
-        </label>
-      </div>
-    </div>
-  );
-}
-
-function SubtitleToggleRow({ id, label, checked, disabled, hidden = false, onChange }) {
-  const labelId = `${id}-label`;
-  return (
-    <div className="subtitle-toggle-row" hidden={hidden} data-disabled={disabled ? 'true' : undefined}>
-      <span id={labelId} className="subtitle-toggle-label">{label}</span>
-      <input
-        id={id}
-        className="subtitle-switch"
-        type="checkbox"
-        role="switch"
-        aria-labelledby={labelId}
-        checked={checked}
-        disabled={disabled}
-        onChange={e => onChange(e.target.checked)}
-      />
-    </div>
-  );
-}
-
-const GROUPED_SOURCE_LANGUAGES = groupLanguageOptions(SOURCE_LANGUAGE_OPTIONS, POPULAR_SOURCE_LANGUAGE_IDS);
-const GROUPED_TARGET_LANGUAGES = groupLanguageOptions(TARGET_LANGUAGE_OPTIONS, POPULAR_TARGET_LANGUAGE_IDS);
-
-function GroupedLanguageOptions({ grouped }) {
-  return (
-    <>
-      <optgroup label="Popular">
-        {grouped.popular.map(opt => <option key={opt.id} value={opt.id}>{opt.label}</option>)}
-      </optgroup>
-      <optgroup label="All languages (A–Z)">
-        {grouped.others.map(opt => <option key={opt.id} value={opt.id}>{opt.label}</option>)}
-      </optgroup>
-    </>
-  );
-}
-
-function SubtitleSettingsForm({ ctrl, modelHints = [] }) {
-  const { options, segments, busyAction, videoFile, isAudioOnly, translatedLanguage } = ctrl.state;
-  const busy = Boolean(busyAction);
-  const hasTranslation = Boolean(ctrl.hasTranslation);
-  const canTranslate = ctrl.canTranslate !== false;
-  const targetMeta = ctrl.targetLanguageMeta || { shortLabel: 'Khmer' };
-  const translatedMeta = ctrl.translatedLanguageMeta || targetMeta;
-  const isRetranslatingSameTarget = hasTranslation && isSameSubtitleLanguage(translatedLanguage, options.targetLanguage);
-  const showSpeakerLabelToggle = options.detectSpeakers || ctrl.speakers.length > 1;
-  const showTargetSelector = Boolean(options.translateToKhmer) || segments.length > 0;
-  const showKhmerDoubleCheck = options.sourceLanguage === 'km' || options.sourceLanguage === 'auto';
-  return (
-    <div className="subtitle-settings-stack">
-      <div className="subtitle-option-grid" data-columns={options.detectSpeakers ? '2' : '1'}>
-        <div className="field field-compact">
-          <label className="field-label" htmlFor="subtitle-source-lang">Video language</label>
-          <div className="select-field select-field--plain">
-            <select id="subtitle-source-lang" value={options.sourceLanguage} disabled={busy}
-              onChange={e => ctrl.updateOption('sourceLanguage', e.target.value)}>
-              <GroupedLanguageOptions grouped={GROUPED_SOURCE_LANGUAGES} />
-            </select>
-            <Icon name="chevron_down" className="select-chevron" />
-          </div>
-        </div>
-        <div className="field field-compact" hidden={!options.detectSpeakers}>
-          <label className="field-label" htmlFor="subtitle-speaker-count">Speakers</label>
-          <div className="select-field select-field--plain">
-            <select id="subtitle-speaker-count" value={options.speakerCount} disabled={busy}
-              onChange={e => ctrl.updateOption('speakerCount', e.target.value)}>
-              {SPEAKER_COUNT_OPTIONS.map(opt => <option key={opt.id} value={opt.id}>{opt.label}</option>)}
-            </select>
-            <Icon name="chevron_down" className="select-chevron" />
-          </div>
-        </div>
-      </div>
-      <div className="field-row-toggles">
-        <SubtitleToggleRow
-          id="subtitle-detect-speakers"
-          label="Detect speakers"
-          checked={options.detectSpeakers}
-          disabled={busy}
-          onChange={checked => ctrl.updateOption('detectSpeakers', checked)}
-        />
-        <SubtitleToggleRow
-          id="subtitle-double-check-khmer"
-          label="Double-check Khmer (Whisper)"
-          checked={Boolean(options.doubleCheckKhmer)}
-          disabled={busy}
-          hidden={!showKhmerDoubleCheck}
-          onChange={checked => ctrl.updateOption('doubleCheckKhmer', checked)}
-        />
-        <SubtitleToggleRow
-          id="subtitle-auto-translate"
-          label="Translate subtitles"
-          checked={options.translateToKhmer}
-          disabled={busy}
-          onChange={checked => ctrl.updateOption('translateToKhmer', checked)}
-        />
-        <SubtitleToggleRow
-          id="subtitle-include-speaker"
-          label="Show speaker names"
-          checked={options.includeSpeaker}
-          disabled={busy}
-          hidden={!showSpeakerLabelToggle}
-          onChange={checked => ctrl.updateOption('includeSpeaker', checked)}
-        />
-      </div>
-      {modelHints.length > 0 && (
-        <div className="subtitle-model-hints" aria-label="First-time model downloads">
-          {modelHints.map(hint => <p key={hint}>{hint}</p>)}
-        </div>
-      )}
-      {showTargetSelector && (
-        <div className="field field-compact">
-          <label className="field-label" htmlFor="subtitle-target-lang">Translate to</label>
-          <div className="select-field select-field--plain">
-            <select id="subtitle-target-lang" value={options.targetLanguage} disabled={busy}
-              onChange={e => ctrl.updateOption('targetLanguage', e.target.value)}>
-              <GroupedLanguageOptions grouped={GROUPED_TARGET_LANGUAGES} />
-            </select>
-            <Icon name="chevron_down" className="select-chevron" />
-          </div>
-        </div>
-      )}
-      {segments.length > 0 && (
-        <div className="subtitle-translate-bar">
-          <button
-            type="button"
-            id="subtitle-translate-btn"
-            className="button button-secondary"
-            disabled={busy || !canTranslate}
-            title={!canTranslate ? 'Choose a target language different from the source language.' : undefined}
-            onClick={() => void ctrl.translateNow()}
-          >
-            {busyAction === 'translate'
-              ? 'Translating…'
-              : isRetranslatingSameTarget
-                ? `Re-translate ${targetMeta.shortLabel}`
-                : `Translate to ${targetMeta.shortLabel}`}
-          </button>
-          {hasTranslation && (
-            <div className="select-field select-field--plain">
-              <select aria-label="Preview language" value={options.previewMode} disabled={busy}
-                onChange={e => ctrl.updateOption('previewMode', e.target.value)}>
-                <option value="translated">{translatedMeta.shortLabel} subtitles</option>
-                <option value="original">Original subtitles</option>
-                <option value="bilingual">Bilingual (Original + {translatedMeta.shortLabel})</option>
-              </select>
-              <Icon name="chevron_down" className="select-chevron" />
-            </div>
-          )}
-        </div>
-      )}
-      {videoFile && !isAudioOnly && (
-        <BurnStyleControls subtitleStyle={options.subtitleStyle} busy={busy} onChangeStyle={ctrl.updateSubtitleStyle} />
-      )}
-    </div>
-  );
-}
-
-function ProjectSelector({ ctrl }) {
-  const { state, projectId, projectRepository, loadProjectFromSnapshot, flushProjectSave } = ctrl;
-  const [projects, setProjects] = useState([]);
-  const [selectedProjectId, setSelectedProjectId] = useState(projectId || '');
-  const [newTitle, setNewTitle] = useState('');
-  const [error, setError] = useState('');
-  const [refreshKey, setRefreshKey] = useState(0);
-  const busy = Boolean(state.busyAction);
-
-  useEffect(() => {
-    if (!projectRepository) return undefined;
-    let mounted = true;
-    projectRepository.listProjects({ limit: 50, offset: 0 }).then(page => {
-      if (!mounted) return;
-      setProjects(page.items);
-      setSelectedProjectId(prev => {
-        const preferred = projectId || prev;
-        return preferred && page.items.some(project => project.id === preferred) ? preferred : '';
-      });
-    }).catch(err => {
-      if (mounted) setError(err?.message || 'Failed to load saved projects.');
-    });
-    return () => { mounted = false; };
-  }, [projectRepository, projectId, refreshKey]);
-
-  const handleLoadProject = async project => {
-    if (!project || !project.id || !projectRepository) return;
-    try {
-      await flushProjectSave?.();
-      const snapshot = await projectRepository.getProject(project.id);
-      if (!snapshot) {
-        setSelectedProjectId(projectId || '');
-        setError('Project not found.');
-        return;
-      }
-      loadProjectFromSnapshot(snapshot);
-      setSelectedProjectId(project.id);
-      setError('');
-    } catch (err) {
-      setSelectedProjectId(projectId || '');
-      setError(err?.message || 'Failed to open project.');
-    }
-  };
-
-  const handleDeleteProject = async project => {
-    if (!project || !project.id || !projectRepository) return;
-    const confirmFn = globalThis.confirm;
-    if (typeof confirmFn === 'function' && !confirmFn(`Delete project "${project.title}"?`)) return;
-    try {
-      await projectRepository.deleteProject(project.id);
-      setProjects(prev => prev.filter(item => item.id !== project.id));
-      if (projectId === project.id) ctrl.clearWorkspace();
-      if (selectedProjectId === project.id) setSelectedProjectId('');
-      setRefreshKey(k => k + 1);
-      setError('');
-    } catch (err) {
-      setError(err?.message || 'Failed to delete project.');
-    }
-  };
-
-  const handleNewProject = async () => {
-    const title = newTitle.trim();
-    if (!title) { setError('Enter a project title.'); return; }
-    if (!projectRepository) { setError('Project storage is unavailable.'); return; }
-    try {
-      await flushProjectSave?.();
-      const saved = await projectRepository.saveProject(createSubtitleProjectSnapshot({ title }));
-      setNewTitle('');
-      setError('');
-      setRefreshKey(k => k + 1);
-      if (saved.project?.id) {
-        loadProjectFromSnapshot(saved.project);
-        setSelectedProjectId(saved.project.id);
-      }
-    } catch (err) {
-      setError(err?.message || 'Failed to create project.');
-    }
-  };
-
-  return (
-    <div className="subtitle-project-selector">
-      <label className="subtitle-project-label" htmlFor="subtitle-project-select">Saved projects</label>
-      <div className="subtitle-project-row">
-        <select id="subtitle-project-select" disabled={busy} value={selectedProjectId} onChange={e => {
-          const id = e.target.value;
-          setSelectedProjectId(id);
-          if (!id) return;
-          const project = projects.find(p => p.id === id);
-          void handleLoadProject(project);
-        }}>
-          <option value="">Projects…</option>
-          {projects.map(project => (
-            <option key={project.id} value={project.id}>{project.title}</option>
-          ))}
-        </select>
-        <input
-          id="subtitle-new-project-title"
-          type="text"
-          placeholder="New project title"
-          value={newTitle}
-          disabled={busy}
-          onChange={e => setNewTitle(e.target.value)}
-          onKeyDown={e => { if (e.key === 'Enter') void handleNewProject(); }}
-        />
-        <button type="button" id="subtitle-new-project-btn" className="button button-secondary" disabled={busy || !newTitle.trim() || !projectRepository} onClick={() => void handleNewProject()}>
-          New
-        </button>
-        <button type="button" id="subtitle-delete-project-btn" className="button button-secondary" disabled={busy || !selectedProjectId} onClick={() => {
-          const selected = projects.find(project => project.id === selectedProjectId);
-          if (selected) void handleDeleteProject(selected);
-        }}>
-          Delete
-        </button>
-      </div>
-      {error && <span className="subtitle-project-error" role="alert">{error}</span>}
     </div>
   );
 }
@@ -613,7 +293,7 @@ function ValidationNavActions({
           disabled={busy}
           onClick={onFixOverlaps}
         >
-          <Icon name="sparkles" />
+          <Icon name="check_circle" />
           <span>Fix overlaps</span>
         </button>
       )}
@@ -638,7 +318,7 @@ function ValidationNavActions({
           disabled={busy}
           onClick={onFixSpelling}
         >
-          <Icon name="sparkles" />
+          <Icon name="check_circle" />
           <span>Apply spelling</span>
         </button>
       )}
@@ -651,7 +331,7 @@ function ValidationNavActions({
           disabled={busy}
           onClick={onFixTranslationTerms}
         >
-          <Icon name="sparkles" />
+          <Icon name="check_circle" />
           <span>Apply terms</span>
         </button>
       )}
@@ -717,19 +397,100 @@ function ValidationSummaryControls({ validation, onJumpNext, onJumpPrev, onFixOv
   );
 }
 
-export function SubtitleCueList({ ctrl, voice, onDeleteSegment, validation }) {
-  const { segments, speakerNames, detectedLanguage, busyAction } = ctrl.state;
+function isEditableUndoTarget(target) {
+  if (!target || typeof target !== 'object') return false;
+  if (target.closest?.('.subtitle-find-bar, .subtitle-timing-bar, .subtitle-roster-input, [role="dialog"], dialog')) {
+    return true;
+  }
+  const tag = String(target.tagName || '').toUpperCase();
+  return (tag === 'INPUT' || tag === 'TEXTAREA' || Boolean(target.isContentEditable))
+    && !String(target.className || '').includes('subtitle-line-input');
+}
+
+function handleCueListKeyDown(event, { busy, ctrl }) {
+  if (event.defaultPrevented || event.isComposing || event.keyCode === 229 || event.altKey || busy) return;
+  if (!(event.metaKey || event.ctrlKey)) return;
+  const target = event.target;
+  if (target?.closest?.('.subtitle-find-bar, .subtitle-timing-bar, .subtitle-roster-input')) return;
+  const key = String(event.key || '').toLowerCase();
+  if (key === 'z' && !event.shiftKey) {
+    if (!ctrl.canUndo) return;
+    event.preventDefault();
+    ctrl.undo?.();
+  } else if ((key === 'z' && event.shiftKey) || (key === 'y' && !event.shiftKey && !event.metaKey)) {
+    if (!ctrl.canRedo) return;
+    event.preventDefault();
+    ctrl.redo?.();
+  }
+}
+
+function SubtitleHistoryButtons({ busy, ctrl }) {
+  return (
+    <div className="subtitle-history-controls" role="group" aria-label="Subtitle edit history">
+      <button
+        type="button"
+        id="subtitle-undo-btn"
+        className="button subtle-button subtitle-cue-btn"
+        title="Undo subtitle edit (Ctrl/Cmd+Z)"
+        aria-label="Undo subtitle edit"
+        disabled={busy || !ctrl.canUndo}
+        onClick={() => ctrl.undo?.()}
+      >
+        <Icon name="undo" /><span>Undo</span>
+      </button>
+      <button
+        type="button"
+        id="subtitle-redo-btn"
+        className="button subtle-button subtitle-cue-btn"
+        title="Redo subtitle edit (Ctrl/Cmd+Shift+Z)"
+        aria-label="Redo subtitle edit"
+        disabled={busy || !ctrl.canRedo}
+        onClick={() => ctrl.redo?.()}
+      >
+        <Icon name="redo" /><span>Redo</span>
+      </button>
+    </div>
+  );
+}
+
+export function SubtitleCueList({ ctrl, voice, onDeleteSegment, validation, onOpenExportProject, onRetranslateSegment }) {
+  const { state } = ctrl;
+  const { segments, speakerNames, detectedLanguage, busyAction } = state;
   const [showFind, setShowFind] = useState(false);
   const [showOnlyIssues, setShowOnlyIssues] = useState(false);
   const mediaBusy = Boolean(busyAction);
   const busy = mediaBusy || voice.voiceBusy || voice.dubBusy;
   const selectedSet = new Set(voice.selectedIds);
+  const segmentIndexById = useMemo(() => {
+    const indexById = new Map();
+    segments.forEach((segment, index) => {
+      if (!indexById.has(segment.id)) indexById.set(segment.id, index);
+    });
+    return indexById;
+  }, [segments]);
   if (!segments.length) {
+    if (!ctrl.canUndo && !ctrl.canRedo) {
+      return (
+        <div id="subtitle-cue-list" className="subtitle-empty-state">
+          <Icon name="subtitles" />
+          <strong>No subtitle cues yet</strong>
+          <p>Choose video or audio, then select “Generate subtitles from media” to create editable subtitles, or import existing captions.</p>
+        </div>
+      );
+    }
     return (
-      <div className="subtitle-empty-state">
-        <Icon name="subtitles" />
-        <strong>No dialogue extracted yet</strong>
-        <p>Upload a video or audio clip and click Extract subtitles to generate clean, editable subtitles.</p>
+      <div id="subtitle-cue-list" className="subtitle-cue-list" onKeyDown={e => handleCueListKeyDown(e, { busy, ctrl })}>
+        <div className="subtitle-cue-meta">
+          <span>0 segments</span>
+          <div className="subtitle-cue-meta-right">
+            <SubtitleHistoryButtons busy={busy} ctrl={ctrl} />
+          </div>
+        </div>
+        <div className="subtitle-empty-state">
+          <Icon name="subtitles" />
+          <strong>All subtitle cues were removed</strong>
+          <p>Use Undo to restore removed cues, generate subtitles again, or import existing captions.</p>
+        </div>
       </div>
     );
   }
@@ -752,7 +513,7 @@ export function SubtitleCueList({ ctrl, voice, onDeleteSegment, validation }) {
     if (typeof document !== 'undefined') document.getElementById('subtitle-tts-voice')?.focus?.();
   };
   return (
-    <div className="subtitle-cue-list">
+    <div id="subtitle-cue-list" className="subtitle-cue-list" onKeyDown={e => handleCueListKeyDown(e, { busy, ctrl })}>
       <div className="subtitle-cue-meta">
         <span>
           {segments.length} {segments.length === 1 ? 'segment' : 'segments'}
@@ -777,6 +538,7 @@ export function SubtitleCueList({ ctrl, voice, onDeleteSegment, validation }) {
         />
         <div className="subtitle-cue-meta-right">
           {detectedLanguage ? <span>Detected: {detectedLanguage.toUpperCase()}</span> : null}
+          <SubtitleHistoryButtons busy={busy} ctrl={ctrl} />
           <button type="button" id="subtitle-find-toggle" className="button subtle-button subtitle-cue-btn"
             aria-expanded={showFind} onClick={() => setShowFind(v => !v)}>
             <Icon name="search" /><span>Find &amp; replace</span>
@@ -808,7 +570,7 @@ export function SubtitleCueList({ ctrl, voice, onDeleteSegment, validation }) {
         </div>
       ) : (
         displayedSegments.map((seg) => {
-          const realIndex = segments.findIndex(s => s.id === seg.id);
+          const realIndex = segmentIndexById.get(seg.id) ?? -1;
           const prevSeg = realIndex > 0 ? segments[realIndex - 1] : null;
           const nextSeg = realIndex >= 0 && realIndex < segments.length - 1 ? segments[realIndex + 1] : null;
           return (
@@ -834,10 +596,22 @@ export function SubtitleCueList({ ctrl, voice, onDeleteSegment, validation }) {
               isVoiceStale={voice.isClipStale(seg)}
               isGeneratingVoice={voice.generatingSegmentId === seg.id}
               isPlayingVoice={voice.playingSegmentId === seg.id}
+              playingTakeId={voice.playingTake?.segmentId === seg.id ? voice.playingTake.takeId : ''}
+              voiceCharacters={voice.characters}
               voiceDisabled={voice.voiceBusy}
               onToggleSelect={voice.toggleSelectSegment}
               onSeek={seconds => ctrl.seekToSegment(seconds, seg.id)}
               onUpdate={ctrl.updateSegment}
+              onChangeCueVoice={(segId, patch) => {
+                const index = segmentIndexById.get(segId);
+                const currentSegment = index === undefined ? null : state.segments[index];
+                const voiceId = resolveSubtitleVoiceId({ ...currentSegment, ...patch }, {
+                  speakerVoiceMap: state.options.speakerVoiceMap,
+                  fallbackVoiceId: voice.selectedVoiceId,
+                });
+                ctrl.updateSegment(segId, { ...patch, ...(voiceId ? { voiceId } : {}) });
+              }}
+              onCommitHistoryBoundary={ctrl.commitHistoryBoundary}
               onUpdateTiming={ctrl.updateSegmentTiming}
               onUpdatePause={ctrl.updateSegmentPause}
               onExtendToSpeech={ctrl.extendSegmentToSpeech}
@@ -853,9 +627,14 @@ export function SubtitleCueList({ ctrl, voice, onDeleteSegment, validation }) {
               onDelete={onDeleteSegment}
               onApplySuggestion={ctrl.applySegmentSuggestion}
               onDismissSuggestion={ctrl.dismissSegmentSuggestion}
+               onRetranslateSegment={segId => onRetranslateSegment?.(segId)}
+              onDismissStaleTranslation={ctrl.dismissStaleTranslation}
               onGenerateVoice={segment => void voice.generateSegmentVoice(segment)}
               onTogglePlayVoice={voice.togglePlaySegment}
               onDownloadVoice={segment => voice.downloadSegmentVoice(segment, realIndex)}
+              onSelectTake={voice.selectSegmentTake}
+              onTogglePlayTake={(segId, takeId) => void voice.togglePlaySegmentTake?.(segId, takeId)}
+              onDeleteTake={voice.deleteSegmentTake}
               onAssignVoice={() => handleAssignVoice(seg.id)}
               onApplyTerminologySpelling={segId => ctrl.applySpellingTerminology?.(segId)}
               onApplyTerminologyTranslation={segId => void ctrl.applyTranslationTerminology?.(segId)}
@@ -878,6 +657,8 @@ export function SubtitleCueList({ ctrl, voice, onDeleteSegment, validation }) {
         hasJobId={Boolean(ctrl.state.jobId)}
         hasAudioStream={ctrl.state.hasAudioStream !== false}
         burnInSupported={ctrl.health?.burnInSupported !== false}
+        consolidated={true}
+        onOpenExportProject={onOpenExportProject}
         onDownload={voice.downloadCombinedVoice}
         onDownloadAligned={() => void voice.downloadAlignedVoice?.()}
         onChangeDubAudioMode={voice.setDubAudioMode}
@@ -885,6 +666,7 @@ export function SubtitleCueList({ ctrl, voice, onDeleteSegment, validation }) {
         onUpdateDubMixSetting={voice.updateDubMixSetting}
         onResetDubMixSettings={voice.resetDubMixSettings}
         onExportDub={() => void voice.exportDubbedVideo()}
+        onCancelDubExport={voice.cancelDubExport}
         onJumpToMismatch={jumpToSegmentIssue}
         onFixSafeMismatches={() => ctrl.extendSafeMismatchSegments?.(voice.exportDurationMismatches?.unresolved || [])}
       />
@@ -907,6 +689,7 @@ export function VideoSubtitleWorkspace({
   voiceCatalog = null,
   globalTerminology = null,
   actionsRef = null,
+  autoRestoreLatest = true,
   onRefreshEngine,
   onSendToTts,
   onStateChange,
@@ -920,11 +703,21 @@ export function VideoSubtitleWorkspace({
   const effectiveTermsRef = useRef([]);
   const [terminologyOpen, setTerminologyOpen] = useState(false);
   const [exportProjectOpen, setExportProjectOpen] = useState(false);
-  const ctrl = useVideoSubtitles({ onNotify, onUnlockSound, hidden, effectiveTermsRef });
+  const [pendingSubtitleImport, setPendingSubtitleImport] = useState(null);
+  const [pendingMediaTranscriptReplacement, setPendingMediaTranscriptReplacement] = useState(false);
+  const [pendingClear, setPendingClear] = useState(false);
+  const [pendingTranslationConfirmation, setPendingTranslationConfirmation] = useState(null);
+  const [dubbingGuideOpen, setDubbingGuideOpen] = useState(false);
+  const replacementConfirmRef = useRef(null);
+  const ctrl = useVideoSubtitles({ onNotify, onUnlockSound, hidden, effectiveTermsRef, autoRestoreLatest });
+  const { state, health, speakers } = ctrl;
   const effectiveSourceLanguage = (ctrl.state.detectedLanguage && ctrl.state.detectedLanguage !== 'auto')
     ? ctrl.state.detectedLanguage
     : ctrl.state.options.sourceLanguage;
   const effectiveTargetLanguage = ctrl.state.translatedLanguage || ctrl.state.options.targetLanguage;
+  const dubbingSpeechMode = state.options.dubbingSpeechMode
+    || (ctrl.useTranslation ? 'translated' : 'original');
+  const dubbingUsesTranslation = dubbingSpeechMode === 'translated';
   const terminologyCtrl = useTerminology({
     globalController: globalTerminology,
     terminologyRepository: services?.terminologyRepository,
@@ -933,17 +726,16 @@ export function VideoSubtitleWorkspace({
     onChangeProjectTerminology: ctrl.setProjectTerminology,
     sourceLanguage: effectiveSourceLanguage,
     targetLanguage: effectiveTargetLanguage,
-    speechLanguage: ctrl.useTranslation ? effectiveTargetLanguage : effectiveSourceLanguage,
+    speechLanguage: dubbingUsesTranslation ? effectiveTargetLanguage : effectiveSourceLanguage,
     onNotify,
     logger: services?.logger,
   });
   effectiveTermsRef.current = terminologyCtrl.effectiveTerms;
-  const { state, health, speakers } = ctrl;
   const activeProjectId = ctrl.projectId || state.projectId || '';
   const activeProjectIdRef = useRef(activeProjectId);
   activeProjectIdRef.current = activeProjectId;
   const activeProjectTitle = ctrl.projectTitle || state.projectTitle || state.videoFile?.name || '';
-  const activeSpeechLanguage = ctrl.useTranslation
+  const activeSpeechLanguage = dubbingUsesTranslation
     ? (state.translatedLanguage || state.options.targetLanguage)
     : (state.detectedLanguage || state.options.sourceLanguage);
   const cleanSourceLang = effectiveSourceLanguage && effectiveSourceLanguage !== 'auto' ? effectiveSourceLanguage : '';
@@ -970,16 +762,20 @@ export function VideoSubtitleWorkspace({
   const handleUpdateOption = ctrl.updateOption;
   const onChangeDubAudioMode = React.useCallback(next => handleUpdateOption('dubAudioMode', next), [handleUpdateOption]);
   const onChangeDubSubtitleMode = React.useCallback(next => handleUpdateOption('dubSubtitleMode', next), [handleUpdateOption]);
+  const onChangeDubNarrationScope = React.useCallback(next => handleUpdateOption('dubNarrationScope', next), [handleUpdateOption]);
   const onChangeDubMixSettings = React.useCallback(next => handleUpdateOption('dubMixSettings', next), [handleUpdateOption]);
   const onChangeVoiceId = React.useCallback(next => handleUpdateOption('voiceId', next), [handleUpdateOption]);
+  const onChangeDubbingSpeechMode = React.useCallback(next => handleUpdateOption('dubbingSpeechMode', next), [handleUpdateOption]);
   const onChangePauseGapMs = React.useCallback(next => handleUpdateOption('voiceoverPauseMs', next), [handleUpdateOption]);
   const onChangeSpillApprovals = React.useCallback(next => handleUpdateOption('spillApprovals', next), [handleUpdateOption]);
   const voice = useSubtitleVoiceover({
     segments: state.segments,
-    useTranslation: ctrl.useTranslation,
+    useTranslation: dubbingUsesTranslation,
+    speakerVoiceMap: state.options.speakerVoiceMap,
     videoFile: state.videoFile,
     videoFileName: state.videoFileName,
     jobId: state.jobId,
+    vocalSeparationJobId: state.vocalSeparationJobId || '',
     isAudioOnly: state.isAudioOnly,
     hasAudioStream: state.hasAudioStream,
     burnInSupported: health.burnInSupported,
@@ -996,6 +792,8 @@ export function VideoSubtitleWorkspace({
     onChangeDubAudioMode,
     dubSubtitleModeProp: state.options.dubSubtitleMode,
     onChangeDubSubtitleMode,
+    dubNarrationScopeProp: state.options.dubNarrationScope,
+    onChangeDubNarrationScope,
     dubMixSettingsProp: state.options.dubMixSettings,
     onChangeDubMixSettings,
     selectedVoiceIdProp: state.options.voiceId || undefined,
@@ -1006,7 +804,13 @@ export function VideoSubtitleWorkspace({
     onChangeSpillApprovals,
     onAttachSegmentTake: ctrl.attachSegmentVoiceTake,
     onClearSegmentTakes: ctrl.clearSegmentVoiceTakes,
+    onSelectSegmentTake: ctrl.selectSegmentVoiceTake,
+    onDeleteSegmentTake: ctrl.deleteSegmentVoiceTake,
     projectId: activeProjectId,
+    projectRevision: state.revision || ctrl.autosave?.revision || 1,
+    hasRevisionConflict: Boolean(ctrl.autosave?.isConflict || ctrl.autosave?.isResolvingConflict),
+    sourceAssetId: state.sourceAssetId || '',
+    sourceMediaFingerprint: state.sourceMediaFingerprint || '',
     projectTitle: activeProjectTitle,
     productionJobs,
     onStatus: ctrl.setStatus,
@@ -1018,6 +822,28 @@ export function VideoSubtitleWorkspace({
   });
   if (actionsRef) {
     actionsRef.current = {
+      hasWork: () => Boolean(
+        state.projectId
+        || state.videoFile
+        || state.videoFileName
+        || state.sourceAssetId
+        || state.segments.length
+        || state.exportHistory.length
+        || ctrl.recovery?.showDraftBanner
+      ),
+      hasPersistableWork: ctrl.hasPersistableWork,
+      getCurrentProjectSnapshot: ctrl.getCurrentProjectSnapshot,
+      prepareForProjectTransition: ctrl.prepareForProjectTransition,
+      preserveRecoverableDraftForNewProject: ctrl.recovery?.preserveDraftForNewProject,
+      preserveSourceMediaForNewProject: ctrl.preserveSourceMediaForNewProject,
+      resetForNewProject: () => {
+        if (state.busyAction || voice.voiceBusy || voice.dubBusy) return false;
+        activeProjectIdRef.current = '';
+        ctrl.autosave?.resetProject?.('', 1);
+        voice.resetVoiceover();
+        ctrl.clearWorkspace();
+        return true;
+      },
       loadProject: snapshot => {
         activeProjectIdRef.current = snapshot?.id || '';
         ctrl.autosave?.resetProject?.(snapshot?.id || '', snapshot?.revision || 1);
@@ -1047,6 +873,9 @@ export function VideoSubtitleWorkspace({
         ctrl.autosave?.resetProject?.('', 1);
         ctrl.clearWorkspace?.();
       },
+      applyProjectRename: snapshot => {
+        ctrl.applyProjectRename?.(snapshot);
+      },
       autosave: ctrl.autosave,
     };
   }
@@ -1055,27 +884,159 @@ export function VideoSubtitleWorkspace({
   const modelHints = resolveModelReadinessHints(health.models, state.options);
 
   useEffect(() => {
-    onStateChange?.({ busy, hasVideo: Boolean(state.videoFile || state.segments.length) });
-  }, [busy, state.videoFile, state.segments.length, onStateChange]);
+    onStateChange?.({
+      busy: busy || Boolean(ctrl.autosave?.isResolvingConflict),
+      hasVideo: Boolean(state.videoFile || state.segments.length),
+      projectId: activeProjectId,
+    });
+  }, [busy, ctrl.autosave?.isResolvingConflict, state.videoFile, state.segments.length, activeProjectId, onStateChange]);
+
+  useEffect(() => {
+    setPendingSubtitleImport(null);
+    setPendingMediaTranscriptReplacement(false);
+    setPendingClear(false);
+    setPendingTranslationConfirmation(null);
+    setDubbingGuideOpen(false);
+  }, [activeProjectId]);
+
+  useEffect(() => {
+    if (pendingSubtitleImport || pendingMediaTranscriptReplacement || pendingClear || pendingTranslationConfirmation) {
+      replacementConfirmRef.current?.focus();
+    }
+  }, [pendingSubtitleImport, pendingMediaTranscriptReplacement, pendingClear, pendingTranslationConfirmation]);
+
+  useEffect(() => {
+    if (hidden || exportProjectOpen || terminologyOpen || (!ctrl.canUndo && !ctrl.canRedo)) return undefined;
+    if (typeof document === 'undefined' || typeof document.addEventListener !== 'function') return undefined;
+    const onDocKeyDown = event => {
+      if (isEditableUndoTarget(event.target)) return;
+      handleCueListKeyDown(event, { busy, ctrl: { canUndo: ctrl.canUndo, canRedo: ctrl.canRedo, undo: ctrl.undo, redo: ctrl.redo } });
+    };
+    document.addEventListener('keydown', onDocKeyDown);
+    return () => document.removeEventListener('keydown', onDocKeyDown);
+  }, [hidden, exportProjectOpen, terminologyOpen, busy, ctrl.canUndo, ctrl.canRedo, ctrl.undo, ctrl.redo]);
 
   const handleSelectFile = file => {
     if (!file) return;
-    const outcome = ctrl.selectVideoFile(file);
-    if (outcome?.accepted && !outcome.relinked) voice.resetVoiceover();
+    setPendingMediaTranscriptReplacement(false);
+    void ctrl.selectVideoFile(file).then(outcome => {
+      if (outcome?.accepted && !outcome.preservedWork) voice.resetVoiceover();
+    });
   };
   const handleImportSubtitle = async file => {
+    if (state.segments.length) {
+      setPendingSubtitleImport(file);
+      return false;
+    }
     if (await ctrl.importSubtitleFile(file)) voice.resetVoiceover();
+    return true;
+  };
+  const confirmSubtitleImport = async () => {
+    if (!pendingSubtitleImport) return;
+    const imported = await ctrl.importSubtitleFile(pendingSubtitleImport);
+    if (imported) voice.resetVoiceover();
+    setPendingSubtitleImport(null);
+  };
+  const confirmClearWorkspace = async () => {
+    setPendingClear(false);
+    try {
+      const preserved = await ctrl.preserveSourceMediaForNewProject();
+      if (preserved === false) throw new Error('The source media could not be protected.');
+      const saved = await ctrl.prepareForProjectTransition();
+      if (saved === false) throw new Error('The current subtitle project could not be saved.');
+      voice.resetVoiceover();
+      ctrl.clearWorkspace();
+    } catch (error) {
+      const message = error?.message || 'Current work could not be safely saved. The editor was not cleared.';
+      ctrl.setStatus({ message, error: true });
+      onNotify?.({ kind: 'error', title: 'Could not clear subtitle project', message });
+    }
   };
   const handleClear = () => {
-    voice.resetVoiceover();
-    ctrl.clearWorkspace();
+    if (!ctrl.hasPersistableWork()) {
+      voice.resetVoiceover();
+      ctrl.clearWorkspace();
+      return;
+    }
+    setPendingClear(true);
+  };
+  const requestTranslation = (segmentId = '') => {
+    const target = segmentId
+      ? state.segments.find(segment => segment.id === segmentId)
+      : null;
+    const hasReviewedTranslation = segmentId
+      ? Boolean(target?.translatedText?.trim())
+      : state.segments.some(segment => Boolean(segment.translatedText?.trim()));
+    if (hasReviewedTranslation) {
+      setPendingTranslationConfirmation({ segmentId });
+      return;
+    }
+    if (segmentId) void ctrl.retranslateSegment?.(segmentId);
+    else void ctrl.translateNow();
+  };
+  const confirmTranslationReplacement = () => {
+    const pending = pendingTranslationConfirmation;
+    setPendingTranslationConfirmation(null);
+    if (pending?.segmentId) void ctrl.retranslateSegment?.(pending.segmentId);
+    else void ctrl.translateNow();
+  };
+  const requestMediaTranscription = () => {
+    if (state.segments.length && (state.sourceMediaChanged || !state.relinkSourceMedia)) {
+      setPendingMediaTranscriptReplacement(true);
+      return;
+    }
+    void ctrl.extractSubtitles();
+  };
+  const confirmMediaTranscriptReplacement = () => {
+    setPendingMediaTranscriptReplacement(false);
+    void ctrl.extractSubtitles();
+  };
+  const handleWorkflowAction = action => {
+    if (action === 'import-media') {
+      document.getElementById('subtitle-video-input')?.click();
+    } else if (action === 'import-subtitles') {
+      document.getElementById('subtitle-import-file-btn')?.click();
+    } else if (action === 'generate') {
+      requestMediaTranscription();
+    } else if (action === 'translate') {
+      requestTranslation();
+    } else if (action === 'review') {
+      navigateDubbingStep('transcript');
+    } else if (action === 'export') {
+      setExportProjectOpen(true);
+    } else if (action === 'dubbing') {
+      setDubbingGuideOpen(true);
+    }
+  };
+  const handleWorkflowNavigate = step => {
+    const targetId = {
+      import: 'subtitle-upload-dropzone',
+      generate: 'subtitle-extract-btn',
+      review: 'subtitle-cue-list',
+      translate: 'subtitle-target-lang',
+      export: 'subtitle-export-project-btn',
+    }[step];
+    if (step === 'import') {
+      const target = document.getElementById(targetId);
+      target?.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
+      document.getElementById('subtitle-video-input')?.focus();
+      return;
+    }
+    const target = document.getElementById(targetId);
+    target?.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
+    const focusTarget = step === 'review'
+      ? target?.querySelector?.('textarea, button, input')
+      : target;
+    focusTarget?.focus?.();
   };
   const handleCancel = () => {
     ctrl.cancel();
     voice.cancelVoiceGeneration();
   };
   const handleDeleteSegment = segId => {
-    voice.removeSegmentClip(segId);
+    if (voice.playingSegmentId === segId || voice.playingTake?.segmentId === segId) {
+      voice.stopPlayback?.();
+    }
     ctrl.deleteSegment(segId);
   };
   const handleSendToTts = () => {
@@ -1086,8 +1047,8 @@ export function VideoSubtitleWorkspace({
     }
     if (handoff.truncated) {
       const msg = handoff.includedSegments < handoff.totalSegments
-        ? `Loaded first ${handoff.includedSegments} of ${handoff.totalSegments} segments (2,000-character TTS limit).`
-        : `Trimmed script to the 2,000-character TTS limit (${handoff.totalGraphemes.toLocaleString()} characters total).`;
+        ? `Loaded first ${handoff.includedSegments} of ${handoff.totalSegments} segments (${MAX_SCRIPT_LENGTH.toLocaleString()}-character TTS limit).`
+        : `Trimmed script to the ${MAX_SCRIPT_LENGTH.toLocaleString()}-character TTS limit (${handoff.totalGraphemes.toLocaleString()} characters total).`;
       onNotify?.({ kind: 'success', title: 'Script trimmed for Text to speech', message: msg });
     }
     onSendToTts?.(handoff.text);
@@ -1141,6 +1102,7 @@ export function VideoSubtitleWorkspace({
     dubMixSettings: voice.dubMixSettings,
     videoDuration: ctrl.mediaDuration,
     videoSize: state.videoSize,
+    videoFileSize: state.videoFile?.size || 0,
     isAudioOnly: state.isAudioOnly,
     hasAudioStream: state.hasAudioStream,
     hasLinkedVideo: Boolean(state.videoFile),
@@ -1202,6 +1164,7 @@ export function VideoSubtitleWorkspace({
     });
     await voice.exportDubbedVideo({
       filename,
+      narrationScope: draft?.narrationScope || state.options.dubNarrationScope,
       originalAudioMode: nextAudioMode,
       subtitleMode: nextSubtitleMode,
       mixSettings: nextMix,
@@ -1245,18 +1208,88 @@ export function VideoSubtitleWorkspace({
         break;
     }
   };
+  const eligibleVoiceSegments = useMemo(() => state.segments.filter(segment => Boolean(
+    resolveSubtitleSpeechText(segment, dubbingUsesTranslation)
+  )), [state.segments, dubbingUsesTranslation]);
+  const readyVoiceCount = useMemo(() => eligibleVoiceSegments.filter(segment => (
+    Boolean(voice.segmentClips[segment.id]?.blob) && !voice.isClipStale(segment)
+  )).length, [eligibleVoiceSegments, voice.segmentClips, voice.isClipStale]);
+  const translatedCueCount = useMemo(
+    () => state.segments.filter(segment => Boolean(segment.translatedText?.trim())).length,
+    [state.segments]
+  );
+  const staleTranslationCount = useMemo(
+    () => state.segments.filter(isSegmentTranslationStale).length,
+    [state.segments]
+  );
+  const speakerAssignments = useMemo(() => buildSubtitleSpeakerAssignments({
+    segments: state.segments,
+    speakers,
+    speakerNames: state.speakerNames,
+    speakerVoiceMap: state.options.speakerVoiceMap,
+    characters: voice.characters,
+    fallbackVoiceId: voice.selectedVoiceId,
+  }), [state.segments, speakers, state.speakerNames, state.options.speakerVoiceMap, voice.characters, voice.selectedVoiceId]);
+  const unassignedSpeakerCount = speakerAssignments.filter(speaker => !speaker.assigned).length;
+  const missingExportScopeCount = voice.dubAudioMode === VIDEO_AUDIO_MODES.ORIGINAL
+    ? 0
+    : voice.missingDubNarrationCount;
+  const onChangeSpeakerVoice = React.useCallback((speakerId, voiceId) => {
+    const nextMap = { ...(state.options.speakerVoiceMap || {}) };
+    if (voiceId) nextMap[speakerId] = voiceId;
+    else delete nextMap[speakerId];
+    handleUpdateOption('speakerVoiceMap', nextMap);
+  }, [handleUpdateOption, state.options.speakerVoiceMap]);
+  const onUseSelectedVoiceForAll = React.useCallback(() => {
+    if (!voice.selectedVoiceId) return;
+    handleUpdateOption('speakerVoiceMap', Object.fromEntries(speakers.map(speaker => [speaker, voice.selectedVoiceId])));
+  }, [handleUpdateOption, speakers, voice.selectedVoiceId]);
+  const navigateDubbingStep = stepId => {
+    const targetId = stepId === 'media'
+      ? 'subtitle-video-input'
+      : stepId === 'transcript'
+      ? (state.segments.length ? 'subtitle-cue-list' : (state.videoFile ? 'subtitle-extract-btn' : 'subtitle-video-input'))
+      : stepId === 'language'
+        ? 'subtitle-dub-speech-mode'
+        : stepId === 'voices'
+          ? `subtitle-dub-voice-${speakerAssignments[0]?.id || ''}`
+      : stepId === 'narration'
+        ? 'subtitle-generate-voice-btn'
+        : stepId === 'timing'
+          ? (voice.exportDurationMismatches?.items?.[0]?.segmentId
+            ? `subtitle-segment-${voice.exportDurationMismatches.items[0].segmentId}`
+            : 'subtitle-fix-safe-mismatches-btn')
+        : (voice.combinedClip?.url ? 'subtitle-voice-output' : 'subtitle-export-project-btn');
+    const target = document.getElementById(targetId);
+    target?.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
+    const focusTarget = target?.querySelector?.('textarea, audio, button, input, select') || target;
+    focusTarget?.focus?.();
+  };
   return (
     <div className="workspace-panel subtitle-workspace" hidden={hidden}>
       <div className="workspace-notices">
         {notices}
         <MediaOfflineBanner health={health} onRefresh={() => void ctrl.refreshHealth()} />
-        <DraftRecoveryBanner
-          visible={ctrl.recovery?.showDraftBanner}
-          timestamp={ctrl.recovery?.recoveredDraft?.timestamp}
-          onRestore={ctrl.recovery?.restoreDraft}
-          onDiscard={ctrl.recovery?.discardDraft}
-          workspace="subtitles"
-        />
+        {state.sourceMediaChanged && state.segments.length > 0 && (
+          <section className="subtitle-destructive-confirm" role="alert" aria-labelledby="subtitle-source-review-title">
+            <div>
+              <strong id="subtitle-source-review-title">The media source changed; review these subtitles</strong>
+              <p>
+                Existing cue text, translations, timing, speakers, and voice takes were kept, but may not match this file.
+                Review before continuing. You can keep this subtitle set or explicitly generate a replacement transcript.
+              </p>
+            </div>
+            <div className="subtitle-workflow-actions">
+              <button type="button" className="button subtle-button" onClick={ctrl.confirmSourceMediaReview}>
+                Keep current subtitles after review
+              </button>
+              <button type="button" className="button button-primary" onClick={requestMediaTranscription}>
+                Generate replacement transcript
+              </button>
+            </div>
+          </section>
+        )}
+        <ProjectDraftRecoveryBanners recovery={ctrl.recovery} workspace="subtitles" />
         <MissingAssetBanner
           visible={ctrl.recovery?.showMissingAssetBanner}
           missingAssets={ctrl.recovery?.missingAssets}
@@ -1264,25 +1297,230 @@ export function VideoSubtitleWorkspace({
           onDismiss={ctrl.recovery?.dismissMissingAssets}
           workspace="subtitles"
         />
+      {state.sourceMediaStatus?.state && !['empty', 'ready'].includes(state.sourceMediaStatus.state) && (
+        <div
+          className={`subtitle-source-media-notice${['error', 'missing'].includes(state.sourceMediaStatus.state) ? ' is-error' : ''}`}
+          role={['error', 'missing'].includes(state.sourceMediaStatus.state) ? 'alert' : 'status'}
+          aria-live={['error', 'missing'].includes(state.sourceMediaStatus.state) ? 'assertive' : 'polite'}
+        >
+          <span>{state.sourceMediaStatus.message}</span>
+          <div className="subtitle-source-media-actions">
+            {state.sourceMediaStatus.state === 'error' && state.videoFile && (
+              <button
+                type="button"
+                className="button subtle-button"
+                onClick={() => void ctrl.autosave.retry()}
+              >
+                Retry source save
+              </button>
+            )}
+            {['error', 'missing'].includes(state.sourceMediaStatus.state) && state.sourceAssetId && (
+              <button
+                type="button"
+                className="button subtle-button"
+                disabled={state.sourceMediaStatus.state === 'restoring'}
+                onClick={() => void ctrl.retrySourceMediaRestore()}
+              >
+                Retry restore
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+      {pendingSubtitleImport && (
+        <section className="subtitle-destructive-confirm" aria-labelledby="subtitle-import-confirm-title" aria-live="polite">
+          <div>
+            <strong id="subtitle-import-confirm-title">Replace the current subtitle cues?</strong>
+            <p>
+              Importing {pendingSubtitleImport.name} replaces current cue text, translations, timing, speaker labels, and cue-linked voice takes.
+              The media file and export history stay in this project.
+            </p>
+          </div>
+          <div className="subtitle-workflow-actions">
+            <button
+              ref={replacementConfirmRef}
+              type="button"
+              className="button subtle-button"
+              onClick={() => setPendingSubtitleImport(null)}
+            >
+              Keep current cues
+            </button>
+            <button type="button" className="button button-primary" onClick={() => void confirmSubtitleImport()}>
+              Replace cues
+            </button>
+          </div>
+        </section>
+      )}
+      {pendingClear && (
+        <section className="subtitle-destructive-confirm" aria-labelledby="subtitle-clear-confirm-title" aria-live="polite">
+          <div>
+            <strong id="subtitle-clear-confirm-title">Save and clear this editor?</strong>
+            <p>The current subtitle project and source media will be saved first. This clears the editor only; it does not delete the saved project or its assets.</p>
+          </div>
+          <div className="subtitle-workflow-actions">
+            <button
+              ref={replacementConfirmRef}
+              type="button"
+              className="button subtle-button"
+              onClick={() => setPendingClear(false)}
+            >
+              Cancel
+            </button>
+            <button type="button" className="button button-primary" onClick={() => void confirmClearWorkspace()}>
+              Save and clear
+            </button>
+          </div>
+        </section>
+      )}
+      {pendingMediaTranscriptReplacement && (
+        <section className="subtitle-destructive-confirm" aria-labelledby="subtitle-media-replacement-title" aria-live="polite">
+          <div>
+            <strong id="subtitle-media-replacement-title">Replace subtitles with a transcript from this media?</strong>
+            <p>
+              Generating a new transcript replaces cue text, translations, timing, speaker assignments, and cue-linked voice takes.
+              This also applies when transcribing the same source again. The current source file and export history remain saved.
+            </p>
+          </div>
+          <div className="subtitle-workflow-actions">
+            <button
+              ref={replacementConfirmRef}
+              type="button"
+              className="button subtle-button"
+              onClick={() => setPendingMediaTranscriptReplacement(false)}
+            >
+              Keep current subtitles
+            </button>
+            <button type="button" className="button button-primary" onClick={confirmMediaTranscriptReplacement}>
+              Generate and replace subtitles
+            </button>
+          </div>
+        </section>
+      )}
+      {pendingTranslationConfirmation && (
+        <section className="subtitle-destructive-confirm" aria-labelledby="subtitle-translation-confirm-title" aria-live="polite">
+          <div>
+            <strong id="subtitle-translation-confirm-title">Replace reviewed translation text?</strong>
+            <p>
+              {pendingTranslationConfirmation.segmentId
+                ? 'This will replace the selected cue’s translated text.'
+                : `This will retranslate the cues into ${ctrl.targetLanguageMeta?.shortLabel || 'the selected language'} and replace existing translated text.`}
+              {' '}Original text, timing, speaker assignments, voice takes, and export history remain in the project.
+            </p>
+          </div>
+          <div className="subtitle-workflow-actions">
+            <button
+              ref={replacementConfirmRef}
+              type="button"
+              className="button subtle-button"
+              onClick={() => setPendingTranslationConfirmation(null)}
+            >
+              Keep current translation
+            </button>
+            <button type="button" className="button button-primary" onClick={confirmTranslationReplacement}>
+              Replace translation
+            </button>
+          </div>
+        </section>
+      )}
       </div>
       <SubtitleToolbar
         busy={busy}
         extracting={mediaBusy}
-        relinking={Boolean(!state.jobId && state.segments.length)}
+        relinking={Boolean(state.relinkSourceMedia || (!state.jobId && state.segments.length && !state.sourceMediaChanged))}
         hasFile={Boolean(state.videoFile)}
         hasSegments={state.segments.length > 0}
         onClear={handleClear}
         onCancel={handleCancel}
-        onExtract={() => void ctrl.extractSubtitles()}
+        onExtract={requestMediaTranscription}
         autosave={ctrl.autosave}
         offlineReadiness={offlineReadiness}
         onSelectModels={onSelectModels}
         onOpenTerminology={() => setTerminologyOpen(true)}
         terminologyCount={terminologyCtrl.counts.approved}
       />
+      {!dubbingGuideOpen ? (
+        <SubtitleWorkflowGuide
+          hasMedia={Boolean(state.videoFile)}
+          cueCount={state.segments.length}
+          translatedCueCount={translatedCueCount}
+          staleTranslationCount={staleTranslationCount}
+          translationTargetMatches={
+            !state.translatedLanguage
+            || isSameSubtitleLanguage(state.translatedLanguage, state.options.targetLanguage)
+          }
+          busyAction={state.busyAction}
+          canTranslate={ctrl.canTranslate}
+          targetLanguageLabel={ctrl.targetLanguageMeta?.shortLabel || 'the selected language'}
+          translatedLanguageLabel={ctrl.translatedLanguageMeta?.shortLabel || 'the current language'}
+          onAction={handleWorkflowAction}
+          onNavigate={handleWorkflowNavigate}
+        />
+      ) : (
+        <div className="subtitle-dubbing-handoff">
+          <button
+            type="button"
+            className="button subtle-button subtitle-dubbing-back"
+            onClick={() => setDubbingGuideOpen(false)}
+          >
+            Back to subtitle workflow
+          </button>
+          <DubbingWorkflowGuide
+            hasVideo={Boolean(state.videoFile || (state.jobId && state.videoFileName))}
+            isAudioOnly={Boolean(state.isAudioOnly)}
+            hasMediaJob={Boolean(state.jobId)}
+            segmentCount={state.segments.length}
+            speechMode={dubbingSpeechMode}
+            missingTranslationCount={state.segments.filter(segment => segment.text?.trim() && !segment.translatedText?.trim()).length}
+            staleTranslationCount={staleTranslationCount}
+            speakerAssignments={speakerAssignments}
+            characters={voice.characters}
+            anchors={voice.anchors}
+            selectedVoiceId={voice.selectedVoiceId}
+            unassignedSpeakerCount={unassignedSpeakerCount}
+            eligibleVoiceCount={eligibleVoiceSegments.length}
+            readyVoiceCount={readyVoiceCount}
+            selectedCount={voice.selectedCount}
+            missingExportScopeCount={missingExportScopeCount}
+            narrationScope={state.options.dubNarrationScope || 'all'}
+            exportScope={state.options.dubNarrationScope || 'all'}
+            canTranslate={ctrl.canTranslate}
+            targetLanguageLabel={ctrl.targetLanguageMeta?.shortLabel || 'the selected language'}
+            hasExportedDub={(ctrl.exportHistory || []).some(item => item.presetId === EXPORT_PRESET_IDS.VIDEO_DUBBED_MP4)}
+            canExport={voice.canExportDub}
+            unresolvedMismatchCount={voice.exportDurationMismatches?.unresolvedCount || 0}
+            audioMode={voice.dubAudioMode}
+            voiceBusy={voice.voiceBusy}
+            dubBusy={voice.dubBusy}
+            busy={busy}
+            batchProgress={voice.batchProgress}
+            onSpeechModeChange={onChangeDubbingSpeechMode}
+            onNarrationScopeChange={onChangeDubNarrationScope}
+            onSpeakerVoiceChange={onChangeSpeakerVoice}
+            onUseSelectedVoiceForAll={onUseSelectedVoiceForAll}
+            onReviewCues={() => navigateDubbingStep('transcript')}
+            onReviewNarration={() => navigateDubbingStep('narration')}
+            onSelectAll={() => voice.selectSegments(eligibleVoiceSegments.map(segment => segment.id))}
+            onGenerateNarration={() => void voice.generateSelectedVoices()}
+            onTranslate={() => requestTranslation()}
+            onLinkVideo={() => void ctrl.extractSubtitles()}
+            onReviewTiming={() => navigateDubbingStep('timing')}
+            onOpenExport={() => setExportProjectOpen(true)}
+            onCancelDubExport={voice.cancelDubExport}
+            onImportMedia={() => document.getElementById('subtitle-video-input')?.click()}
+            onImportCaptions={() => document.getElementById('subtitle-import-file-btn')?.click()}
+            onNavigate={navigateDubbingStep}
+          />
+        </div>
+      )}
       <div className="studio-grid subtitle-grid">
         <section className="subtitle-left-pane" aria-label="Video and controls">
-          <VideoPreviewCard ctrl={ctrl} busy={busy} onSelectFile={handleSelectFile} onImportSubtitle={handleImportSubtitle} />
+          <VideoPreviewCard
+            ctrl={ctrl}
+            busy={busy}
+            mediaLocked={state.sourceMediaStatus?.state === 'restoring'}
+            onSelectFile={handleSelectFile}
+            onImportSubtitle={handleImportSubtitle}
+          />
           <SubtitleTimeline
             currentTime={ctrl.currentTime}
             mediaDuration={ctrl.mediaDuration}
@@ -1297,8 +1535,7 @@ export function VideoSubtitleWorkspace({
             onSelectCue={cue => ctrl.seekToSegment(cue.start, cue.id)}
             onTogglePlayVoice={voice.togglePlaySegment}
           />
-          <ProjectSelector ctrl={ctrl} />
-          <SubtitleSettingsForm ctrl={ctrl} modelHints={modelHints} />
+          <SubtitleSettingsForm ctrl={ctrl} modelHints={modelHints} onTranslate={() => requestTranslation()} />
           <SpeakerRosterCard
             speakers={speakers}
             speakerNames={state.speakerNames}
@@ -1308,7 +1545,14 @@ export function VideoSubtitleWorkspace({
           />
         </section>
         <section className="subtitle-right-pane studio-form" aria-label="Extracted dialogue subtitles">
-          <SubtitleCueList ctrl={ctrl} voice={voice} onDeleteSegment={handleDeleteSegment} validation={validation} />
+          <SubtitleCueList
+            ctrl={ctrl}
+            voice={voice}
+            onDeleteSegment={handleDeleteSegment}
+            onRetranslateSegment={requestTranslation}
+            validation={validation}
+            onOpenExportProject={() => setExportProjectOpen(true)}
+          />
         </section>
       </div>
       <SubtitleExportDock
@@ -1332,6 +1576,7 @@ export function VideoSubtitleWorkspace({
         onExportAlignedVoice={() => void voice.downloadAlignedVoice?.()}
         onOpenExportProject={() => setExportProjectOpen(true)}
         exportHistoryCount={(ctrl.exportHistory || []).length}
+        consolidated={true}
         onExportFile={ctrl.exportFile}
         onCopyDialogue={() => void ctrl.copyDialogue()}
         onBurnVideo={() => void ctrl.burnVideo()}
@@ -1345,6 +1590,7 @@ export function VideoSubtitleWorkspace({
           exportHistory={ctrl.exportHistory || []}
           busy={busy}
           onExportPreset={handleRunExportPreset}
+          onCancelExport={handleCancel}
           onClose={() => setExportProjectOpen(false)}
         />
       )}

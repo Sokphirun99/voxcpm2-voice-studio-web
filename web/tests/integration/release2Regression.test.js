@@ -551,7 +551,7 @@ test('Release 2 Criterion 2.4: Synthesis with network abort controller preserves
   const synthPromise = useCase.synthesizeSegment({ segment: seg2, character: CHAR_NISA, signal: controller.signal });
   controller.abort();
 
-  await assert.rejects(synthPromise, err => err.name === 'AbortError');
+  await assert.rejects(synthPromise, err => err.name === 'AbortError' || err.name === 'SynthesisCancelledError');
   assert.equal(seg1.takes.length, 1);
   assert.equal(seg2.takes.length, 1);
 });

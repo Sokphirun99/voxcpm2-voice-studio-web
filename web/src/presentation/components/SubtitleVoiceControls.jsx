@@ -152,7 +152,7 @@ export function SubtitleVoiceToolbar({
 
 function resolveDubDisabledReason({ isAudioOnly, hasJobId, hasAudioStream = true, burnInSupported = true, dubAudioMode, dubSubtitleMode, unresolvedMismatchCount = 0 }) {
   if (isAudioOnly) return 'Upload a video file to export a dubbed MP4.';
-  if (!hasJobId) return 'Extract subtitles from a video first to export a dubbed MP4.';
+  if (!hasJobId) return 'Generate subtitles from media, or link a video after importing captions, to export a dubbed MP4.';
   if (dubAudioMode !== VIDEO_AUDIO_MODES.REPLACE && hasAudioStream === false) {
     return 'Source video has no original audio track; select Mute original instead.';
   }
@@ -295,6 +295,7 @@ function SubtitleDubExportBar({
   onUpdateMix,
   onResetMix,
   onExportDub,
+  onCancelDubExport,
 }) {
   const [mixOpen, setMixOpen] = useState(false);
   const mix = normalizeDubMixSettings(dubMixSettings);
@@ -325,17 +326,23 @@ function SubtitleDubExportBar({
           >
             <span>{isCustomMix ? 'Mix & ducking (custom)' : 'Mix & ducking'}</span>
           </button>
-          <button
-            type="button"
-            id="subtitle-export-dub-btn"
-            className="button button-primary subtitle-voice-btn"
-            disabled={exportDisabled}
-            title={disabledReason}
-            onClick={onExportDub}
-          >
-            {dubBusy ? <Blocks size={VOICE_SPINNER_SIZE_PX} className="generate-spinner" /> : <Icon name="arrow_down_to_line" />}
-            <span>{btnText}</span>
-          </button>
+          {dubBusy ? (
+            <button type="button" id="subtitle-cancel-dub-export-btn" className="button subtle-button cancel-button subtitle-voice-btn" onClick={onCancelDubExport}>
+              <Icon name="stop_fill" /><span>Cancel export</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              id="subtitle-export-dub-btn"
+              className="button button-primary subtitle-voice-btn"
+              disabled={exportDisabled}
+              title={disabledReason}
+              onClick={onExportDub}
+            >
+              <Icon name="arrow_down_to_line" />
+              <span>{btnText}</span>
+            </button>
+          )}
         </div>
       </div>
       <SubtitleDubMixPanel
@@ -440,12 +447,37 @@ function SubtitleVoiceDownloadActions({ busy, dubBusy, onDownload, onDownloadAli
   );
 }
 
-function SubtitleVoiceCardHeader({ activeClip, hasAligned, mode, onChangeMode, actionsProps, unresolvedMismatchCount = 0 }) {
+function SubtitleVoiceCardHeader({
+  activeClip,
+  hasAligned,
+  mode,
+  onChangeMode,
+  actionsProps,
+  unresolvedMismatchCount = 0,
+  consolidated = false,
+  onOpenExportProject = null,
+  exportDisabled = false,
+}) {
   return (
     <div className="subtitle-voice-output-head">
       <SubtitleVoiceHeaderCopy activeClip={activeClip} unresolvedMismatchCount={unresolvedMismatchCount} />
       {hasAligned && <SubtitleVoiceModeToggle mode={mode} onChangeMode={onChangeMode} />}
-      <SubtitleVoiceDownloadActions {...actionsProps} hasAligned={hasAligned} />
+      {consolidated && onOpenExportProject ? (
+        <div className="subtitle-voice-download-group">
+          <button
+            type="button"
+            id="subtitle-voice-export-btn"
+            className="button button-primary subtitle-voice-btn"
+            disabled={exportDisabled}
+            onClick={onOpenExportProject}
+          >
+            <Icon name="arrow_down_to_line" />
+            <span>Export audio / dubbed MP4</span>
+          </button>
+        </div>
+      ) : (
+        <SubtitleVoiceDownloadActions {...actionsProps} hasAligned={hasAligned} />
+      )}
     </div>
   );
 }
@@ -504,6 +536,8 @@ export function SubtitleVoiceOutputCard({
   hasJobId = false,
   hasAudioStream = true,
   burnInSupported = true,
+  consolidated = false,
+  onOpenExportProject = null,
   onDownload,
   onDownloadAligned,
   onChangeDubAudioMode,
@@ -511,6 +545,7 @@ export function SubtitleVoiceOutputCard({
   onUpdateDubMixSetting = null,
   onResetDubMixSettings = null,
   onExportDub,
+  onCancelDubExport = null,
   onJumpToMismatch = null,
   onFixSafeMismatches = null,
 }) {
@@ -537,6 +572,9 @@ export function SubtitleVoiceOutputCard({
         mode={effectiveMode}
         onChangeMode={setMode}
         unresolvedMismatchCount={unresolvedMismatchCount}
+        consolidated={consolidated}
+        onOpenExportProject={onOpenExportProject}
+        exportDisabled={controlsDisabled}
         actionsProps={{ busy, dubBusy, onDownload, onDownloadAligned, canExportAligned }}
       />
       <DurationMismatchExportBanner
@@ -546,20 +584,23 @@ export function SubtitleVoiceOutputCard({
         onFixSafeMismatches={onFixSafeMismatches}
       />
       <audio key={activeClip.url} controls className="subtitle-voice-audio" src={activeClip.url} preload="metadata" />
-      <SubtitleDubExportBar
-        dubAudioMode={dubAudioMode}
-        dubSubtitleMode={dubSubtitleMode}
-        dubMixSettings={dubMixSettings}
-        dubBusy={dubBusy}
-        controlsDisabled={controlsDisabled}
-        exportDisabled={dubDisabled}
-        disabledReason={dubDisabledReason}
-        onChangeDubAudioMode={onChangeDubAudioMode}
-        onChangeDubSubtitleMode={onChangeDubSubtitleMode}
-        onUpdateMix={onUpdateDubMixSetting}
-        onResetMix={onResetDubMixSettings}
-        onExportDub={onExportDub}
-      />
+      {!consolidated && (
+        <SubtitleDubExportBar
+          dubAudioMode={dubAudioMode}
+          dubSubtitleMode={dubSubtitleMode}
+          dubMixSettings={dubMixSettings}
+          dubBusy={dubBusy}
+          controlsDisabled={controlsDisabled}
+          exportDisabled={dubDisabled}
+          disabledReason={dubDisabledReason}
+          onChangeDubAudioMode={onChangeDubAudioMode}
+          onChangeDubSubtitleMode={onChangeDubSubtitleMode}
+          onUpdateMix={onUpdateDubMixSetting}
+          onResetMix={onResetDubMixSettings}
+          onExportDub={onExportDub}
+          onCancelDubExport={onCancelDubExport}
+        />
+      )}
     </section>
   );
 }

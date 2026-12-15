@@ -68,17 +68,6 @@ function calculateNextRevision(saved, expectedRevision) {
   return expectedRevision ? expectedRevision + 1 : DEFAULT_INITIAL_REVISION;
 }
 
-async function resolveLatestRevisionIfConflict(repo, id, isConflict) {
-  if (!isConflict || !id || typeof repo?.getProject !== 'function') return undefined;
-  try {
-    const remote = await repo.getProject(id);
-    const remoteRev = Number(remote?.revision);
-    return Number.isFinite(remoteRev) && remoteRev > 0 ? remoteRev : undefined;
-  } catch (err) {
-    return undefined;
-  }
-}
-
 async function performSaveExecution(ctx) {
   const { repo, id, expectedRevision, snapshot } = ctx;
   const saveOptions = expectedRevision ? { expectedRevision } : {};
@@ -138,52 +127,60 @@ function handlePostSuccessDirty(refs, debounceMs, isUnmounting, updateStatus, sc
   scheduleDebouncedSave(debounceMs);
 }
 
-function backupLocalDraft(refs, workspace, logger) {
+function backupLocalDraft(refs, workspace, logger, { conflict = false, conflictSlot = 'latest', storage } = {}) {
   try {
     const snap = refs.buildSnapshotRef.current?.();
     if (!snap) return;
+    const snapshot = conflict ? { ...snap, id: '' } : snap;
+    if (conflict) delete snapshot.revision;
     saveProjectDraft({
       draft: {
         projectId: refs.projectIdRef.current || snap.id || null,
         workspace,
-        snapshot: snap,
+        snapshot,
         revision: refs.revisionRef.current || 1,
         timestamp: new Date().toISOString(),
+        conflict,
       },
+      storage,
       logger,
+      conflictSlot,
     });
   } catch (err) {
     logger?.error?.('useProjectAutosave.backupDraftFailed', err);
   }
 }
 
-function clearLocalDraft(refs, workspace, nextId, logger) {
+function clearLocalDraft(refs, workspace, nextId, previousId, logger, storage) {
   try {
-    const id = nextId || refs.projectIdRef.current || null;
-    clearProjectDraft({ projectId: id, workspace, logger });
+    const ids = new Set([previousId, nextId || refs.projectIdRef.current || null]);
+    for (const id of ids) clearProjectDraft({ projectId: id, workspace, storage, logger });
   } catch (err) {
     logger?.error?.('useProjectAutosave.clearDraftFailed', err);
   }
 }
 
-async function prepareSaveContext(refs, repo, snapshot) {
+function prepareSaveContext(refs, repo, snapshot) {
   const id = refs.projectIdRef.current || snapshot.id || null;
-  const remoteRev = await resolveLatestRevisionIfConflict(repo, id, refs.isConflictRef.current);
-  if (remoteRev) refs.revisionRef.current = remoteRev;
   const expectedRevision = resolveExpectedRevision(refs.revisionRef.current, refs.hasPersistedRef.current);
   return { repo, id, expectedRevision, snapshot };
 }
 
 async function runSavePipeline(ctx, saveOpts) {
   const { refs, repo, updateStatus, applySaveSuccess, applySaveFailure } = ctx;
-  const snapshot = refs.buildSnapshotRef.current?.();
-  if (!snapshot || typeof snapshot !== 'object') return null;
+  const initialSnapshot = refs.buildSnapshotRef.current?.();
+  if (!initialSnapshot || typeof initialSnapshot !== 'object') return null;
   refs.inFlightRef.current = true;
   refs.pendingSaveRef.current = false;
   refs.dirtyRef.current = false;
   updateStatus(AUTOSAVE_STATUS.SAVING, saveOpts.isUnmounting);
   try {
-    const saveCtx = await prepareSaveContext(refs, repo, snapshot);
+    await ctx.beforeSave?.();
+    const snapshot = refs.buildSnapshotRef.current?.();
+    if (!snapshot || typeof snapshot !== 'object') {
+      throw new Error('Project content changed before it could be saved.');
+    }
+    const saveCtx = prepareSaveContext(refs, repo, snapshot);
     const outcome = await performSaveExecution(saveCtx);
     return applySaveSuccess(outcome, saveOpts.isUnmounting);
   } catch (err) {
@@ -211,7 +208,9 @@ export function useProjectAutosave({
   deps = [],
   hidden = false,
   projectRepository,
+  recoveryStorage,
   logger,
+  beforeSave = null,
   onSaveSuccess,
   onSaveError,
   onConflict,
@@ -232,17 +231,21 @@ export function useProjectAutosave({
   const inFlightRef = useRef(false);
   const pendingSaveRef = useRef(false);
   const isMountedRef = useRef(true);
+  const inFlightPromiseRef = useRef(null);
   const suppressDepsRef = useRef(false);
   const isConflictRef = useRef(false);
+  const changeVersionRef = useRef(0);
   const revisionRef = useRef(initialRevision || DEFAULT_INITIAL_REVISION);
   const projectIdRef = useRef(initialProjectId);
   const timerRef = useRef(null);
   const buildSnapshotRef = useRef(buildSnapshot);
   buildSnapshotRef.current = buildSnapshot;
+  const beforeSaveRef = useRef(beforeSave);
+  beforeSaveRef.current = beforeSave;
 
   const refs = {
     hasPersistedRef, statusRef, dirtyRef, inFlightRef,
-    pendingSaveRef, isMountedRef, suppressDepsRef, isConflictRef,
+    pendingSaveRef, isMountedRef, inFlightPromiseRef, suppressDepsRef, isConflictRef,
     revisionRef, projectIdRef, timerRef, buildSnapshotRef,
   };
 
@@ -256,26 +259,38 @@ export function useProjectAutosave({
   }, []);
 
   const scheduleDebouncedSave = useCallback(delayMs => {
+    changeVersionRef.current += 1;
     dirtyRef.current = true;
-    updateStatus(AUTOSAVE_STATUS.DIRTY, false);
-    if (enableDraftBackup) backupLocalDraft(refs, workspace, callbacks.current.logger);
+    if (enableDraftBackup) {
+      backupLocalDraft(refs, workspace, callbacks.current.logger, {
+        conflict: isConflictRef.current,
+        conflictSlot: 'latest',
+        storage: recoveryStorage,
+      });
+    }
     if (timerRef.current) {
       globalThis.clearTimeout(timerRef.current);
       timerRef.current = null;
     }
+    if (isConflictRef.current) {
+      updateStatus(AUTOSAVE_STATUS.ERROR, false);
+      return;
+    }
+    updateStatus(AUTOSAVE_STATUS.DIRTY, false);
     timerRef.current = globalThis.setTimeout(() => {
       timerRef.current = null;
       void executeSaveRef.current?.();
     }, delayMs);
-  }, [updateStatus, enableDraftBackup, workspace]);
+  }, [updateStatus, enableDraftBackup, workspace, recoveryStorage]);
 
   const applySaveSuccess = useCallback((outcome, isUnmounting) => {
     const { saved, nextRevision, nextId, result } = outcome;
+    const previousId = projectIdRef.current;
     hasPersistedRef.current = true;
     isConflictRef.current = false;
     revisionRef.current = nextRevision;
     if (nextId) projectIdRef.current = nextId;
-    if (enableDraftBackup) clearLocalDraft(refs, workspace, nextId, callbacks.current.logger);
+    if (enableDraftBackup) clearLocalDraft(refs, workspace, nextId, previousId, callbacks.current.logger, recoveryStorage);
     if (!isUnmounting && isMountedRef.current) {
       setRevision(nextRevision);
       if (nextId) setProjectId(nextId);
@@ -286,12 +301,19 @@ export function useProjectAutosave({
     callbacks.current.onSaveSuccess?.(saved);
     handlePostSuccessDirty(refs, debounceMs, isUnmounting, updateStatus, scheduleDebouncedSave, executeSaveRef);
     return result;
-  }, [debounceMs, updateStatus, scheduleDebouncedSave, enableDraftBackup, workspace]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [debounceMs, updateStatus, scheduleDebouncedSave, enableDraftBackup, workspace, recoveryStorage]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const applySaveFailure = useCallback((err, isUnmounting) => {
     dirtyRef.current = true;
     const conflict = isConflictError(err);
     isConflictRef.current = conflict;
+    if (conflict && enableDraftBackup) {
+      backupLocalDraft(refs, workspace, callbacks.current.logger, {
+        conflict: true,
+        conflictSlot: 'origin',
+        storage: recoveryStorage,
+      });
+    }
     if (!isUnmounting && isMountedRef.current) {
       setError(err);
       setIsConflict(conflict);
@@ -304,25 +326,59 @@ export function useProjectAutosave({
       revision: revisionRef.current,
     });
     return null;
-  }, [updateStatus]);
+  }, [updateStatus, enableDraftBackup, workspace, recoveryStorage]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const executeSave = useCallback(async (saveOpts = {}) => {
     if (timerRef.current) {
       globalThis.clearTimeout(timerRef.current);
       timerRef.current = null;
     }
+    if (isConflictRef.current) return null;
     if (inFlightRef.current) {
       pendingSaveRef.current = true;
       return null;
     }
-    return runSavePipeline({
+    const execution = runSavePipeline({
       refs, repo: services.activeRepo, updateStatus, applySaveSuccess, applySaveFailure,
+      beforeSave: beforeSaveRef.current,
     }, saveOpts);
+    refs.inFlightPromiseRef.current = execution;
+    try {
+      return await execution;
+    } finally {
+      if (refs.inFlightPromiseRef.current === execution) {
+        refs.inFlightPromiseRef.current = null;
+      }
+    }
   }, [services.activeRepo, updateStatus, applySaveSuccess, applySaveFailure]); // eslint-disable-line react-hooks/exhaustive-deps
   executeSaveRef.current = executeSave;
 
   const saveNow = useCallback(() => executeSave(), [executeSave]);
   const retry = useCallback(() => executeSave(), [executeSave]);
+  const flush = useCallback(async () => {
+    while (true) {
+      if (isConflictRef.current || statusRef.current === AUTOSAVE_STATUS.ERROR) return false;
+
+      if (timerRef.current) {
+        globalThis.clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
+
+      if (inFlightRef.current) {
+        const inFlight = inFlightPromiseRef.current;
+        if (!inFlight) return false;
+        await inFlight;
+        if (isConflictRef.current || statusRef.current === AUTOSAVE_STATUS.ERROR) return false;
+        continue;
+      }
+
+      if (!dirtyRef.current && !pendingSaveRef.current) return true;
+
+      const result = await executeSave();
+      if (isConflictRef.current || statusRef.current === AUTOSAVE_STATUS.ERROR) return false;
+      if (result === null && (dirtyRef.current || pendingSaveRef.current)) return false;
+    }
+  }, [executeSave]);
   const markDirty = useCallback(() => scheduleDebouncedSave(debounceMs), [scheduleDebouncedSave, debounceMs]);
 
   const resetStatus = useCallback(() => {
@@ -341,8 +397,10 @@ export function useProjectAutosave({
   const prevInitialProjectIdRef = useRef(initialProjectId);
   const prevInitialRevisionRef = useRef(initialRevision);
 
-  const resetProject = useCallback((nextId, nextRev) => {
+  const saveAfterResetRef = useRef(false);
+  const resetProject = useCallback((nextId, nextRev, { saveAfterRestore = false } = {}) => {
     resetStatus();
+    saveAfterResetRef.current = saveAfterRestore;
     suppressDepsRef.current = true;
     hasPersistedRef.current = Boolean(nextId && nextRev);
     projectIdRef.current = nextId || null;
@@ -386,6 +444,13 @@ export function useProjectAutosave({
   }, deps); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
+    if (!saveAfterResetRef.current) return;
+    // Wait for the restored editor state before taking its first draft snapshot.
+    saveAfterResetRef.current = false;
+    scheduleDebouncedSave(debounceMs);
+  });
+
+  useEffect(() => {
     isMountedRef.current = true;
     return () => {
       isMountedRef.current = false;
@@ -420,8 +485,10 @@ export function useProjectAutosave({
     projectId,
     lastSavedAt,
     getProjectId: () => projectIdRef.current || null,
+    getChangeVersion: () => changeVersionRef.current,
     hasUnsavedChanges: () => dirtyRef.current,
     saveNow,
+    flush,
     retry,
     markDirty,
     resetStatus,

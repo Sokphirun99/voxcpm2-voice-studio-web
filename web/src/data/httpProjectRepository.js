@@ -44,12 +44,34 @@ function buildProjectListQueryString(query = {}) {
   if (query.type) params.set('type', String(query.type));
   if (query.kind) params.set('kind', String(query.kind));
   if (query.status) params.set('status', String(query.status));
+  if (query.sort) params.set('sort', String(query.sort));
   if (query.search || query.q) params.set('search', String(query.search || query.q));
+  if (query.includeDeleted) params.set('includeDeleted', 'true');
+  if (query.deletedOnly) params.set('deletedOnly', 'true');
   return { queryString: params.toString(), bounds, listOffset };
 }
 
+function compareProjectSummaries(left, right, sort = 'updated') {
+  if (sort === 'title') {
+    const comparison = String(left?.title || left?.name || '').localeCompare(
+      String(right?.title || right?.name || ''),
+      undefined,
+      { sensitivity: 'base' },
+    );
+    if (comparison !== 0) return comparison;
+  } else {
+    const comparison = String(right?.updatedAt || '').localeCompare(String(left?.updatedAt || ''));
+    if (comparison !== 0) return comparison;
+  }
+  return String(left?.id || '').localeCompare(String(right?.id || ''));
+}
+
 function matchesLocalProjectQuery(project, query = {}) {
-  if (project.deletedAt && !query?.includeDeleted) return false;
+  if (query.deletedOnly) {
+    if (!project.deletedAt) return false;
+  } else if (project.deletedAt && !query?.includeDeleted) {
+    return false;
+  }
   if (query.type && project.type !== query.type) return false;
   if (query.kind && project.kind !== query.kind) return false;
   if (query.status && project.status !== query.status) return false;
@@ -117,11 +139,26 @@ function resolveStorage(storage, logger) {
   }
 }
 
+const EPHEMERAL_PROJECT_FIELDS = Object.freeze([
+  'workerSessionId',
+  'claimedBy',
+  'claimedAt',
+  'jobId',
+  'lastHeartbeatAt',
+  'leaseExpiresAt',
+]);
+
+function stripEphemeralProjectFields(project) {
+  const copy = { ...project };
+  for (const field of EPHEMERAL_PROJECT_FIELDS) delete copy[field];
+  return copy;
+}
+
 function createLocalProjectCopy(existing, options) {
   const newId = generateFallbackId();
   const title = options?.title || options?.name || `Copy of ${existing.title || existing.name}`;
   return {
-    ...existing,
+    ...stripEphemeralProjectFields(existing),
     id: newId,
     title,
     name: title,
@@ -160,7 +197,7 @@ function mergeLocalList(items, storage, localCache, logger, query) {
   const localOnly = Object.values(readLocalProjectMap(storage, localCache, logger))
     .filter(project => project?.localOnly && !items.some(item => item.id === project.id) && matchesLocalProjectQuery(project, query))
     .map(toProjectSummary);
-  return [...items, ...localOnly].sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')));
+  return [...items, ...localOnly].sort((a, b) => compareProjectSummaries(a, b, query?.sort));
 }
 
 async function listProjectsFromRepo(ctx, query = {}) {
@@ -172,15 +209,180 @@ async function listProjectsFromRepo(ctx, query = {}) {
     const merged = mergeLocalList(items, ctx.storage, ctx.localCache, ctx.logger, query);
     const page = listOffset === 0 ? merged.slice(bounds.offset, bounds.offset + bounds.limit) : items;
     const total = (Number(meta.total) || items.length) + (merged.length - items.length);
-    return { items: page, total, limit: bounds.limit, offset: bounds.offset, hasMore: bounds.offset + page.length < total };
+    return {
+      items: page,
+      total,
+      limit: bounds.limit,
+      offset: bounds.offset,
+      hasMore: bounds.offset + page.length < total,
+      offline: false,
+      authoritative: true,
+    };
   } catch (error) {
     if (!(error instanceof StorageUnavailableError)) throw error;
     ctx.logger?.warn?.('httpProjectRepository.listProjects', error.message, { fallback: 'localStorage' });
     const map = readLocalProjectMap(ctx.storage, ctx.localCache, ctx.logger);
-    const items = Object.values(map).filter(p => matchesLocalProjectQuery(p, query)).sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')));
+    const items = Object.values(map)
+      .filter(p => matchesLocalProjectQuery(p, query))
+      .sort((a, b) => compareProjectSummaries(a, b, query?.sort));
     const page = items.slice(bounds.offset, bounds.offset + bounds.limit);
-    return { items: page, total: items.length, limit: bounds.limit, offset: bounds.offset, hasMore: bounds.offset + page.length < items.length };
+    return {
+      items: page,
+      total: items.length,
+      limit: bounds.limit,
+      offset: bounds.offset,
+      hasMore: bounds.offset + page.length < items.length,
+      offline: true,
+      authoritative: false,
+    };
   }
+}
+
+function readProjectReferenceLocalInventory(ctx) {
+  if (!ctx.storage || typeof ctx.storage.getItem !== 'function') {
+    throw new Error('Local project storage is unavailable, so local-only projects cannot be verified.');
+  }
+
+  let raw;
+  try {
+    raw = ctx.storage.getItem(PROJECTS_STORAGE_KEY);
+  } catch (error) {
+    throw new Error('Local project storage could not be read for reference verification.', { cause: error });
+  }
+  if (raw !== null && typeof raw !== 'string') {
+    throw new Error('Local project storage returned an invalid project inventory.');
+  }
+
+  let persisted = {};
+  if (raw) {
+    try {
+      persisted = JSON.parse(raw);
+    } catch (error) {
+      throw new Error('Local project storage contains an unreadable project inventory.', { cause: error });
+    }
+    if (!persisted || typeof persisted !== 'object' || Array.isArray(persisted)) {
+      throw new Error('Local project storage returned an invalid project inventory.');
+    }
+  }
+
+  const projects = { ...persisted };
+  for (const [id, project] of ctx.localCache) projects[id] = project;
+  for (const [id, project] of Object.entries(projects)) {
+    if (!project || typeof project !== 'object' || Array.isArray(project) || project.id !== id) {
+      throw new Error('Local project storage contains an invalid project record.');
+    }
+  }
+
+  const localOnlyProjects = Object.values(projects).filter(project => project.localOnly === true);
+  const seenIds = new Set();
+  for (const project of localOnlyProjects) {
+    if (seenIds.has(project.id)) {
+      throw new Error('Local project storage returned a duplicate local-only project.');
+    }
+    seenIds.add(project.id);
+    if (!project.payload || typeof project.payload !== 'object' || Array.isArray(project.payload)) {
+      throw new Error('A local-only project snapshot is incomplete and cannot be checked safely.');
+    }
+  }
+  return {
+    raw,
+    projects: localOnlyProjects,
+    fingerprint: JSON.stringify(localOnlyProjects.slice().sort((a, b) => a.id.localeCompare(b.id))),
+  };
+}
+
+function assertCompleteProjectSnapshot(project, expectedId) {
+  if (!project || typeof project !== 'object' || Array.isArray(project) || project.id !== expectedId) {
+    throw new Error(`Project storage could not verify the snapshot for ${expectedId}.`);
+  }
+  const hasPayload = project.payload && typeof project.payload === 'object' && !Array.isArray(project.payload);
+  const hasSettings = project.settings && typeof project.settings === 'object' && !Array.isArray(project.settings);
+  const hasSegments = Array.isArray(project.segments);
+  if (!hasPayload && !hasSettings && !hasSegments) {
+    throw new Error(`Project storage returned an incomplete snapshot for ${expectedId}.`);
+  }
+  return project;
+}
+
+async function getProjectForReferenceVerification(ctx, id) {
+  const url = buildStorageApiUrl(ctx.baseUrl, `/projects/${encodeURIComponent(id)}?includeDeleted=true`);
+  const { data } = await requestStorageJson({ fetchImpl: ctx.fetchImpl, url });
+  return assertCompleteProjectSnapshot(data?.project, id);
+}
+
+async function loadProjectReferenceInventory(ctx) {
+  const localInventory = readProjectReferenceLocalInventory(ctx);
+  const remoteSummaries = [];
+  const seenIds = new Set();
+  let offset = 0;
+  let expectedTotal = null;
+
+  while (true) {
+    const params = new URLSearchParams({
+      limit: String(MAX_PAGE_LIMIT),
+      offset: String(offset),
+      includeDeleted: 'true',
+    });
+    const url = buildStorageApiUrl(ctx.baseUrl, `/projects?${params}`);
+    const { data, meta } = await requestStorageJson({ fetchImpl: ctx.fetchImpl, url });
+    if (!Array.isArray(data?.items)) {
+      throw new Error('Project storage returned an incomplete project inventory.');
+    }
+    if (!Number.isSafeInteger(meta?.total) || meta.total < 0
+      || meta.offset !== offset || meta.limit !== MAX_PAGE_LIMIT
+      || typeof meta.hasMore !== 'boolean') {
+      throw new Error('Project storage did not provide verifiable project pagination metadata.');
+    }
+    if (expectedTotal === null) expectedTotal = meta.total;
+    if (meta.total !== expectedTotal) {
+      throw new Error('Project inventory changed while reference verification was in progress.');
+    }
+    if (offset > meta.total || data.items.length > MAX_PAGE_LIMIT
+      || offset + data.items.length > meta.total) {
+      throw new Error('Project storage returned inconsistent project pagination.');
+    }
+    const expectedPageLength = Math.min(MAX_PAGE_LIMIT, meta.total - offset);
+    if (data.items.length !== expectedPageLength
+      || meta.hasMore !== (offset + data.items.length < meta.total)) {
+      throw new Error('Project storage returned an incomplete project page.');
+    }
+    for (const summary of data.items) {
+      if (typeof summary?.id !== 'string' || !summary.id.trim() || seenIds.has(summary.id)) {
+        throw new Error('Project storage returned an invalid or duplicate project summary.');
+      }
+      seenIds.add(summary.id);
+      remoteSummaries.push(summary);
+    }
+    if (!meta.hasMore) break;
+    const nextOffset = offset + data.items.length;
+    if (nextOffset <= offset) {
+      throw new Error('Project storage did not advance project pagination.');
+    }
+    offset = nextOffset;
+  }
+
+  for (const project of localInventory.projects) {
+    if (seenIds.has(project.id)) {
+      throw new Error(`Project storage returned a conflicting local-only project (${project.id}).`);
+    }
+    seenIds.add(project.id);
+  }
+
+  const remoteSnapshots = [];
+  for (let index = 0; index < remoteSummaries.length; index += 8) {
+    const batch = remoteSummaries.slice(index, index + 8);
+    const snapshots = await Promise.all(batch.map(summary => (
+      getProjectForReferenceVerification(ctx, summary.id)
+    )));
+    remoteSnapshots.push(...snapshots);
+  }
+
+  const finalLocalInventory = readProjectReferenceLocalInventory(ctx);
+  if (finalLocalInventory.raw !== localInventory.raw
+    || finalLocalInventory.fingerprint !== localInventory.fingerprint) {
+    throw new Error('Local project inventory changed during reference verification.');
+  }
+  return [...remoteSnapshots, ...localInventory.projects];
 }
 
 function cacheProjectLocally(ctx, project) {
@@ -190,26 +392,28 @@ function cacheProjectLocally(ctx, project) {
   writeLocalProjectMap(ctx.storage, map, ctx.logger);
 }
 
-function handleGetProjectFallback(ctx, id, error) {
+function handleGetProjectFallback(ctx, id, error, options = {}) {
   if (error instanceof StorageUnavailableError) {
     const item = readLocalProjectMap(ctx.storage, ctx.localCache, ctx.logger)[id];
-    return item && !item.deletedAt ? item : null;
+    return item && (options.includeDeleted || !item.deletedAt) ? item : null;
   }
   if (error?.code === 'PROJECT_NOT_FOUND' || error?.status === 404) {
     const cached = readLocalProjectMap(ctx.storage, ctx.localCache, ctx.logger)[id];
-    return cached?.localOnly && !cached.deletedAt ? cached : null;
+    return cached?.localOnly && (options.includeDeleted || !cached.deletedAt) ? cached : null;
   }
   throw error;
 }
 
-async function getProjectFromRepo(ctx, id) {
-  const url = buildStorageApiUrl(ctx.baseUrl, `/projects/${encodeURIComponent(id)}`);
+async function getProjectFromRepo(ctx, id, options = {}) {
+  const query = options.includeDeleted ? '?includeDeleted=true' : '';
+  const url = buildStorageApiUrl(ctx.baseUrl, `/projects/${encodeURIComponent(id)}${query}`);
   try {
     const { data } = await requestStorageJson({ fetchImpl: ctx.fetchImpl, url });
     if (data?.project) cacheProjectLocally(ctx, data.project);
     return data?.project ?? null;
   } catch (error) {
-    return handleGetProjectFallback(ctx, id, error);
+    if (options.requireAuthoritative) throw error;
+    return handleGetProjectFallback(ctx, id, error, options);
   }
 }
 
@@ -231,12 +435,25 @@ function buildNormalizedProject(project, localMap, id) {
     updatedAt: now,
     deletedAt: null,
   });
-  return { ...normalized, terminology, exportHistory };
+  return {
+    ...normalized,
+    sourceAssetId: project.sourceAssetId || project.sourceAsset?.id || null,
+    ...(project.sourceAsset ? { sourceAsset: project.sourceAsset } : {}),
+    terminology,
+    exportHistory,
+  };
 }
 
 function saveProjectOfflineFallback(ctx, normalized, isCreated) {
   const map = readLocalProjectMap(ctx.storage, ctx.localCache, ctx.logger);
-  const prevRev = map[normalized.id]?.revision;
+  const previous = map[normalized.id];
+  if (previous?.deletedAt) {
+    throw new ConflictError(`Project ${normalized.id} was deleted and must be restored before it can be saved.`, {
+      code: 'PROJECT_DELETED',
+      currentRevision: previous.revision,
+    });
+  }
+  const prevRev = previous?.revision;
   const revision = normalized.revision || (isCreated ? 1 : (Number(prevRev || 1) + 1));
   const saved = { ...normalized, id: normalized.id, revision, localOnly: true };
   map[normalized.id] = saved;
@@ -274,7 +491,16 @@ function createProjectOffline(ctx, normalized, localMap) {
   return saveProjectOfflineFallback(ctx, normalized, true);
 }
 
-async function createProjectInRepo(ctx, project) {
+function readConfirmedWrite(response, normalized, options) {
+  const project = response?.data?.project;
+  if (options.requireAuthoritative && (project?.id !== normalized.id
+    || !Number.isSafeInteger(project?.revision) || project.revision < 1)) {
+    throw new Error('Project storage did not confirm the saved project and its revision.');
+  }
+  return { ...(project || normalized), localOnly: false };
+}
+
+async function createProjectInRepo(ctx, project, options = {}) {
   if (!project || typeof project !== 'object' || Array.isArray(project)) {
     throw new ValidationError('Project snapshot is required.', 'project', 'INVALID_PROJECT_RECORD');
   }
@@ -284,12 +510,12 @@ async function createProjectInRepo(ctx, project) {
   const url = buildStorageApiUrl(ctx.baseUrl, '/projects');
   try {
     const res = await requestStorageJson({ fetchImpl: ctx.fetchImpl, url, options: { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(normalized) } });
-    const saved = { ...(res?.data?.project || normalized), localOnly: false };
+    const saved = readConfirmedWrite(res, normalized, options);
     cacheProjectLocally(ctx, saved);
     return { project: saved, isCreated: true };
   } catch (error) {
     handleProjectConflictError(error);
-    if (!(error instanceof StorageUnavailableError)) throw error;
+    if (options.requireAuthoritative || !(error instanceof StorageUnavailableError)) throw error;
     return createProjectOffline(ctx, normalized, localMap);
   }
 }
@@ -332,12 +558,12 @@ async function saveProjectToRepo(ctx, projectOrId, snapshotOrOptions = {}, maybe
   const headers = buildRevisionHeaders(options, { 'content-type': 'application/json' });
   try {
     const res = await requestStorageJson({ fetchImpl: ctx.fetchImpl, url, options: { method: 'PUT', headers, body: JSON.stringify(normalized) } });
-    const saved = { ...(res?.data?.project || normalized), localOnly: false };
+    const saved = readConfirmedWrite(res, normalized, options);
     cacheProjectLocally(ctx, saved);
     return { project: saved, isCreated: res.status === 201 };
   } catch (error) {
     handleProjectConflictError(error);
-    if (!(error instanceof StorageUnavailableError)) throw error;
+    if (options.requireAuthoritative || !(error instanceof StorageUnavailableError)) throw error;
     assertOfflineRevisionMatch(localMap[normalized.id], options.expectedRevision);
     return saveProjectOfflineFallback(ctx, normalized, !localMap[normalized.id]);
   }
@@ -407,7 +633,7 @@ async function deleteProjectFromRepo(ctx, id, options = {}) {
  * Creates a project repository backed by `/api/v1/projects` with a localStorage fallback
  * when the Docker storage container is temporarily offline.
  * Inputs: `{ baseUrl, fetchImpl, storage, logger }`.
- * Outputs: `{ listProjects, getProject, saveProject, createProject, duplicateProject, restoreProject, deleteProject }`.
+ * Outputs include normal offline browsing plus a strict, complete voice-reference inventory.
  * Side effects: persists projects to localStorage on offline fallback; logs structured details.
  * Failure modes: logs errors without swallowing silently; surfaces storage failures to callers.
  * @param {{ baseUrl?: string, fetchImpl?: typeof fetch, storage?: Storage, logger?: object }} [deps] - Repository deps.
@@ -424,10 +650,11 @@ export function createHttpProjectRepository({
   const ctx = { baseUrl, fetchImpl, storage, localCache, logger };
   return {
     listProjects: query => listProjectsFromRepo(ctx, query),
-    getProject: id => getProjectFromRepo(ctx, id),
+    getProject: (id, options) => getProjectFromRepo(ctx, id, options),
+    loadProjectReferenceInventory: () => loadProjectReferenceInventory(ctx),
     saveProject: (projectOrId, snapshotOrOptions, maybeOptions) =>
       saveProjectToRepo(ctx, projectOrId, snapshotOrOptions, maybeOptions),
-    createProject: project => createProjectInRepo(ctx, project),
+    createProject: (project, options) => createProjectInRepo(ctx, project, options),
     duplicateProject: (id, options) => duplicateProjectInRepo(ctx, id, options),
     restoreProject: (id, options) => restoreProjectInRepo(ctx, id, options),
     deleteProject: (id, options) => deleteProjectFromRepo(ctx, id, options),

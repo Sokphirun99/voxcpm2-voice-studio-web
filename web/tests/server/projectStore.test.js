@@ -364,3 +364,109 @@ test('projectStore persists exportHistory across save, disk reload, update, and 
     assert.equal(reloaded.exportHistory[0].filename, 'take-0-dubbed.mp4');
   });
 });
+
+test('projectStore paginates and sorts by title with a deterministic ID tie-break', async () => {
+  await withTempProjectStore(async ({ store }) => {
+    await store.saveProject(TEST_UUID_3, { type: 'tts', name: 'Zulu' });
+    await store.saveProject(TEST_UUID_1, { type: 'tts', name: 'Alpha' });
+    await store.saveProject(TEST_UUID_2, { type: 'tts', name: 'Alpha' });
+
+    const firstPage = await store.listProjects({ sort: 'title', limit: 2, offset: 0 });
+    assert.deepEqual(firstPage.items.map(project => project.id), [TEST_UUID_1, TEST_UUID_2]);
+    assert.equal(firstPage.total, 3);
+    assert.equal(firstPage.limit, 2);
+    assert.equal(firstPage.offset, 0);
+    assert.equal(firstPage.hasMore, true);
+
+    const secondPage = await store.listProjects({ sort: 'title', limit: 2, offset: 2 });
+    assert.deepEqual(secondPage.items.map(project => project.id), [TEST_UUID_3]);
+    assert.equal(secondPage.hasMore, false);
+  });
+});
+
+test('projectStore refuses to resurrect soft-deleted projects, lists deletedOnly, and restores with a new revision', async () => {
+  await withTempProjectStore(async ({ store, projectsDir }) => {
+    const created = await store.saveProject(TEST_UUID_1, {
+      type: 'tts',
+      name: 'Nightly Khmer News',
+      payload: { script: 'ព័ត៌មានពេលយប់' },
+    });
+    assert.equal(created.project.revision, 1);
+
+    assert.equal(await store.deleteProject(TEST_UUID_1, { expectedRevision: 1 }), true);
+    const deletedRecord = await store.getProject(TEST_UUID_1, { includeDeleted: true });
+    assert.equal(deletedRecord.revision, 2);
+    assert.ok(deletedRecord.deletedAt);
+
+    await assert.rejects(
+      async () => store.saveProject(TEST_UUID_1, { type: 'tts', name: 'Zombie Write', payload: { script: 'should fail' } }),
+      error => error instanceof ConflictError && error.code === 'PROJECT_DELETED'
+    );
+    await assert.rejects(
+      async () => store.createProject({ id: TEST_UUID_1, type: 'tts', name: 'Recreate' }),
+      error => error instanceof ConflictError && error.code === 'PROJECT_ALREADY_EXISTS'
+    );
+
+    const activeList = await store.listProjects();
+    assert.equal(activeList.total, 0);
+    const deletedList = await store.listProjects({ deletedOnly: true });
+    assert.equal(deletedList.total, 1);
+    assert.equal(deletedList.items[0].id, TEST_UUID_1);
+    assert.ok(deletedList.items[0].deletedAt);
+
+    const restored = await store.restoreProject(TEST_UUID_1);
+    assert.equal(restored.project.deletedAt, null);
+    assert.equal(restored.project.revision, 3);
+    assert.equal((await store.listProjects()).total, 1);
+
+    const savedAgain = await store.saveProject(TEST_UUID_1, {
+      type: 'tts',
+      name: 'Named Again',
+      payload: { script: 'ព័ត៌មានថ្មី' },
+    });
+    assert.equal(savedAgain.project.revision, 4);
+    assert.equal(savedAgain.project.name, 'Named Again');
+
+    const restarted = createProjectStore({ projectsDir });
+    const reloaded = await restarted.getProject(TEST_UUID_1);
+    assert.equal(reloaded.revision, 4);
+    assert.equal(reloaded.deletedAt, null);
+  });
+});
+
+test('projectStore duplicateProject produces an independent record without deleted or worker identity', async () => {
+  await withTempProjectStore(async ({ store }) => {
+    const original = await store.saveProject(TEST_UUID_1, {
+      type: 'tts',
+      name: 'Original Episode',
+      payload: { script: 'សួស្តីពិភពលោក' },
+      segments: [{ id: 'seg-1', text: 'សួស្តី' }],
+    });
+    const copy = await store.duplicateProject(TEST_UUID_1, { title: 'Independent Copy' });
+
+    assert.ok(copy.project.id);
+    assert.notEqual(copy.project.id, original.project.id);
+    assert.equal(copy.project.revision, 1);
+    assert.equal(copy.project.name, 'Independent Copy');
+    assert.equal(copy.project.deletedAt, null);
+    assert.equal(copy.project.payload.script, 'សួស្តីពិភពលោក');
+    assert.equal(copy.project.segments[0].text, 'សួស្តី');
+    assert.equal(copy.project.workerSessionId, undefined);
+
+    await store.saveProject(copy.project.id, {
+      type: 'tts',
+      name: 'Copy Edited',
+      payload: { script: 'Edited copy only' },
+      segments: [{ id: 'seg-1', text: 'Edited copy only' }],
+    });
+    const originalAfterCopyEdit = await store.getProject(TEST_UUID_1);
+    assert.equal(originalAfterCopyEdit.name, 'Original Episode');
+    assert.equal(originalAfterCopyEdit.payload.script, 'សួស្តីពិភពលោក');
+
+    assert.equal(await store.deleteProject(copy.project.id), true);
+    assert.ok(await store.getProject(TEST_UUID_1), 'Deleting the copy must not delete the original');
+    assert.equal(await store.getProject(copy.project.id), null);
+
+    assert.equal(await store.duplicateProject(copy.project.id), null, 'Deleted projects cannot be duplicated');
+  });
+});

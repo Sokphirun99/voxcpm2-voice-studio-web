@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from cleanup_cache import cleanup_hf_cache, select_target_repos
+from cleanup_cache import cleanup_hf_cache, select_active_onnx_paths, select_target_repos
 
 
 def _create_fake_hf_repo(hub_dir: Path, repo_type: str, repo_id: str, payload_bytes: bytes, commit_hash: str) -> Path:
@@ -64,3 +64,9 @@ def test_cleanup_hf_cache_preserves_unrelated_and_respects_scope(tmp_path: Path)
 def test_cleanup_hf_cache_handles_missing_directory(tmp_path: Path) -> None:
     report = cleanup_hf_cache("unused", dry_run=False, cache_dir=tmp_path / "missing")
     assert report == {"scope": "unused", "dryRun": False, "freedBytes": 0, "freedMiB": 0.0, "repos": []}
+
+
+def test_active_onnx_paths_register_silero_vad_and_diarization() -> None:
+    onnx_paths = select_active_onnx_paths()
+    assert ("vad", "silero_vad.onnx") in onnx_paths
+    assert ("diarization", "gtcrn_simple.onnx") in onnx_paths

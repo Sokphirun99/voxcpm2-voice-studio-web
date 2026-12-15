@@ -428,3 +428,32 @@ test('createQueuedProductionJob strips spoofed lifecycle fields, worker ownershi
   assert.equal(merged[0].takes[1].isSelected, true);
   assert.equal(merged[0].status, 'ready');
 });
+
+test('item completion and job completion reject a worker that lost ownership, while legacy records without an owner still finish', () => {
+  const base = createProductionJob({
+    id: JOB_ID,
+    type: 'tts_batch',
+    title: 'Ownership Guard',
+    items: [{ itemId: 'seg-1', segmentId: 'seg-1', label: 'Seg 1' }],
+  });
+  const owned = transitionToRunning(transitionToPreparing(base, { workerSessionId: 'tab-a' }), { workerSessionId: 'tab-a' });
+  const running = markJobItemRunning(owned, 'seg-1', { workerSessionId: 'tab-a' });
+
+  assert.throws(
+    () => markJobItemCompleted(running, { itemId: 'seg-1', workerSessionId: 'tab-b', outputAssetId: ASSET_ID_1 }),
+    err => err instanceof ConflictError && err.code === 'WORKER_SESSION_MISMATCH'
+  );
+  assert.throws(
+    () => completeProductionJob({ ...running, items: running.items.map(item => ({ ...item, status: 'completed' })) }, { workerSessionId: 'tab-b' }),
+    err => err instanceof ConflictError && err.code === 'WORKER_SESSION_MISMATCH'
+  );
+
+  // Callers that do not supply a worker id (synthetic/legacy records) keep working.
+  const completedLegacy = markJobItemCompleted(running, { itemId: 'seg-1', outputAssetId: ASSET_ID_1, takeId: 'take-1' });
+  assert.equal(completedLegacy.items[0].status, 'completed');
+  assert.equal(completeProductionJob(completedLegacy).status, JOB_STATUS.COMPLETED);
+
+  // The rightful owner still finishes normally.
+  const completedByOwner = markJobItemCompleted(running, { itemId: 'seg-1', workerSessionId: 'tab-a', outputAssetId: ASSET_ID_1, takeId: 'take-1' });
+  assert.equal(completeProductionJob(completedByOwner, { workerSessionId: 'tab-a' }).status, JOB_STATUS.COMPLETED);
+});

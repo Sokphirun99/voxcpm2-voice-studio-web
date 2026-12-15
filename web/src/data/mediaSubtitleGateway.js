@@ -9,6 +9,7 @@ const TRANSCRIBE_ENDPOINT = '/media_api/transcribe';
 const TRANSLATE_ENDPOINT = '/media_api/translate';
 const BURN_ENDPOINT = '/media_api/burn';
 const VERIFY_SPEECH_ENDPOINT = '/media_api/verify-speech';
+const VERIFY_VOICE_ENDPOINT = '/media_api/verify-voice';
 const DUB_ENDPOINT = '/media_api/dub';
 const HEALTH_TIMEOUT_MS = 3000;
 const MODEL_READINESS_DEFAULTS = Object.freeze({
@@ -80,10 +81,10 @@ async function readHttpErrorDetail(response, fallback) {
 
 /**
  * Builds the multipart FormData payload for video transcription + speaker diarization.
- * @param {object} spec - Upload file and analysis options.
+ * @param {object} spec - Upload file and analysis options (including opt-in `separateVocals`).
  * @returns {FormData} Multipart form payload.
  */
-function buildTranscribeFormData({ file, language = 'auto', numSpeakers = 0, diarize = true, translateTo = '', translateToKhmer = false, doubleCheck = false, terminology = null }) {
+function buildTranscribeFormData({ file, language = 'auto', numSpeakers = 0, diarize = true, translateTo = '', translateToKhmer = false, doubleCheck = false, separateVocals = false, terminology = null }) {
   const form = new FormData();
   const target = String(translateTo || '').trim() || (translateToKhmer ? 'km' : '');
   form.append('file', file, file?.name || 'video.mp4');
@@ -92,6 +93,7 @@ function buildTranscribeFormData({ file, language = 'auto', numSpeakers = 0, dia
   form.append('diarize', String(Boolean(diarize)));
   form.append('translate_to', target);
   form.append('double_check', String(Boolean(doubleCheck)));
+  form.append('separate_vocals', String(Boolean(separateVocals)));
   if (Array.isArray(terminology) && terminology.length > 0) {
     form.append('terminology', JSON.stringify(terminology));
   }
@@ -108,6 +110,21 @@ function buildVerifySpeechFormData({ blob, expectedText, language = 'km', fileNa
   form.append('file', blob, fileName || 'speech.wav');
   form.append('expected_text', String(expectedText || ''));
   form.append('language', language || 'km');
+  return form;
+}
+
+/**
+ * Builds the multipart form payload for locked voice identity and audio-health verification.
+ * @param {object} spec - Reference/candidate audio and verification options.
+ * @returns {FormData} Multipart payload for `/media_api/verify-voice`.
+ */
+function buildVerifyVoiceFormData({ referenceBlob, candidateBlob, expectedText = '', language = 'km', checkWords = false }) {
+  const form = new FormData();
+  form.append('reference_file', referenceBlob, 'voice-reference.wav');
+  form.append('candidate_file', candidateBlob, 'voice-candidate.wav');
+  form.append('expected_text', String(expectedText || ''));
+  form.append('language', language || 'km');
+  form.append('check_words', String(Boolean(checkWords)));
   return form;
 }
 
@@ -136,13 +153,14 @@ function appendOptionalDubSubtitles(form, subtitleMode, subtitles) {
 
 /**
  * Builds the multipart FormData payload for time-aligned dubbed MP4 export (`/media_api/dub`).
- * @param {object} spec - Dub export inputs (`jobId`, `clips`, `originalAudioMode`, `audioLanguage`, `mixSettings`, `subtitleMode`, `subtitles`).
+ * @param {object} spec - Dub export inputs (`jobId`, `clips`, `originalAudioMode`, `originalAudioSource`, `audioLanguage`, `mixSettings`, `subtitleMode`, `subtitles`).
  * @returns {FormData} Multipart payload containing jobId, audio/subtitle modes, gains, metadata JSON, and WAV files.
  */
 function buildDubVideoFormData({
   jobId,
   clips = [],
   originalAudioMode = 'duck',
+  originalAudioSource = 'full',
   audioLanguage = '',
   mixSettings = null,
   subtitleMode = 'none',
@@ -151,6 +169,7 @@ function buildDubVideoFormData({
   const form = new FormData();
   form.append('jobId', String(jobId || ''));
   form.append('originalAudioMode', String(originalAudioMode || 'duck'));
+  form.append('originalAudioSource', String(originalAudioSource || 'full'));
   const cleanAudioLanguage = String(audioLanguage || '').trim();
   if (cleanAudioLanguage) form.append('audioLanguage', cleanAudioLanguage);
   appendOptionalDubMixFields(form, mixSettings);
@@ -173,7 +192,7 @@ function buildDubVideoFormData({
 /**
  * Creates the local Video Subtitle Gateway backed by `/media_api`.
  * Inputs: optional `{ fetchImpl, logger }`.
- * Outputs: `{ checkHealth, transcribeVideo, translateSegments, burnSubtitles, verifySpeech, exportDubbedVideo }`.
+ * Outputs: `{ checkHealth, transcribeVideo, translateSegments, burnSubtitles, verifySpeech, verifyVoice, exportDubbedVideo }`.
  * Side effects: performs HTTP multipart/JSON calls against `/media_api`.
  * Failure modes: throws SynthesisCancelledError on abort or SynthesisError on network/server failure.
  * @param {{ fetchImpl?: typeof fetch, logger?: { error?: Function, warn?: Function } }} [deps] - Gateway dependencies.
@@ -192,6 +211,7 @@ export function createMediaSubtitleGateway({ fetchImpl = globalThis.fetch, logge
           online: true,
           burnInSupported: Boolean(data?.burnInSupported),
           diarizationReady: Boolean(data?.diarizationReady),
+          vocalSeparatorReady: Boolean(data?.vocalSeparatorReady),
           models: normalizeModelReadiness(data?.models),
         };
       } catch (err) {
@@ -298,10 +318,28 @@ export function createMediaSubtitleGateway({ fetchImpl = globalThis.fetch, logge
       }
     },
 
+    async verifyVoice({ referenceBlob, candidateBlob, expectedText = '', language = 'km', checkWords = false, signal }) {
+      try {
+        const res = await fetchImpl(VERIFY_VOICE_ENDPOINT, {
+          method: 'POST',
+          body: buildVerifyVoiceFormData({ referenceBlob, candidateBlob, expectedText, language, checkWords }),
+          signal,
+        });
+        if (!res.ok) throw new SynthesisError(await readHttpErrorDetail(res, 'Could not verify locked voice match'), { status: res.status });
+        return await res.json();
+      } catch (err) {
+        if (isAbortError(err)) throw new SynthesisCancelledError('Voice verification cancelled.');
+        if (err instanceof SynthesisError) throw err;
+        logger?.error?.('mediaSubtitleGateway.verifyVoice', err);
+        throw new SynthesisError('Could not reach the local voice verification service on port 8810.');
+      }
+    },
+
     async exportDubbedVideo({
       jobId,
       clips = [],
       originalAudioMode = 'duck',
+      originalAudioSource = 'full',
       audioLanguage = '',
       mixSettings = null,
       subtitleMode = 'none',
@@ -315,6 +353,7 @@ export function createMediaSubtitleGateway({ fetchImpl = globalThis.fetch, logge
             jobId,
             clips,
             originalAudioMode,
+            originalAudioSource,
             audioLanguage,
             mixSettings,
             subtitleMode,

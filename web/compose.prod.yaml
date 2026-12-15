@@ -22,11 +22,13 @@ services:
     build:
       context: .
       target: prod
+      args:
+        VITE_VOXCPM_MODEL_VERSION: ${VITE_VOXCPM_MODEL_VERSION:-VoxCPM2}
     depends_on:
       storage:
         condition: service_healthy
     ports:
-      - "${VOICE_STUDIO_BIND:-0.0.0.0}:${VOICE_STUDIO_PORT:-8087}:80"
+      - "${VOICE_STUDIO_BIND:-127.0.0.1}:${VOICE_STUDIO_PORT:-8087}:80"
     healthcheck:
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/"]
       interval: 30s

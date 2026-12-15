@@ -9,10 +9,15 @@ import {
   inspectWavBuffer,
   tryReadWavDurationSeconds,
 } from './wavCodec.js';
+import { assertMatchingWaveFormats, assertPcmFormat } from './wavValidation.js';
+export {
+  EXPECTED_AUDIO_FORMAT,
+  EXPECTED_BITS_PER_SAMPLE,
+  assertMatchingWaveFormats,
+  assertPcmFormat,
+} from './wavValidation.js';
 
 export const DEFAULT_ASSEMBLY_PAUSE_SECONDS = 0.2;
-export const EXPECTED_AUDIO_FORMAT = 1; // PCM
-export const EXPECTED_BITS_PER_SAMPLE = 16;
 export const DEFAULT_NARRATION_FILENAME = 'voxcpm2-assembled-narration.wav';
 
 const MS_PER_SECOND = 1000;
@@ -66,53 +71,6 @@ export function assertCompleteSegments(segments) {
     throw new ValidationError(formatMissingTakesMessage(omitted), 'segments', 'MISSING_SEGMENT_TAKE');
   }
   return active;
-}
-
-/**
- * Validates PCM encoding and bit depth of parsed WAV format metadata.
- * Inputs: parsed format info and 0-based segment index.
- * Outputs: none.
- * Side effects: none.
- * Failure modes: throws SynthesisError on non-PCM or unsupported bit depth.
- * @param {object} info - WAV format metadata.
- * @param {number} index - 0-based segment index.
- */
-export function assertPcmFormat(info, index) {
-  if (info.audioFormat !== EXPECTED_AUDIO_FORMAT) {
-    throw new SynthesisError(`Segment #${index + 1} is not PCM audio.`, { code: 'WAV_FORMAT_MISMATCH' });
-  }
-  if (info.bitsPerSample !== EXPECTED_BITS_PER_SAMPLE) {
-    throw new SynthesisError(
-      `Segment #${index + 1} has unsupported bit depth: expected ${EXPECTED_BITS_PER_SAMPLE}-bit PCM, got ${info.bitsPerSample}-bit.`,
-      { code: 'WAV_FORMAT_MISMATCH' }
-    );
-  }
-}
-
-/**
- * Validates that current segment format matches baseline sample rate, channels, and bit depth.
- * Inputs: base format info, current format info, 0-based index.
- * Outputs: none.
- * Side effects: none.
- * Failure modes: throws SynthesisError with exact mismatch details.
- * @param {object} base - Baseline format info.
- * @param {object} current - Current segment format info.
- * @param {number} index - 0-based segment index.
- */
-export function assertMatchingWaveFormats(base, current, index) {
-  assertPcmFormat(current, index);
-  if (current.sampleRate !== base.sampleRate) {
-    throw new SynthesisError(
-      `Segment #${index + 1} has mismatched sample rate: expected ${base.sampleRate} Hz, received ${current.sampleRate} Hz.`,
-      { code: 'WAV_FORMAT_MISMATCH' }
-    );
-  }
-  if (current.numChannels !== base.numChannels) {
-    throw new SynthesisError(
-      `Segment #${index + 1} has mismatched channels: expected ${base.numChannels}, received ${current.numChannels}.`,
-      { code: 'WAV_FORMAT_MISMATCH' }
-    );
-  }
 }
 
 /**

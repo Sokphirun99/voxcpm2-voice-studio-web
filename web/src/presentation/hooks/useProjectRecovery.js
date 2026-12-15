@@ -11,8 +11,7 @@ import {
 } from '../../domain/projectRecovery.js';
 import {
   clearProjectDraft,
-  getProjectDraft,
-  saveLastActiveProject,
+  getProjectDrafts,
 } from '../../data/projectRecoveryStorage.js';
 
 async function checkAssetExists(assetRepository, assetId, logger) {
@@ -49,57 +48,166 @@ async function scanMissingAssets(project, assetRepository, logger, verifiedIds =
   return assessAssetIntegrity(project, statuses);
 }
 
-function executeUploadedRelink(ctx, file, uploaded) {
+async function executeUploadedRelink(ctx, file, uploaded, isCurrent) {
   const { currentProject, targetRef, projectRepository, onProjectUpdated, onNotify } = ctx;
   const updated = relinkProjectAsset(currentProject, targetRef.assetId, uploaded.asset);
-  void projectRepository?.saveProject?.(updated);
-  onProjectUpdated?.(updated);
+  if (typeof projectRepository?.saveProject !== 'function') {
+    throw new Error('Project storage is unavailable; the saved asset association was not changed.');
+  }
+  const saveResult = await projectRepository.saveProject(
+    updated,
+    currentProject.revision ? { expectedRevision: currentProject.revision } : {}
+  );
+  const savedProject = saveResult?.project || saveResult;
+  if (!savedProject?.id || savedProject.id !== currentProject.id) {
+    throw new Error('Project storage did not confirm the re-linked asset. The previous association remains active.');
+  }
+  if (!isCurrent?.()) return null;
+  onProjectUpdated?.(savedProject);
   onNotify?.({ type: 'success', message: `Re-linked asset: ${file.name}` });
-  return updated;
+  return savedProject;
 }
 
-function clearDraftAndNotify({ projectId, workspace, storageOpt, logger, setBanner, onNotify, msg }) {
-  clearProjectDraft({ projectId, workspace, storage: storageOpt, logger });
-  setBanner(false);
-  onNotify?.({ type: 'info', message: msg });
+export async function saveRecoverableDraftCopy({ draft, projectRepository } = {}) {
+  if (!draft?.snapshot) return null;
+  const create = projectRepository?.createProject;
+  const save = projectRepository?.saveProject;
+  if (typeof create !== 'function' && typeof save !== 'function') {
+    throw new Error('Project storage is unavailable; the recoverable draft was not changed.');
+  }
+  const baseTitle = String(draft.snapshot.title || draft.snapshot.name || 'Untitled project');
+  const snapshot = {
+    ...draft.snapshot,
+    id: '',
+    title: `Recovered draft - ${baseTitle}`.slice(0, 200),
+    revision: undefined,
+    createdAt: undefined,
+    updatedAt: undefined,
+    deletedAt: null,
+  };
+  const options = draft.conflict ? { requireAuthoritative: true } : undefined;
+  const result = typeof create === 'function'
+    ? await create(snapshot, options)
+    : await save(snapshot, options);
+  const saved = result?.project || result;
+  if (!saved?.id || (draft.conflict && (saved.localOnly === true
+    || !Number.isSafeInteger(saved.revision) || saved.revision < 1))) {
+    throw new Error('Project storage did not confirm the recovered draft. The original draft remains available.');
+  }
+  return saved;
 }
 
-function useDraftState({ projectId, workspace, storageOpt, logger, onRestoreDraft, onNotify }) {
-  const [recoveredDraft, setRecoveredDraft] = useState(null);
-  const [showDraftBanner, setShowDraftBanner] = useState(false);
+function useDraftState({ projectId, workspace, storageOpt, logger, onRestoreDraft, onNotify, projectRepository }) {
+  const scope = `${workspace}:${projectId || 'new'}`;
+  const [offer, setOffer] = useState(null);
+  const ordinary = offer?.scope === scope ? offer.ordinary : null;
+  const conflict = offer?.scope === scope ? offer.conflict : null;
+  const preservedDraftKeysRef = useRef(new Set());
   const checkForDraft = useCallback(confirmed => {
-    const draft = getProjectDraft({ projectId, workspace, storage: storageOpt, logger });
-    const shouldOffer = shouldOfferDraftRecovery({ draft, confirmedProject: confirmed });
-    setRecoveredDraft(shouldOffer ? draft : null);
-    setShowDraftBanner(shouldOffer);
-  }, [projectId, workspace, storageOpt, logger]);
-  const restoreDraft = useCallback(() => {
-    if (!recoveredDraft?.snapshot) return;
-    onRestoreDraft?.(recoveredDraft.snapshot);
-    clearDraftAndNotify({ projectId, workspace, storageOpt, logger, setBanner: setShowDraftBanner, onNotify, msg: 'Unsaved draft restored.' });
-  }, [recoveredDraft, onRestoreDraft, projectId, workspace, storageOpt, logger, onNotify]);
-  const discardDraft = useCallback(() => {
-    clearDraftAndNotify({ projectId, workspace, storageOpt, logger, setBanner: setShowDraftBanner, onNotify, msg: 'Unsaved draft discarded.' });
-  }, [projectId, workspace, storageOpt, logger, onNotify]);
-  return { recoveredDraft, showDraftBanner, checkForDraft, restoreDraft, discardDraft };
+    const drafts = getProjectDrafts({ projectId, workspace, storage: storageOpt, logger });
+    setOffer({
+      scope,
+      ordinary: shouldOfferDraftRecovery({ draft: drafts.ordinary, confirmedProject: confirmed }) ? drafts.ordinary : null,
+      conflict: shouldOfferDraftRecovery({ draft: drafts.conflict, confirmedProject: confirmed }) ? drafts.conflict : null,
+    });
+  }, [scope, projectId, workspace, storageOpt, logger]);
+
+  const hideDraft = useCallback((type, draft) => {
+    setOffer(current => current?.scope === scope && current[type] === draft
+      ? { ...current, [type]: null }
+      : current);
+  }, [scope]);
+
+  const clearDraft = useCallback((type, draft) => {
+    const cleared = clearProjectDraft({
+      projectId: draft.projectId || null,
+      workspace: draft.workspace || workspace,
+      conflict: type === 'conflict',
+      storage: storageOpt,
+      logger,
+    });
+    if (cleared) hideDraft(type, draft);
+    else onNotify?.({ type: 'error', message: 'The recovery copy could not be removed from storage.' });
+    return cleared;
+  }, [workspace, storageOpt, logger, hideDraft, onNotify]);
+
+  const restoreDraft = useCallback((type = 'ordinary') => {
+    const draft = type === 'conflict' ? conflict : ordinary;
+    if (!draft?.snapshot || !onRestoreDraft) return;
+    onRestoreDraft(draft.snapshot);
+    if (type === 'conflict') {
+      hideDraft(type, draft);
+      onNotify?.({ type: 'info', message: 'Conflict edits were restored. The preserved copy remains available until you discard it.' });
+    } else {
+      hideDraft(type, draft);
+      onNotify?.({ type: 'info', message: 'Unsaved draft restored.' });
+    }
+  }, [ordinary, conflict, onRestoreDraft, hideDraft, onNotify]);
+
+  const discardDraft = useCallback((type = 'ordinary') => {
+    const draft = type === 'conflict' ? conflict : ordinary;
+    if (draft && clearDraft(type, draft)) {
+      onNotify?.({ type: 'info', message: type === 'conflict' ? 'Preserved conflict copy discarded.' : 'Unsaved draft discarded.' });
+    }
+  }, [ordinary, conflict, clearDraft, onNotify]);
+
+  const preserveDraftForNewProject = useCallback(async () => {
+    for (const [type, draft] of [['ordinary', ordinary], ['conflict', conflict]]) {
+      if (!draft?.snapshot) continue;
+      const key = `${scope}:${type}:${draft.timestamp || ''}`;
+      if (!preservedDraftKeysRef.current.has(key)) {
+        const saved = await saveRecoverableDraftCopy({ draft, projectRepository });
+        if (!saved) return false;
+        preservedDraftKeysRef.current.add(key);
+      }
+      if (!clearDraft(type, draft)) return false;
+      onNotify?.({
+        kind: 'success',
+        title: 'Recoverable draft saved',
+        message: 'The recovered draft was saved as a separate project before starting a new one.',
+      });
+    }
+    return true;
+  }, [ordinary, conflict, scope, projectRepository, clearDraft, onNotify]);
+
+  return {
+    recoveredDraft: ordinary,
+    recoveredConflictDraft: conflict,
+    showDraftBanner: Boolean(ordinary || conflict),
+    checkForDraft,
+    restoreDraft,
+    discardDraft,
+    preserveDraftForNewProject,
+  };
 }
 
 async function executeUploadAndRelink(opts) {
-  const { file, missingAssets, assetRepository, projectId, currentProject, projectRepository, onProjectUpdated, onNotify, logger, setMissingAssets, setShowBanner } = opts;
+  const { file, missingAssets, assetRepository, projectId, currentProject, projectRepository, onProjectUpdated, onNotify, logger, setMissingAssets, setShowBanner, isCurrent } = opts;
   const targetRef = missingAssets[0];
   try {
-    const bytes = new Uint8Array(await file.arrayBuffer());
+    const bytes = typeof Blob !== 'undefined' && file instanceof Blob
+      ? file
+      : new Uint8Array(await file.arrayBuffer());
     const uploaded = await assetRepository.uploadAsset({
       bytes, fileName: file.name, kind: targetRef.kind || 'other',
       mimeType: file.type || 'application/octet-stream', projectId,
     });
-    executeUploadedRelink({ currentProject, targetRef, projectRepository, onProjectUpdated, onNotify }, file, uploaded);
+    if (!isCurrent?.()) return false;
+    const saved = await executeUploadedRelink(
+      { currentProject, targetRef, projectRepository, onProjectUpdated, onNotify },
+      file,
+      uploaded,
+      isCurrent
+    );
+    if (!saved || !isCurrent?.()) return false;
     const remaining = missingAssets.slice(1);
     setMissingAssets(remaining);
     if (remaining.length === 0) setShowBanner(false);
+    return true;
   } catch (err) {
     logger?.error?.('useProjectRecovery.relinkFailed', err, { fileName: file.name });
-    onNotify?.({ type: 'error', message: 'Failed to re-link asset.' });
+    onNotify?.({ type: 'error', message: err?.message || 'Failed to re-link asset. The original project remains unchanged.' });
+    return false;
   }
 }
 
@@ -112,6 +220,7 @@ function useAssetIntegrityState({ projectId, assetRepository, projectRepository,
   if (lastProjectIdRef.current !== projectId) {
     lastProjectIdRef.current = projectId;
     verifiedIdsRef.current.clear();
+    scanSeqRef.current += 1;
   }
   const verifyAssets = useCallback(async project => {
     if (!project || !assetRepository) return;
@@ -132,6 +241,7 @@ function useAssetIntegrityState({ projectId, assetRepository, projectRepository,
         if (newId) verifiedIdsRef.current.add(newId);
         onProjectUpdated?.(updated);
       }, onNotify, logger, setMissingAssets, setShowBanner: setShowMissingAssetBanner,
+      isCurrent: () => lastProjectIdRef.current === projectId,
     });
   }, [missingAssets, assetRepository, projectId, projectRepository, onProjectUpdated, onNotify, logger]);
   return { missingAssets, showMissingAssetBanner, verifyAssets, relinkAssetFile, dismissMissingAssets: () => setShowMissingAssetBanner(false) };
@@ -155,12 +265,11 @@ export function useProjectRecovery(options = {}) {
   const { projectId = null, workspace = 'tts', currentProject = null, storage: storageOpt, logger, assetRepository } = options;
   const currentProjectRef = useRef(currentProject);
   currentProjectRef.current = currentProject;
-  const draft = useDraftState({ ...options, storageOpt });
+  const draft = useDraftState({ ...options, projectId, workspace, storageOpt });
   const integrity = useAssetIntegrityState(options);
 
   useEffect(() => {
     draft.checkForDraft(currentProject);
-    if (projectId) saveLastActiveProject({ projectId, workspace, storage: storageOpt, logger });
   }, [projectId, workspace]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const assetKey = useMemo(() => computeAssetKeys(currentProject), [currentProject]);
