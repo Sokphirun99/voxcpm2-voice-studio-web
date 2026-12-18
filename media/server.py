@@ -972,19 +972,26 @@ def create_app(services: MediaServices | None = None) -> FastAPI:
     @app.post("/prepare-video")
     async def prepare_video(file: UploadFile = File(...)) -> dict[str, Any]:
         """Restore an export job from saved media without running speech recognition."""
-        job = _create_job_safe(active_services.job_store, file.filename)
-        await _save_bounded_upload(file, job.source_video)
+        job: MediaJobPaths | None = None
+        completed = False
         try:
+            job = _create_job_safe(active_services.job_store, file.filename)
+            await _save_bounded_upload(file, job.source_video)
             if not await asyncio.to_thread(has_video_stream, job.source_video):
                 raise HTTPException(status_code=422, detail="A video stream is required for MP4 export.")
             width, height = await asyncio.to_thread(probe_video_dimensions, job.source_video)
+            has_audio = await asyncio.to_thread(has_audio_stream, job.source_video)
+            completed = True
             return {
                 "jobId": job.job_id,
                 "videoSize": {"width": width, "height": height},
-                "hasAudioStream": await asyncio.to_thread(has_audio_stream, job.source_video),
+                "hasAudioStream": has_audio,
             }
         except MediaProcessingError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
+        finally:
+            if job is not None and not completed:
+                shutil.rmtree(job.root, ignore_errors=True)
 
     @app.post("/transcribe")
     async def transcribe(

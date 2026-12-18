@@ -52,6 +52,32 @@ test('inspectWavBuffer and readWavDurationSeconds parse PCM headers accurately',
   assert.throws(() => inspectWavBuffer(new ArrayBuffer(12)), SynthesisError);
 });
 
+test('inspectWavBuffer rejects inconsistent blockAlign, byteRate, and bit-depth headers', async () => {
+  const valid = await makeTestWavBlob({ sampleRate: 48000, samples: [100, -100] }).arrayBuffer();
+  const badBlockAlign = valid.slice(0);
+  new DataView(badBlockAlign).setUint16(32, 4, true);
+  assert.throws(
+    () => inspectWavBuffer(badBlockAlign),
+    err => err instanceof SynthesisError && err.code === 'INVALID_WAV'
+  );
+  assert.equal(tryReadWavDurationSeconds(badBlockAlign), 0);
+
+  const badByteRate = valid.slice(0);
+  new DataView(badByteRate).setUint32(28, 44100, true);
+  assert.throws(
+    () => inspectWavBuffer(badByteRate),
+    err => err instanceof SynthesisError && err.code === 'INVALID_WAV'
+  );
+  assert.equal(tryReadWavDurationSeconds(badByteRate), 0);
+
+  const zeroBitDepth = valid.slice(0);
+  new DataView(zeroBitDepth).setUint16(34, 0, true);
+  assert.throws(
+    () => inspectWavBuffer(zeroBitDepth),
+    err => err instanceof SynthesisError && err.code === 'INVALID_WAV'
+  );
+});
+
 test('concatenateWavBlobs stitches multiple WAVs with frame-aligned silence gaps', async () => {
   const first = makeTestWavBlob({ sampleRate: 48000, samples: [1000, 2000] });
   const second = makeTestWavBlob({ sampleRate: 48000, samples: [3000, 4000] });

@@ -50,14 +50,44 @@ function resolveRequestId(req) {
 }
 
 /**
- * Extracts client IP identifier for rate limiting.
+ * Checks whether an address belongs to loopback, private, or link-local ranges where a reverse proxy may run.
+ * @param {string} rawAddress - Socket peer address.
+ * @returns {boolean} True when `X-Forwarded-For` can be trusted from this peer.
+ */
+function isTrustedProxyAddress(rawAddress) {
+  if (typeof rawAddress !== 'string') return false;
+  const address = rawAddress.trim().toLowerCase().replace(/^::ffff:/, '');
+  if (!address) return false;
+  if (address === '::1' || address === 'localhost') return true;
+  const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(address);
+  if (ipv4) {
+    const octets = ipv4.slice(1, 5).map(Number);
+    if (octets.some(part => !Number.isInteger(part) || part < 0 || part > 255)) return false;
+    const [a, b] = octets;
+    return a === 127
+      || a === 10
+      || (a === 172 && b >= 16 && b <= 31)
+      || (a === 192 && b === 168)
+      || (a === 169 && b === 254);
+  }
+  return address.startsWith('fc') || address.startsWith('fd') || address.startsWith('fe80:');
+}
+
+/**
+ * Extracts client IP identifier for rate limiting, trusting forwarded headers only from loopback/private proxies.
  * @param {import('node:http').IncomingMessage} req - HTTP request.
  * @returns {string} Client IP string.
  */
 function resolveClientIp(req) {
+  const peer = req.socket?.remoteAddress || 'local';
+  if (!isTrustedProxyAddress(peer)) return peer;
   const forwarded = req.headers['x-forwarded-for'];
-  if (typeof forwarded === 'string' && forwarded.trim()) return forwarded.split(',')[0].trim();
-  return req.socket?.remoteAddress || 'local';
+  if (typeof forwarded === 'string' && forwarded.trim()) {
+    const hops = forwarded.split(',').map(hop => hop.trim()).filter(Boolean);
+    const client = hops.at(-1);
+    if (client && client.length <= 64) return client;
+  }
+  return peer;
 }
 
 /**

@@ -30,3 +30,13 @@ test('Compose publishes the UI on loopback by default while dev Vite binds insid
   assert.match(prodCompose, /VOICE_STUDIO_BIND:-127\.0\.0\.1/);
   assert.match(devCompose, /VITE_HOST:\s*0\.0\.0\.0/);
 });
+
+test('Compose maps host.docker.internal so Linux Docker can reach the local engine and media services', async () => {
+  const [devCompose, prodCompose] = await Promise.all([
+    readFile(new URL('compose.yaml', WEB_ROOT), 'utf8'),
+    readFile(new URL('compose.prod.yaml', WEB_ROOT), 'utf8'),
+  ]);
+  const hostGatewayPattern = /extra_hosts:\s*\n\s*- "host\.docker\.internal:host-gateway"/;
+  assert.match(devCompose, hostGatewayPattern);
+  assert.match(prodCompose, hostGatewayPattern);
+});

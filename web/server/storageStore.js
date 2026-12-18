@@ -345,14 +345,28 @@ function saveAnchorRecord(ctx, { characterId: rawId, metadata, bytes, mimeType }
   const id = assertSafeEntityId(rawId, 'characterId');
   const validMime = validateAudioBytes({ bytes, mimeType });
   const sha256 = createHash('sha256').update(bytes).digest('hex');
-  const audioFile = `${id}.audio`;
+  // Content-addressed filename keeps previously committed bytes intact until catalog.json commits.
+  const audioFile = `${id}-${sha256}.audio`;
   return ctx.enqueueWrite(async () => {
     await ctx.init();
     const catalog = await loadCatalog(ctx.catalogPath);
-    await writeAtomicFile(resolveSafeAnchorPath(ctx.anchorsDir, audioFile), bytes);
-    const row = buildAnchorRow({ id, meta: metadata, mimeType: validMime, sizeBytes: bytes.byteLength, sha256, audioFile, existing: catalog.anchors[id] });
+    const previous = catalog.anchors[id];
+    const previousAudioFile = typeof previous?.audioFile === 'string' && previous.audioFile ? previous.audioFile : null;
+    const audioPath = resolveSafeAnchorPath(ctx.anchorsDir, audioFile);
+    await writeAtomicFile(audioPath, bytes);
+    const row = buildAnchorRow({ id, meta: metadata, mimeType: validMime, sizeBytes: bytes.byteLength, sha256, audioFile, existing: previous });
     catalog.anchors[id] = row;
-    await writeAtomicFile(ctx.catalogPath, JSON.stringify(catalog, null, 2));
+    try {
+      await writeAtomicFile(ctx.catalogPath, JSON.stringify(catalog, null, 2));
+    } catch (error) {
+      if (audioFile !== previousAudioFile) {
+        await unlink(audioPath).catch(() => {});
+      }
+      throw error;
+    }
+    if (previousAudioFile && previousAudioFile !== audioFile) {
+      await unlink(resolveSafeAnchorPath(ctx.anchorsDir, previousAudioFile)).catch(() => {});
+    }
     return toPublicAnchor(row);
   });
 }
@@ -419,22 +433,33 @@ async function loadCacheIndex(indexPath) {
 }
 
 /**
- * Evicts oldest LRU synthesis cache files when total cached takes exceed `maxEntries`.
- * @param {object} ctx - Store internals.
+ * Plans LRU eviction in memory without deleting audio files before `cache-index.json` commits.
  * @param {Record<string, object>} entries - Mutable cache entry map.
  * @param {number} maxEntries - Maximum allowed entries.
- * @returns {Promise<void>} Resolves once overflow entries are removed.
+ * @returns {Array<object>} Evicted cache entry records whose files should be unlinked after commit.
  */
-async function evictOverflowCacheEntries(ctx, entries, maxEntries) {
+function planCacheEvictions(entries, maxEntries) {
   const ordered = Object.values(entries).sort((a, b) => (a.lastAccessedAt || 0) - (b.lastAccessedAt || 0));
+  const victims = [];
   while (ordered.length > maxEntries) {
     const victim = ordered.shift();
     if (!victim?.key) continue;
     delete entries[victim.key];
-    await unlink(resolveSafeAnchorPath(ctx.cacheDir, `${victim.key}.wav`)).catch(err => {
-      if (err?.code !== 'ENOENT') throw err;
-    });
+    victims.push(victim);
   }
+  return victims;
+}
+
+/**
+ * Resolves the stored audio filename for a cache entry, falling back to legacy `<key>.wav` entries.
+ * @param {object} record - Cache index entry.
+ * @param {string} key - Validated cache key.
+ * @returns {string} Safe relative audio filename.
+ */
+function resolveCacheAudioFileName(record, key) {
+  return typeof record?.fileName === 'string' && record.fileName.trim()
+    ? path.basename(record.fileName.trim())
+    : `${key}.wav`;
 }
 
 function sanitizeCachedVoiceVerification(raw) {
@@ -487,23 +512,44 @@ function saveCacheRecord(ctx, { key: rawKey, bytes, mimeType, metadata }) {
   const validMime = validateAudioBytes({ bytes, mimeType });
   return ctx.enqueueWrite(async () => {
     await ctx.init();
-    await writeAtomicFile(resolveSafeAnchorPath(ctx.cacheDir, `${key}.wav`), bytes);
-    const index = await loadCacheIndex(ctx.cacheIndexPath);
-    const nowMs = Date.now();
-    const voiceVerification = sanitizeCachedVoiceVerification(metadata?.voiceVerification);
-    const row = {
-      key,
-      characterId: typeof metadata?.characterId === 'string' ? metadata.characterId : null,
-      seed: Number.isFinite(Number(metadata?.seed)) ? Number(metadata.seed) : null,
-      ...(voiceVerification ? { voiceVerification } : {}),
-      mimeType: validMime,
-      sizeBytes: bytes.byteLength,
-      created_at: new Date(nowMs).toISOString(),
-      lastAccessedAt: nowMs,
-    };
-    index.entries[key] = row;
-    await evictOverflowCacheEntries(ctx, index.entries, ctx.maxCacheEntries);
-    await writeAtomicFile(ctx.cacheIndexPath, JSON.stringify(index, null, 2));
+    const audioFile = `${key}-${randomUUID()}.wav`;
+    const audioPath = resolveSafeAnchorPath(ctx.cacheDir, audioFile);
+    await writeAtomicFile(audioPath, bytes);
+    let row;
+    let previousAudioFile = null;
+    let victims = [];
+    try {
+      const index = await loadCacheIndex(ctx.cacheIndexPath);
+      const previous = index.entries[key];
+      previousAudioFile = previous ? resolveCacheAudioFileName(previous, key) : null;
+      const nowMs = Date.now();
+      const voiceVerification = sanitizeCachedVoiceVerification(metadata?.voiceVerification);
+      row = {
+        key,
+        fileName: audioFile,
+        characterId: typeof metadata?.characterId === 'string' ? metadata.characterId : null,
+        seed: Number.isFinite(Number(metadata?.seed)) ? Number(metadata.seed) : null,
+        ...(voiceVerification ? { voiceVerification } : {}),
+        mimeType: validMime,
+        sizeBytes: bytes.byteLength,
+        created_at: new Date(nowMs).toISOString(),
+        lastAccessedAt: nowMs,
+      };
+      index.entries[key] = row;
+      victims = planCacheEvictions(index.entries, ctx.maxCacheEntries);
+      await writeAtomicFile(ctx.cacheIndexPath, JSON.stringify(index, null, 2));
+    } catch (error) {
+      await unlink(audioPath).catch(() => {});
+      throw error;
+    }
+    // Cache index is committed; remove superseded/evicted audio best-effort.
+    if (previousAudioFile && previousAudioFile !== audioFile) {
+      await unlink(resolveSafeAnchorPath(ctx.cacheDir, previousAudioFile)).catch(() => {});
+    }
+    for (const victim of victims) {
+      const victimFile = resolveCacheAudioFileName(victim, victim.key);
+      await unlink(resolveSafeAnchorPath(ctx.cacheDir, victimFile)).catch(() => {});
+    }
     return toPublicCacheEntry(row);
   });
 }
@@ -604,7 +650,7 @@ async function readCacheAudioRecord(ctx, rawKey) {
   const record = index.entries[key];
   if (!record) return null;
   try {
-    const bytes = await readFile(resolveSafeAnchorPath(ctx.cacheDir, `${key}.wav`));
+    const bytes = await readFile(resolveSafeAnchorPath(ctx.cacheDir, resolveCacheAudioFileName(record, key)));
     return { bytes, meta: toPublicCacheEntry(record) };
   } catch (error) {
     if (error?.code === 'ENOENT') return null;

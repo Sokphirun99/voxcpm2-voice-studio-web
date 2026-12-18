@@ -252,6 +252,36 @@ def test_transcribe_translate_and_burn_roundtrip(tmp_path: Path) -> None:
     assert probe_video_dimensions(out_mp4) == (640, 360)
 
 
+def test_prepare_video_returns_job_and_cleans_up_failed_uploads(tmp_path: Path) -> None:
+    sample_mp4 = tmp_path / "sample.mp4"
+    _make_sample_mp4(sample_mp4)
+    jobs_root = tmp_path / "prepared-jobs"
+    services = MediaServices(
+        job_store=MediaJobStore(jobs_root),
+        transcriber=_FakeTranscriber(),
+        diarizer=_FakeDiarizer(),
+        translator=_FakeTranslator(),
+    )
+    client = TestClient(create_app(services))
+
+    with open(sample_mp4, "rb") as fh:
+        prepared = client.post("/prepare-video", files={"file": ("restored.mp4", fh, "video/mp4")})
+    assert prepared.status_code == 200
+    payload = prepared.json()
+    assert payload["videoSize"] == {"width": 640, "height": 360}
+    assert payload["hasAudioStream"] is True
+    prepared_dir = jobs_root / payload["jobId"]
+    assert prepared_dir.is_dir() and any(prepared_dir.glob("source.*"))
+
+    invalid = client.post("/prepare-video", files={"file": ("broken.mp4", b"not a video", "video/mp4")})
+    assert invalid.status_code == 422
+    assert [p.name for p in jobs_root.iterdir() if p.is_dir()] == [payload["jobId"]]
+
+    empty = client.post("/prepare-video", files={"file": ("empty.mp4", b"", "video/mp4")})
+    assert empty.status_code == 400
+    assert [p.name for p in jobs_root.iterdir() if p.is_dir()] == [payload["jobId"]]
+
+
 def test_transcribe_and_burn_validation_errors(tmp_path: Path) -> None:
     client = _make_client(tmp_path)
     bad_ext = client.post("/transcribe", files={"file": ("bad.exe", b"123", "application/octet-stream")})

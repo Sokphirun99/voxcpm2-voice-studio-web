@@ -177,11 +177,15 @@ function migrateLegacyConflictDraft(store, projectId, workspace, logger) {
     const parsed = JSON.parse(raw);
     if (!parsed?.conflict) return true;
     const targetKey = buildConflictDraftStorageKey(projectId, workspace, 'origin');
-    if (!store.getItem(targetKey)) {
+    const existingTarget = store.getItem(targetKey);
+    if (existingTarget === null) {
       store.setItem(targetKey, raw);
       if (store.getItem(targetKey) !== raw) throw new Error('The preserved conflict copy could not be verified.');
+    } else if (existingTarget !== raw) {
+      throw new Error('The preserved conflict slot already contains a different draft; keeping the legacy conflict copy in place.');
     }
     store.removeItem(legacyKey);
+    if (store.getItem(legacyKey) !== null) throw new Error('The legacy conflict draft could not be removed after preservation.');
     return true;
   } catch (error) {
     logger?.error?.('projectRecoveryStorage.migrateLegacyConflictDraftFailed', error, { projectId, workspace });

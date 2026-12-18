@@ -27,6 +27,8 @@ services:
         condition: service_healthy
     ports:
       - "${VOICE_STUDIO_BIND:-127.0.0.1}:${VOICE_STUDIO_PORT:-8087}:5173"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     volumes:
       - ./index.html:/app/index.html:ro
       - ./vite.config.js:/app/vite.config.js:ro

@@ -127,6 +127,57 @@ test('legacy conflict drafts are moved out of the ordinary autosave key before w
   assert.equal(getProjectDraft({ projectId: id, workspace: 'tts', storage }).snapshot.script, 'Legacy conflict edits');
 });
 
+test('legacy conflict migration keeps both copies when the preserved conflict slot differs or is malformed', () => {
+  const id = '11111111-1111-4111-8111-111111111111';
+  const legacyKey = buildDraftStorageKey(id, 'tts');
+  const originKey = `${PROJECT_CONFLICT_DRAFT_KEY_PREFIX}origin_tts_${id}`;
+  const legacy = {
+    projectId: id,
+    workspace: 'tts',
+    snapshot: { script: 'Legacy conflict edits' },
+    revision: 2,
+    timestamp: '2026-12-02T00:00:00.000Z',
+    conflict: true,
+  };
+  const legacyRaw = JSON.stringify(legacy);
+
+  const differingStorage = createMockStorage();
+  const originDraft = { ...legacy, snapshot: { script: 'Existing origin conflict edits' }, timestamp: '2026-12-01T00:00:00.000Z' };
+  const originRaw = JSON.stringify(originDraft);
+  differingStorage.setItem(legacyKey, legacyRaw);
+  differingStorage.setItem(originKey, originRaw);
+
+  const savedWhileDiffering = saveProjectDraft({
+    draft: { projectId: id, workspace: 'tts', snapshot: { script: 'New ordinary draft' }, revision: 3 },
+    storage: differingStorage,
+  });
+  assert.equal(savedWhileDiffering, null);
+  assert.equal(differingStorage.getItem(legacyKey), legacyRaw);
+  assert.equal(differingStorage.getItem(originKey), originRaw);
+
+  const malformedStorage = createMockStorage();
+  malformedStorage.setItem(legacyKey, legacyRaw);
+  malformedStorage.setItem(originKey, '{ invalid target: json');
+  const savedWhileMalformed = saveProjectDraft({
+    draft: { projectId: id, workspace: 'tts', snapshot: { script: 'Another ordinary draft' }, revision: 4 },
+    storage: malformedStorage,
+  });
+  assert.equal(savedWhileMalformed, null);
+  assert.equal(malformedStorage.getItem(legacyKey), legacyRaw);
+  assert.equal(malformedStorage.getItem(originKey), '{ invalid target: json');
+
+  const identicalStorage = createMockStorage();
+  identicalStorage.setItem(legacyKey, legacyRaw);
+  identicalStorage.setItem(originKey, legacyRaw);
+  const savedAfterPartialMigration = saveProjectDraft({
+    draft: { projectId: id, workspace: 'tts', snapshot: { script: 'Ordinary draft after migration' }, revision: 5 },
+    storage: identicalStorage,
+  });
+  assert.equal(savedAfterPartialMigration?.snapshot.script, 'Ordinary draft after migration');
+  assert.equal(identicalStorage.getItem(originKey), legacyRaw);
+  assert.equal(JSON.parse(identicalStorage.getItem(legacyKey)).conflict, undefined);
+});
+
 test('listProjectDrafts enumerates recoverable drafts without including unrelated storage entries', () => {
   const storage = createMockStorage();
   const ttsId = '11111111-1111-4111-8111-111111111111';

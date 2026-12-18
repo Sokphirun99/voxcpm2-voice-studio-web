@@ -149,8 +149,14 @@ export function extractCompleteResult(dataText, origin) {
   if (file.url.includes('..')) {
     throw new SynthesisError('VoxCPM2 returned an unexpected audio file path.', { code: 'UNSAFE_FILE_URL' });
   }
-  const fileUrl = new URL(file.url, origin);
-  if (!fileUrl.pathname.startsWith(FILE_PREFIX) || fileUrl.pathname.includes('..')) {
+  let fileUrl;
+  try {
+    fileUrl = new URL(file.url, origin);
+  } catch (error) {
+    throw new SynthesisError('VoxCPM2 returned an unexpected audio file path.', { code: 'UNSAFE_FILE_URL', cause: error });
+  }
+  const expectedOrigin = new URL(origin).origin;
+  if (fileUrl.origin !== expectedOrigin || !fileUrl.pathname.startsWith(FILE_PREFIX) || fileUrl.pathname.includes('..')) {
     throw new SynthesisError('VoxCPM2 returned an unexpected audio file path.', { code: 'UNSAFE_FILE_URL' });
   }
   return { filePath: `${fileUrl.pathname}${fileUrl.search}`, seed: generatedSeed ?? null };

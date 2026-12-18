@@ -219,7 +219,7 @@ test('both Vite dev proxy and Nginx allowlist expose media verification while bl
   const viteLiteral = /const ALLOWED_MEDIA_PATH = (\/.+\/);/.exec(viteSource)?.[1];
   assert.ok(viteLiteral, 'ALLOWED_MEDIA_PATH not found in vite.config.js');
   const vitePattern = new RegExp(viteLiteral.slice(1, -1));
-  for (const path of ['/media_api/health', '/media_api/transcribe', '/media_api/translate', '/media_api/burn', '/media_api/verify-speech', '/media_api/verify-voice', '/media_api/dub']) {
+  for (const path of ['/media_api/health', '/media_api/prepare-video', '/media_api/transcribe', '/media_api/translate', '/media_api/burn', '/media_api/verify-speech', '/media_api/verify-voice', '/media_api/dub']) {
     assert.equal(vitePattern.test(path), true, `vite should allow ${path}`);
   }
   assert.equal(vitePattern.test('/media_api/admin'), false);
@@ -228,7 +228,7 @@ test('both Vite dev proxy and Nginx allowlist expose media verification while bl
   const nginxMatch = /location ~ "(\^\/media_api\/[^"]+)"/.exec(nginxSource)?.[1];
   assert.ok(nginxMatch, 'media_api location regex not found in nginx.conf');
   const nginxPattern = new RegExp(nginxMatch);
-  for (const path of ['/media_api/health', '/media_api/transcribe', '/media_api/translate', '/media_api/burn', '/media_api/verify-speech', '/media_api/verify-voice', '/media_api/dub']) {
+  for (const path of ['/media_api/health', '/media_api/prepare-video', '/media_api/transcribe', '/media_api/translate', '/media_api/burn', '/media_api/verify-speech', '/media_api/verify-voice', '/media_api/dub']) {
     assert.equal(nginxPattern.test(path), true, `nginx should allow ${path}`);
   }
   assert.equal(nginxPattern.test('/media_api/admin'), false);

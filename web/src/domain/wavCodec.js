@@ -75,9 +75,13 @@ function readPcmFmtFields(view, offset) {
   const byteRate = view.getUint32(offset + 8, true);
   const blockAlign = view.getUint16(offset + 12, true);
   const bitsPerSample = view.getUint16(offset + 14, true);
-  if (audioFormat !== PCM_AUDIO_FORMAT || !numChannels || !sampleRate || !byteRate || !blockAlign) {
+  if (audioFormat !== PCM_AUDIO_FORMAT || !numChannels || !sampleRate || !byteRate || !blockAlign || !bitsPerSample) {
     return null;
   }
+  const bytesPerSample = bitsPerSample / 8;
+  if (!Number.isInteger(bytesPerSample) || bytesPerSample <= 0) return null;
+  if (blockAlign !== numChannels * bytesPerSample) return null;
+  if (byteRate !== sampleRate * blockAlign) return null;
   return { audioFormat, numChannels, sampleRate, byteRate, blockAlign, bitsPerSample };
 }
 

@@ -126,6 +126,17 @@ test('synthesize rejects untrusted file URLs and supports AbortController cancel
     () => extractCompleteResult('[{"url":"/gradio_api/file=/tmp/../etc/passwd.wav"}, 1]', 'http://127.0.0.1:8087'),
     err => err instanceof SynthesisError && err.code === 'UNSAFE_FILE_URL'
   );
+  for (const crossOriginUrl of [
+    'https://evil.example/gradio_api/file=/tmp/gradio/11/audio.wav',
+    '//evil.example/gradio_api/file=/tmp/gradio/11/audio.wav',
+    'http://127.0.0.1:9999/gradio_api/file=/tmp/gradio/11/audio.wav',
+  ]) {
+    assert.throws(
+      () => extractCompleteResult(`[{"url":"${crossOriginUrl}"}, 1]`, 'http://127.0.0.1:8087'),
+      err => err instanceof SynthesisError && err.code === 'UNSAFE_FILE_URL',
+      `expected cross-origin URL to be rejected: ${crossOriginUrl}`
+    );
+  }
 
   const controller = new AbortController();
   controller.abort();

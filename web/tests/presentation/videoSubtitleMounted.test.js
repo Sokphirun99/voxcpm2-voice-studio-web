@@ -2687,12 +2687,18 @@ test('mounted VideoSubtitleWorkspace autosaves subtitle changes and restores on 
       getAssetBinary: async id => savedAssets.get(id) || null,
     };
     const transcribedFiles = [];
+    const preparedFiles = [];
+    const burnPayloads = [];
     const services = {
       logger: { debug() {}, warn() {}, error() {} },
       projectRepository,
       assetRepository,
       mediaSubtitleGateway: {
         checkHealth: async () => ({ online: true, burnInSupported: true, diarizationReady: true, models: {} }),
+        prepareVideo: async file => {
+          preparedFiles.push(file.name);
+          return { jobId: 'prepared-job-0001', videoSize: { width: 16, height: 9 }, hasAudioStream: true };
+        },
         transcribeVideo: async ({ file }) => {
           transcribedFiles.push(file.name);
           return {
@@ -2706,7 +2712,10 @@ test('mounted VideoSubtitleWorkspace autosaves subtitle changes and restores on 
           };
         },
         translateSegments: async () => ({ segments: [] }),
-        burnSubtitles: async () => new Blob(),
+        burnSubtitles: async payload => {
+          burnPayloads.push(payload);
+          return new Blob(['ftypmp4'], { type: 'video/mp4' });
+        },
       },
     };
 
@@ -2779,6 +2788,18 @@ test('mounted VideoSubtitleWorkspace autosaves subtitle changes and restores on 
     assert.match(dom.container.querySelector('.subtitle-upload-copy').textContent, /saved-video\.mp4/);
     assert.equal(dom.container.querySelector('.subtitle-video-frame').getAttribute('data-media-kind'), 'video');
     assert.match(dom.container.querySelector('video').getAttribute('src'), /^blob:/);
+
+    await waitForCondition(
+      () => preparedFiles.length === 1,
+      act,
+      'restored video must be prepared for MP4 export without speech recognition',
+    );
+    assert.deepEqual(preparedFiles, ['saved-video.mp4']);
+    await act(async () => { dom.container.querySelector('#subtitle-export-project-btn').click(); });
+    const preparedBurnDialog = dom.container.querySelector('#export-project-dialog');
+    await act(async () => { preparedBurnDialog.querySelector('#export-preset-btn-video_burned_mp4').click(); });
+    assert.equal(burnPayloads.at(-1)?.jobId, 'prepared-job-0001');
+    await act(async () => { preparedBurnDialog.querySelector('#export-project-close-btn').click(); });
 
     await act(async () => {
       dom.container.querySelector('#subtitle-extract-btn').click();

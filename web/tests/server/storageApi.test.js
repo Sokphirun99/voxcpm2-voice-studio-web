@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { Readable } from 'node:stream';
-import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { createAudioMaster } from '../../server/audioMaster.js';
@@ -20,7 +20,7 @@ function createValidWavBytes(payload = [1, 2, 3, 4]) {
   return new Uint8Array(buf);
 }
 
-async function invokeApp(handler, { method = 'GET', urlPath, headers = {}, body = null }) {
+async function invokeApp(handler, { method = 'GET', urlPath, headers = {}, body = null, remoteAddress = '127.0.0.1' }) {
   let reqHeaders = { ...headers };
   let rawBytes = Buffer.alloc(0);
   if (body instanceof FormData) {
@@ -37,7 +37,7 @@ async function invokeApp(handler, { method = 'GET', urlPath, headers = {}, body 
   req.method = method;
   req.url = urlPath;
   req.headers = Object.fromEntries(Object.entries(reqHeaders).map(([k, v]) => [k.toLowerCase(), v]));
-  req.socket = { remoteAddress: '127.0.0.1' };
+  req.socket = { remoteAddress };
 
   const chunks = [];
   let statusCode = 200;
@@ -189,6 +189,47 @@ test('storage API rejects path traversal, fake audio magic bytes, wrong MIME, an
     assert.equal(r5.status, 429);
     assert.ok(Number(r5.headers['retry-after']) >= 1);
   }, { maxRequests: 4 });
+});
+
+test('storage API ignores spoofed X-Forwarded-For from public peers and uses proxy hop for trusted proxies', async () => {
+  await withStorageHandler(async ({ handler }) => {
+    for (let i = 1; i <= 2; i++) {
+      const allowed = await invokeApp(handler, {
+        urlPath: '/api/v1/health',
+        headers: { 'x-forwarded-for': `198.51.100.${i}` },
+        remoteAddress: '203.0.113.7',
+      });
+      assert.equal(allowed.status, 200);
+    }
+    const blocked = await invokeApp(handler, {
+      urlPath: '/api/v1/health',
+      headers: { 'x-forwarded-for': '198.51.100.99' },
+      remoteAddress: '203.0.113.7',
+    });
+    assert.equal(blocked.status, 429);
+
+    for (let i = 0; i < 2; i++) {
+      const proxied = await invokeApp(handler, {
+        urlPath: '/api/v1/health',
+        headers: { 'x-forwarded-for': `10.0.0.${i + 1}, 192.0.2.44` },
+        remoteAddress: '::ffff:172.18.0.2',
+      });
+      assert.equal(proxied.status, 200);
+    }
+    const proxiedBlocked = await invokeApp(handler, {
+      urlPath: '/api/v1/health',
+      headers: { 'x-forwarded-for': '198.51.100.123, 192.0.2.44' },
+      remoteAddress: '::ffff:172.18.0.2',
+    });
+    assert.equal(proxiedBlocked.status, 429);
+
+    const otherClient = await invokeApp(handler, {
+      urlPath: '/api/v1/health',
+      headers: { 'x-forwarded-for': '192.0.2.45' },
+      remoteAddress: '::ffff:172.18.0.2',
+    });
+    assert.equal(otherClient.status, 200);
+  }, { maxRequests: 2 });
 });
 
 test('storage API accepts legacy application/octet-stream WAV after verifying magic bytes while rejecting non-audio MIME', async () => {
@@ -825,6 +866,105 @@ test('verifyStorageIntegrity rejects malformed or invalid terminology.json docum
     assert.equal(report.valid, true);
   } finally {
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('anchor updates keep committed metadata and audio consistent when catalog commit fails', async () => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), 'voxcpm-anchor-atomic-'));
+  try {
+    const store = createStorageStore({ dataDir });
+    await store.init();
+    const wavV1 = createValidWavBytes([100, -200, 300, -400]);
+    const wavV2 = createValidWavBytes([900, -800, 700, -600]);
+    const baseMeta = { label: 'Atomic Anchor', source: 'upload', fileName: 'anchor.wav' };
+    const savedV1 = await store.upsertAnchor({
+      characterId: 'char-atomic',
+      metadata: { ...baseMeta, promptText: 'v1' },
+      bytes: wavV1,
+      mimeType: 'audio/wav',
+    });
+    const anchorsDir = path.join(dataDir, 'anchors');
+    const filesV1 = (await readdir(anchorsDir)).sort();
+    assert.equal(filesV1.length, 1);
+
+    const originalMode = (await stat(dataDir)).mode & 0o777;
+    await chmod(dataDir, 0o555);
+    try {
+      await assert.rejects(() => store.upsertAnchor({
+        characterId: 'char-atomic',
+        metadata: { ...baseMeta, promptText: 'v2' },
+        bytes: wavV2,
+        mimeType: 'audio/wav',
+      }));
+    } finally {
+      await chmod(dataDir, originalMode);
+    }
+
+    const audioAfterFailure = await store.getAnchorAudio('char-atomic');
+    assert.deepEqual(new Uint8Array(audioAfterFailure.bytes), wavV1);
+    const listedAfterFailure = (await store.listAnchors({})).items[0];
+    assert.equal(listedAfterFailure.sha256, savedV1.sha256);
+    assert.equal(listedAfterFailure.sizeBytes, wavV1.byteLength);
+    assert.equal(listedAfterFailure.promptText, 'v1');
+    assert.deepEqual((await readdir(anchorsDir)).sort(), filesV1);
+
+    const savedV2 = await store.upsertAnchor({
+      characterId: 'char-atomic',
+      metadata: { ...baseMeta, promptText: 'v2' },
+      bytes: wavV2,
+      mimeType: 'audio/wav',
+    });
+    const audioAfterRetry = await store.getAnchorAudio('char-atomic');
+    assert.deepEqual(new Uint8Array(audioAfterRetry.bytes), wavV2);
+    assert.equal(audioAfterRetry.sha256, savedV2.sha256);
+    const filesV2 = await readdir(anchorsDir);
+    assert.equal(filesV2.length, 1);
+    assert.notDeepEqual(filesV2, filesV1);
+  } finally {
+    await chmod(dataDir, 0o755).catch(() => {});
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('cache eviction writes the index before deleting audio and preserves prior cache on index failure', async () => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), 'voxcpm-cache-atomic-'));
+  try {
+    const store = createStorageStore({ dataDir, maxCacheEntries: 1 });
+    await store.init();
+    const key1 = 'a'.repeat(64);
+    const key2 = 'b'.repeat(64);
+    const wav1 = createValidWavBytes([10, -20, 30, -40]);
+    const wav2 = createValidWavBytes([500, -600, 700, -800]);
+    await store.putCacheEntry({ key: key1, bytes: wav1, mimeType: 'audio/wav', metadata: { seed: 1 } });
+    const cacheDir = path.join(dataDir, 'cache');
+    assert.equal((await readdir(cacheDir)).length, 1);
+
+    const originalMode = (await stat(dataDir)).mode & 0o777;
+    await chmod(dataDir, 0o555);
+    try {
+      await assert.rejects(() => store.putCacheEntry({
+        key: key2,
+        bytes: wav2,
+        mimeType: 'audio/wav',
+        metadata: { seed: 2 },
+      }));
+    } finally {
+      await chmod(dataDir, originalMode);
+    }
+
+    assert.equal(await store.getCacheEntry(key2), null);
+    assert.equal((await store.getCacheEntry(key1))?.seed, 1);
+    assert.deepEqual(new Uint8Array((await store.getCacheAudio(key1)).bytes), wav1);
+    assert.equal((await readdir(cacheDir)).length, 1);
+
+    await store.putCacheEntry({ key: key2, bytes: wav2, mimeType: 'audio/wav', metadata: { seed: 2 } });
+    assert.equal(await store.getCacheEntry(key1), null);
+    assert.equal((await store.getCacheEntry(key2))?.seed, 2);
+    assert.deepEqual(new Uint8Array((await store.getCacheAudio(key2)).bytes), wav2);
+    assert.equal((await readdir(cacheDir)).length, 1);
+  } finally {
+    await chmod(dataDir, 0o755).catch(() => {});
+    await rm(dataDir, { recursive: true, force: true });
   }
 });
 
