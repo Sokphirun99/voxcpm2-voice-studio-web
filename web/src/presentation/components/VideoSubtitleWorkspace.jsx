@@ -16,6 +16,7 @@ import {
   validateSubtitleSegments,
 } from '../../domain/subtitles.js';
 import { buildSubtitleSpeakerAssignments, resolveSubtitleSpeechText, resolveSubtitleVoiceId } from '../../domain/subtitleTts.js';
+import { stabilizeValidationSummary } from '../../domain/stableReferences.js';
 import {
 } from '../../domain/subtitleStylePresets.js';
 import {
@@ -38,7 +39,8 @@ import { MissingAssetBanner } from './MissingAssetBanner.jsx';
 import { OfflineReadinessBadge } from './OfflineReadinessBadge.jsx';
 import { ProjectAutosaveBadge } from './ProjectAutosaveBadge.jsx';
 import { SubtitleExportDock } from './SubtitleExportDock.jsx';
-import { SubtitleSegmentRow } from './SubtitleSegmentRow.jsx';
+import { SubtitleCueListItem } from './SubtitleCueListItem.jsx';
+import { EMPTY_VALIDATION_ISSUES } from './SubtitleSegmentValidation.jsx';
 import { SubtitleTimeline } from './SubtitleTimeline.jsx';
 import { SubtitleWorkflowGuide } from './SubtitleWorkflowGuide.jsx';
 import { SubtitleVoiceOutputCard, SubtitleVoiceToolbar } from './SubtitleVoiceControls.jsx';
@@ -458,6 +460,70 @@ export function SubtitleCueList({ ctrl, voice, onDeleteSegment, validation, onOp
   const { segments, speakerNames, detectedLanguage, busyAction } = state;
   const [showFind, setShowFind] = useState(false);
   const [showOnlyIssues, setShowOnlyIssues] = useState(false);
+  const ctrlRef = useRef(ctrl);
+  const voiceRef = useRef(voice);
+  const stateRef = useRef(state);
+  const onDeleteSegmentRef = useRef(onDeleteSegment);
+  const onRetranslateSegmentRef = useRef(onRetranslateSegment);
+  ctrlRef.current = ctrl;
+  voiceRef.current = voice;
+  stateRef.current = state;
+  onDeleteSegmentRef.current = onDeleteSegment;
+  onRetranslateSegmentRef.current = onRetranslateSegment;
+  const rowHandlers = useMemo(() => ({
+    onToggleSelect: segId => voiceRef.current?.toggleSelectSegment?.(segId),
+    onSeek: (seconds, segId) => ctrlRef.current?.seekToSegment?.(seconds, segId),
+    onUpdate: (segId, patch) => ctrlRef.current?.updateSegment?.(segId, patch),
+    onCommitHistoryBoundary: () => ctrlRef.current?.commitHistoryBoundary?.(),
+    onUpdateTiming: (segId, patch) => ctrlRef.current?.updateSegmentTiming?.(segId, patch),
+    onUpdatePause: (segId, pauseSec) => ctrlRef.current?.updateSegmentPause?.(segId, pauseSec),
+    onExtendToSpeech: (segId, clipDur) => ctrlRef.current?.extendSegmentToSpeech?.(segId, clipDur),
+    onExtendAndShift: (segId, clipDur) => ctrlRef.current?.extendSegmentAndShift?.(segId, clipDur),
+    onShiftStartEarlier: (segId, clipDur) => ctrlRef.current?.shiftSegmentEarlier?.(segId, clipDur, voiceRef.current?.segmentClips),
+    onAllowSpill: segId => voiceRef.current?.approveSegmentSpill?.(segId),
+    onRevokeSpill: segId => voiceRef.current?.revokeSegmentSpill?.(segId),
+    onTrimVoice: (segId, targetDur) => { void voiceRef.current?.trimSegmentClipToInterval?.(segId, targetDur); },
+    onUndoTrimVoice: segId => voiceRef.current?.undoTrimSegmentClip?.(segId),
+    onRemoveVoice: segId => voiceRef.current?.removeSegmentClip?.(segId),
+    onSplit: (segId, ratio) => ctrlRef.current?.splitSegment?.(segId, ratio),
+    onMergeNext: segId => ctrlRef.current?.mergeSegmentWithNext?.(segId),
+    onDelete: segId => onDeleteSegmentRef.current?.(segId),
+    onApplySuggestion: segId => ctrlRef.current?.applySegmentSuggestion?.(segId),
+    onDismissSuggestion: segId => ctrlRef.current?.dismissSegmentSuggestion?.(segId),
+    onRetranslateSegment: segId => onRetranslateSegmentRef.current?.(segId),
+    onDismissStaleTranslation: segId => ctrlRef.current?.dismissStaleTranslation?.(segId),
+    onGenerateVoice: segment => { void voiceRef.current?.generateSegmentVoice?.(segment); },
+    onTogglePlayVoice: segId => voiceRef.current?.togglePlaySegment?.(segId),
+    onDownloadVoice: segment => {
+      const index = stateRef.current.segments.findIndex(item => item?.id === segment?.id);
+      voiceRef.current?.downloadSegmentVoice?.(segment, index);
+    },
+    onSelectTake: (segId, takeId) => voiceRef.current?.selectSegmentTake?.(segId, takeId),
+    onTogglePlayTake: (segId, takeId) => { void voiceRef.current?.togglePlaySegmentTake?.(segId, takeId); },
+    onDeleteTake: (segId, takeId) => voiceRef.current?.deleteSegmentTake?.(segId, takeId),
+    onAssignVoice: segId => {
+      const currentCtrl = ctrlRef.current;
+      const currentVoice = voiceRef.current;
+      const targetSeg = currentCtrl?.state?.segments?.find(segment => segment.id === segId);
+      if (targetSeg?.voiceId) currentVoice?.setSelectedVoiceId?.(targetSeg.voiceId);
+      if (!currentVoice?.selectedIds?.includes(segId)) currentVoice?.toggleSelectSegment?.(segId);
+      if (typeof document !== 'undefined') document.getElementById('subtitle-tts-voice')?.focus?.();
+    },
+    onChangeCueVoice: (segId, patch) => {
+      const currentState = ctrlRef.current?.state;
+      if (!currentState) return;
+      const currentSegment = currentState.segments.find(segment => segment.id === segId) || null;
+      const currentVoice = voiceRef.current;
+      const voiceId = resolveSubtitleVoiceId({ ...currentSegment, ...patch }, {
+        speakerVoiceMap: currentState.options?.speakerVoiceMap,
+        fallbackVoiceId: currentVoice?.selectedVoiceId,
+      });
+      ctrlRef.current?.updateSegment?.(segId, { ...patch, ...(voiceId ? { voiceId } : {}) });
+    },
+    onApplyTerminologySpelling: segId => ctrlRef.current?.applySpellingTerminology?.(segId),
+    onApplyTerminologyTranslation: segId => { void ctrlRef.current?.applyTranslationTerminology?.(segId); },
+  }), []);
+  const getCurrentActiveSegmentId = () => ctrl.playbackStore?.getState?.().activeSegmentId || ctrl.activeSegmentId || '';
   const mediaBusy = Boolean(busyAction);
   const busy = mediaBusy || voice.voiceBusy || voice.dubBusy;
   const selectedSet = new Set(voice.selectedIds);
@@ -506,12 +572,6 @@ export function SubtitleCueList({ ctrl, voice, onDeleteSegment, validation, onOp
     el?.scrollIntoView?.({ block: 'nearest', behavior: 'smooth' });
     el?.querySelector?.('textarea')?.focus?.();
   };
-  const handleAssignVoice = (segmentId) => {
-    const targetSeg = segments.find(s => s.id === segmentId);
-    if (targetSeg?.voiceId) voice.setSelectedVoiceId?.(targetSeg.voiceId);
-    if (!voice.selectedIds.includes(segmentId)) voice.toggleSelectSegment?.(segmentId);
-    if (typeof document !== 'undefined') document.getElementById('subtitle-tts-voice')?.focus?.();
-  };
   return (
     <div id="subtitle-cue-list" className="subtitle-cue-list" onKeyDown={e => handleCueListKeyDown(e, { busy, ctrl })}>
       <div className="subtitle-cue-meta">
@@ -521,8 +581,8 @@ export function SubtitleCueList({ ctrl, voice, onDeleteSegment, validation, onOp
         </span>
         <ValidationSummaryControls
           validation={validation}
-          onJumpNext={() => jumpToSegmentIssue(findNextSegmentWithIssue(segments, validation?.issuesBySegmentId, ctrl.activeSegmentId))}
-          onJumpPrev={() => jumpToSegmentIssue(findPreviousSegmentWithIssue(segments, validation?.issuesBySegmentId, ctrl.activeSegmentId))}
+          onJumpNext={() => jumpToSegmentIssue(findNextSegmentWithIssue(segments, validation?.issuesBySegmentId, getCurrentActiveSegmentId()))}
+          onJumpPrev={() => jumpToSegmentIssue(findPreviousSegmentWithIssue(segments, validation?.issuesBySegmentId, getCurrentActiveSegmentId()))}
           onFixOverlaps={() => ctrl.resolveOverlaps?.()}
           onFixSafeDurations={() => {
             const safeList = voice.allDurationMismatches?.unresolved
@@ -574,7 +634,7 @@ export function SubtitleCueList({ ctrl, voice, onDeleteSegment, validation, onOp
           const prevSeg = realIndex > 0 ? segments[realIndex - 1] : null;
           const nextSeg = realIndex >= 0 && realIndex < segments.length - 1 ? segments[realIndex + 1] : null;
           return (
-            <SubtitleSegmentRow
+            <SubtitleCueListItem
               key={seg.id}
               segment={seg}
               prevSegment={prevSeg}
@@ -586,10 +646,11 @@ export function SubtitleCueList({ ctrl, voice, onDeleteSegment, validation, onOp
               targetLangMeta={ctrl.translatedLanguageMeta}
               sourceLanguage={detectedLanguage || ctrl.state.options.sourceLanguage}
               showSpeakerBadge={hasMultiSpeakers}
-              isActive={seg.id === ctrl.activeSegmentId}
+              playbackStore={ctrl.playbackStore || null}
+              fallbackIsActive={seg.id === ctrl.activeSegmentId}
               isSelected={selectedSet.has(seg.id)}
               canMergeNext={Boolean(nextSeg)}
-              validationIssues={validation?.issuesBySegmentId?.[seg.id] || []}
+              validationIssues={validation?.issuesBySegmentId?.[seg.id] || EMPTY_VALIDATION_ISSUES}
               mismatch={voice.allDurationMismatches?.bySegmentId?.[seg.id] || null}
               busy={busy}
               voiceClip={voice.segmentClips[seg.id] || null}
@@ -599,45 +660,7 @@ export function SubtitleCueList({ ctrl, voice, onDeleteSegment, validation, onOp
               playingTakeId={voice.playingTake?.segmentId === seg.id ? voice.playingTake.takeId : ''}
               voiceCharacters={voice.characters}
               voiceDisabled={voice.voiceBusy}
-              onToggleSelect={voice.toggleSelectSegment}
-              onSeek={seconds => ctrl.seekToSegment(seconds, seg.id)}
-              onUpdate={ctrl.updateSegment}
-              onChangeCueVoice={(segId, patch) => {
-                const index = segmentIndexById.get(segId);
-                const currentSegment = index === undefined ? null : state.segments[index];
-                const voiceId = resolveSubtitleVoiceId({ ...currentSegment, ...patch }, {
-                  speakerVoiceMap: state.options.speakerVoiceMap,
-                  fallbackVoiceId: voice.selectedVoiceId,
-                });
-                ctrl.updateSegment(segId, { ...patch, ...(voiceId ? { voiceId } : {}) });
-              }}
-              onCommitHistoryBoundary={ctrl.commitHistoryBoundary}
-              onUpdateTiming={ctrl.updateSegmentTiming}
-              onUpdatePause={ctrl.updateSegmentPause}
-              onExtendToSpeech={ctrl.extendSegmentToSpeech}
-              onExtendAndShift={ctrl.extendSegmentAndShift}
-              onShiftStartEarlier={(segId, dur) => ctrl.shiftSegmentEarlier?.(segId, dur, voice.segmentClips)}
-              onAllowSpill={voice.approveSegmentSpill}
-              onRevokeSpill={voice.revokeSegmentSpill}
-              onTrimVoice={(segId, targetDur) => void voice.trimSegmentClipToInterval?.(segId, targetDur)}
-              onUndoTrimVoice={voice.undoTrimSegmentClip}
-              onRemoveVoice={voice.removeSegmentClip}
-              onSplit={ctrl.splitSegment}
-              onMergeNext={ctrl.mergeSegmentWithNext}
-              onDelete={onDeleteSegment}
-              onApplySuggestion={ctrl.applySegmentSuggestion}
-              onDismissSuggestion={ctrl.dismissSegmentSuggestion}
-               onRetranslateSegment={segId => onRetranslateSegment?.(segId)}
-              onDismissStaleTranslation={ctrl.dismissStaleTranslation}
-              onGenerateVoice={segment => void voice.generateSegmentVoice(segment)}
-              onTogglePlayVoice={voice.togglePlaySegment}
-              onDownloadVoice={segment => voice.downloadSegmentVoice(segment, realIndex)}
-              onSelectTake={voice.selectSegmentTake}
-              onTogglePlayTake={(segId, takeId) => void voice.togglePlaySegmentTake?.(segId, takeId)}
-              onDeleteTake={voice.deleteSegmentTake}
-              onAssignVoice={() => handleAssignVoice(seg.id)}
-              onApplyTerminologySpelling={segId => ctrl.applySpellingTerminology?.(segId)}
-              onApplyTerminologyTranslation={segId => void ctrl.applyTranslationTerminology?.(segId)}
+              {...rowHandlers}
             />
           );
         })
@@ -1055,7 +1078,7 @@ export function VideoSubtitleWorkspace({
     }
     onSendToTts?.(handoff.text);
   };
-  const validation = useMemo(() => validateSubtitleSegments({
+  const rawValidation = useMemo(() => validateSubtitleSegments({
     segments: state.segments,
     useTranslation: ctrl.useTranslation,
     targetLanguage: effectiveTargetLanguage,
@@ -1083,6 +1106,9 @@ export function VideoSubtitleWorkspace({
     voice.isClipStale,
     terminologyCtrl.effectiveTerms,
   ]);
+  const validationRef = useRef(null);
+  const validation = useMemo(() => stabilizeValidationSummary(validationRef.current, rawValidation), [rawValidation]);
+  validationRef.current = validation;
   const exportPresetContext = useMemo(() => ({
     workspace: 'subtitle',
     projectTitle: state.projectTitle,
@@ -1528,6 +1554,7 @@ export function VideoSubtitleWorkspace({
             mediaDuration={ctrl.mediaDuration}
             segments={state.segments}
             activeSegmentId={ctrl.activeSegmentId}
+            playbackStore={ctrl.playbackStore || null}
             segmentClips={voice.segmentClips}
             spillApprovals={voice.spillApprovals}
             playingSegmentId={voice.playingSegmentId}

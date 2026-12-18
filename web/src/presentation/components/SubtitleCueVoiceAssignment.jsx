@@ -1,11 +1,18 @@
-import React from 'react';
+import React, { memo } from 'react';
 import { resolveExplicitSubtitleVoiceOverride } from '../../domain/subtitleVoiceAssignment.js';
+
+const EMPTY_CHARACTERS = Object.freeze([]);
 
 function voiceLabel(character) {
   return character?.role ? `${character.name} — ${character.role}` : character?.name || character?.id;
 }
 
-export function SubtitleCueVoiceAssignment({ segment, characters = [], disabled = false, onChange }) {
+export const SubtitleCueVoiceAssignment = memo(function SubtitleCueVoiceAssignment({
+  segment,
+  characters = EMPTY_CHARACTERS,
+  disabled = false,
+  onChange,
+}) {
   const overrideId = resolveExplicitSubtitleVoiceOverride(segment);
   const selectId = `subtitle-cue-voice-${segment.id}`;
   const hasKnownOverride = characters.some(character => character?.id === overrideId);
@@ -26,4 +33,4 @@ export function SubtitleCueVoiceAssignment({ segment, characters = [], disabled 
       </select>
     </details>
   );
-}
+});

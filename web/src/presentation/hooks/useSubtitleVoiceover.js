@@ -12,6 +12,7 @@ import {
   trimClipWavToInterval,
 } from '../../domain/durationMismatch.js';
 import { SynthesisCancelledError, ValidationError } from '../../domain/errors.js';
+import { stabilizeRecordValues } from '../../domain/stableReferences.js';
 import {
   DEFAULT_DUB_MIX_SETTINGS,
   DEFAULT_DUB_SUBTITLE_MODE,
@@ -1673,13 +1674,20 @@ export function useSubtitleVoiceover({
     !segmentClips[segment.id]?.blob || isClipStale(segment)
   )).length;
 
-  const allDurationMismatches = useMemo(() => detectDurationMismatches({
-    segments,
-    segmentClips,
-    mediaDuration: effectiveTotalDuration,
-    spillApprovals,
-    isClipStale,
-  }), [segments, segmentClips, effectiveTotalDuration, spillApprovals, isClipStale]);
+  const mismatchBySegmentRef = useRef({});
+  const allDurationMismatches = useMemo(() => {
+    const next = detectDurationMismatches({
+      segments,
+      segmentClips,
+      mediaDuration: effectiveTotalDuration,
+      spillApprovals,
+      isClipStale,
+    });
+    const bySegmentId = stabilizeRecordValues(mismatchBySegmentRef.current, next.bySegmentId);
+    if (bySegmentId === next.bySegmentId) return next;
+    return Object.freeze({ ...next, bySegmentId: Object.freeze(bySegmentId) });
+  }, [segments, segmentClips, effectiveTotalDuration, spillApprovals, isClipStale]);
+  mismatchBySegmentRef.current = allDurationMismatches.bySegmentId;
 
   // Wait for the final clip and take to render before committing one undoable timing edit.
   const [pendingFit, setPendingFit] = useState(null);

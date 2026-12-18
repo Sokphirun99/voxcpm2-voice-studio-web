@@ -3,6 +3,7 @@
  */
 
 import React, { memo, useCallback, useMemo, useRef } from 'react';
+import { useStore } from 'zustand';
 import { formatTime } from '../../domain/audioValidation.js';
 import {
   clampTimelineTime,
@@ -11,9 +12,11 @@ import {
   formatTimelineClock,
   resolveActiveSpeechClip,
 } from '../../domain/timeline.js';
+import { createSubtitlePlaybackStore } from '../subtitles/subtitlePlaybackStore.js';
 import { Icon } from './Icon.jsx';
 
 const TIMELINE_NUDGE_SECONDS = 1.0;
+const FALLBACK_PLAYBACK_STORE = createSubtitlePlaybackStore();
 
 function resolveTrackClickTime(event, trackEl, totalDuration) {
   if (!trackEl || !totalDuration) return 0;
@@ -161,10 +164,11 @@ function TimelineIntervalCue({ interval, onClick }) {
  * @returns {React.ReactElement} Subtitle timeline element.
  */
 export const SubtitleTimeline = memo(function SubtitleTimeline({
-  currentTime = 0,
+  currentTime: currentTimeProp = 0,
   mediaDuration = 0,
   segments = [],
-  activeSegmentId = '',
+  activeSegmentId: activeSegmentIdProp = '',
+  playbackStore = null,
   segmentClips = {},
   spillApprovals = {},
   playingSegmentId = '',
@@ -174,6 +178,9 @@ export const SubtitleTimeline = memo(function SubtitleTimeline({
   onSelectCue,
   onTogglePlayVoice,
 }) {
+  const store = playbackStore || FALLBACK_PLAYBACK_STORE;
+  const currentTime = useStore(store, state => (playbackStore ? state.currentTime : currentTimeProp));
+  const activeSegmentId = useStore(store, state => (playbackStore ? state.activeSegmentId : activeSegmentIdProp));
   const trackRef = useRef(null);
   const totalDuration = useMemo(
     () => computeTimelineDuration(segments, mediaDuration),

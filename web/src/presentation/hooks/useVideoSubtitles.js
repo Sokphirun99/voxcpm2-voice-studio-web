@@ -3,7 +3,6 @@
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { useStore } from 'zustand';
 import { createMediaSubtitleGateway } from '../../data/mediaSubtitleGateway.js';
 import { createSubtitlePlaybackStore } from '../subtitles/subtitlePlaybackStore.js';
 import {
@@ -298,8 +297,6 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
   const abortRef = useRef(null);
   const [busyMeta, setBusyMeta] = useState(null);
   const [playbackStore] = useState(createSubtitlePlaybackStore);
-  const activeSegmentId = useStore(playbackStore, state => state.activeSegmentId);
-  const currentTime = useStore(playbackStore, state => state.currentTime);
   const { setPlaybackPosition, setActiveSegmentId } = playbackStore.getState();
   const [ttsSpeakerId, setTtsSpeakerId] = useState('');
   const [mediaDuration, setMediaDuration] = useState(0);
@@ -558,18 +555,18 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
       el.currentTime = safeSec;
       void el.play?.().catch(err => services?.logger?.debug?.('useVideoSubtitles.seekToSegment', err?.message || 'Playback skipped'));
     }
-    const targetId = segmentId || findActiveSegmentId(state.segments, safeSec);
+    const targetId = segmentId || findActiveSegmentId(stateRef.current.segments, safeSec);
     setPlaybackPosition(safeSec, targetId || undefined);
-  }, [services, state.segments, setPlaybackPosition]);
+  }, [services, stateRef, setPlaybackPosition]);
 
   const seekToTime = useCallback(seconds => {
     const el = videoRef.current;
     if (!Number.isFinite(seconds)) return;
     const safeSec = Math.max(0, seconds);
     if (el) el.currentTime = safeSec;
-    const nextId = findActiveSegmentId(state.segments, safeSec);
+    const nextId = findActiveSegmentId(stateRef.current.segments, safeSec);
     setPlaybackPosition(safeSec, nextId);
-  }, [state.segments, setPlaybackPosition]);
+  }, [stateRef, setPlaybackPosition]);
 
   const handleVideoMetadata = useCallback(videoEl => {
     const width = Number(videoEl?.videoWidth) || 0;
@@ -582,11 +579,11 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
 
   const handleVideoTimeUpdate = useCallback((currTime, dur) => {
     if (Number.isFinite(currTime)) {
-      const nextId = findActiveSegmentId(state.segments, currTime);
+      const nextId = findActiveSegmentId(stateRef.current.segments, currTime);
       setPlaybackPosition(currTime, nextId);
     }
     if (Number.isFinite(dur) && dur > 0) setMediaDuration(dur);
-  }, [state.segments, setPlaybackPosition]);
+  }, [stateRef, setPlaybackPosition]);
 
   const recordExportHistory = useCallback((presetId, spec = {}) => {
     setState(prev => ({
@@ -1290,8 +1287,7 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
     state,
     retrySourceMediaRestore,
     busyMeta,
-    activeSegmentId,
-    currentTime,
+    playbackStore,
     mediaDuration,
     transcriptEpoch,
     ttsSpeakerId,
