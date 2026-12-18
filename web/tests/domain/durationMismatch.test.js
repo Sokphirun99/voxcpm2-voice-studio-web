@@ -10,6 +10,7 @@ import {
   ceilToMs,
   createSpillApproval,
   detectDurationMismatches,
+  fitGeneratedSpeech,
   extendAllSafeMismatches,
   extendCueAndShiftLater,
   extendCueToSpeech,
@@ -363,4 +364,25 @@ test('zero-duration and inverted cues block Allow spill while offering Extend cu
   assert.equal(m2.remedies.canTrimClip, false);
   assert.equal(m2.remedies.canRemoveClip, true);
   assert.ok(m2.availableRemedies.some(r => r.action === MISMATCH_REMEDY_TYPES.REMOVE_CLIP));
+});
+
+test('automatic timing respects fixed neighbors and the media end for a single take', () => {
+  const segments = [{ id: 'a', start: 0, end: 1 }, { id: 'b', start: 2, end: 3 }];
+  const input = { segments, targetIds: ['b'], mediaDuration: 3, segmentClips: { b: { durationSeconds: 1.6 } } };
+  const fitted = fitGeneratedSpeech(input);
+  assert.equal(fitted[0], segments[0]);
+  assert.equal(fitted[1].start, 1.4);
+  assert.equal(fitted[1].end, 3);
+  assert.equal(segments[1].start, 2);
+  assert.deepEqual(fitGeneratedSpeech({ ...input, isClipStale: () => true }), segments);
+});
+
+test('an impossible take stays blocked while other cues use available pauses', () => {
+  const segments = [{ id: 'a', start: 0, end: 1 }, { id: 'b', start: 2, end: 3 }];
+  const input = { segments, targetIds: ['a', 'b'], mediaDuration: 3,
+    segmentClips: { a: { durationSeconds: 1.5 }, b: { durationSeconds: 5 } } };
+  const fitted = fitGeneratedSpeech(input);
+  assert.equal(fitted[0].end, 1.5);
+  assert.equal(fitted[1], segments[1]);
+  assert.equal(detectDurationMismatches({ ...input, segments: fitted }).unresolvedCount, 1);
 });

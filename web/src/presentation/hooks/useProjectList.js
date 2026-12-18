@@ -202,10 +202,11 @@ export function selectRecentProjects(projects) {
  * Failure modes: stores a readable load error while keeping the previous list.
  * @param {object} options - Request and state dependencies.
  */
-export async function fetchRecentProjectList({ repo, currentId, requestIdRef, setProjects, setError, logger }) {
+export async function fetchRecentProjectList({ repo, setOffline, currentId, requestIdRef, setProjects, setError, logger }) {
   try {
     const result = await repo.listProjects({ limit: HOME_RECENT_PROJECT_LIMIT, offset: 0 });
     if (currentId !== requestIdRef.current) return;
+    setOffline?.(Boolean(result?.offline || result?.authoritative === false));
     setProjects(selectRecentProjects(result?.items || []));
   } catch (error) {
     if (currentId !== requestIdRef.current) return;
@@ -217,7 +218,7 @@ export async function fetchRecentProjectList({ repo, currentId, requestIdRef, se
 /**
  * Loads Home recents independently from Projects search/filter state.
  * Inputs: `{ projectRepository, initialProjects, logger }`.
- * Outputs: `{ projects, loading, loaded, error, refresh }`.
+ * Outputs: `{ projects, loading, loaded, error, offline, refresh }`.
  * Side effects: requests the first four unfiltered project records on mount and refresh.
  * Failure modes: retains previous recents and reports the repository error.
  * @param {object} options - Repository and initial state options.
@@ -225,6 +226,7 @@ export async function fetchRecentProjectList({ repo, currentId, requestIdRef, se
  */
 export function useRecentProjects({ projectRepository: customRepo, initialProjects = [], logger: customLogger } = {}) {
   const { repo, logger } = resolveContextServices(customRepo, customLogger);
+  const [offline, setOffline] = useState(false);
   const [projects, setProjects] = useState(selectRecentProjects(initialProjects));
   const [loading, setLoading] = useState(false);
   const [loaded, setLoaded] = useState(false);
@@ -234,6 +236,7 @@ export function useRecentProjects({ projectRepository: customRepo, initialProjec
   const refresh = useCallback(async () => {
     if (!repo) {
       setProjects([]);
+      setOffline(false);
       setLoading(false);
       setLoaded(true);
       setError(null);
@@ -243,7 +246,7 @@ export function useRecentProjects({ projectRepository: customRepo, initialProjec
     setLoading(true);
     setError(null);
     await fetchRecentProjectList({
-      repo, currentId, requestIdRef, setProjects, setError, logger,
+      repo, setOffline, currentId, requestIdRef, setProjects, setError, logger,
     });
     if (currentId === requestIdRef.current) {
       setLoaded(true);
@@ -252,7 +255,7 @@ export function useRecentProjects({ projectRepository: customRepo, initialProjec
   }, [repo, logger]);
 
   useEffect(() => { void refresh(); }, [refresh]);
-  return { projects, loading, loaded, error, refresh };
+  return { projects, loading, loaded, error, offline, refresh };
 }
 
 export function useProjectListState({ repo, filterType, searchQuery, sort, logger, initialProjects = [] }) {

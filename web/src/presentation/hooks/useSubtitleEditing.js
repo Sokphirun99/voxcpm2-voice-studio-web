@@ -2,6 +2,7 @@
  * @fileoverview Focused subtitle cue editing and undo/redo actions.
  */
 
+import { fitGeneratedSpeech } from '../../domain/durationMismatch.js';
 import { useCallback } from 'react';
 import {
   adjustCuePause,
@@ -158,6 +159,19 @@ export function useSubtitleEditingActions({ segments, stateRef, setState, setAct
     })
   ), [stateRef, setState, mediaDuration, onNotify]);
 
+  const fitVoiceTiming = useCallback(input => {
+    const fitted = fitGeneratedSpeech(input);
+    const count = fitted.filter((cue, index) => cue !== input.segments[index]).length;
+    if (!count) {
+      onNotify?.({ kind: 'warning', title: 'Review timing', message: 'The speech needs more space than nearby pauses allow.' });
+      return;
+    }
+    const message = `Adjusted timing for ${count} ${count === 1 ? 'cue' : 'cues'} to fit speech. Use Undo to restore previous timing.`;
+    setState(prev => prev.segments === input.segments
+      ? commitUndoableState(prev, { segments: fitted, status: { message, error: false } })
+      : prev);
+  }, [setState, onNotify]);
+
   const extendSafeMismatchSegments = useCallback(mismatches => {
     const result = extendAllSafeMismatches(stateRef.current.segments, mismatches, { mediaDuration });
     if (!result.fixedCount) return 0;
@@ -296,6 +310,7 @@ export function useSubtitleEditingActions({ segments, stateRef, setState, setAct
     extendSegmentToSpeech,
     extendSegmentAndShift,
     shiftSegmentEarlier,
+    fitVoiceTiming,
     extendSafeMismatchSegments,
     applySegmentSuggestion,
     dismissSegmentSuggestion,

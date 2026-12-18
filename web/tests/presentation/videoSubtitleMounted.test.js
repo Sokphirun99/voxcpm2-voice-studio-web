@@ -3877,6 +3877,9 @@ test('mounted VideoSubtitleWorkspace detects R3-05 speech duration mismatches, b
       await new Promise(r => setTimeout(r, 40));
     });
 
+    assert.equal(dom.container.querySelector('.subtitle-mismatch-export-banner'), null, 'Generation fits the batch automatically');
+    await act(async () => { dom.container.querySelector('#subtitle-undo-btn').click(); });
+
     // 1. All 3 mismatches are surfaced in validation summary, export banner, and row alerts; dub exports are blocked
     const banner = dom.container.querySelector('.subtitle-mismatch-export-banner');
     assert.ok(banner, 'Must display duration mismatch export banner');
@@ -4063,6 +4066,9 @@ test('mounted VideoSubtitleWorkspace enforces transcribe duration bounds, revoke
       dom.container.querySelector('#subtitle-generate-voice-btn').click();
       await new Promise(r => setTimeout(r, 40));
     });
+
+    // Revert the safe extension so the manual spill and removal controls can be tested.
+    await act(async () => { dom.container.querySelector("#subtitle-undo-btn").click(); });
 
     const rows = dom.container.querySelectorAll('.subtitle-segment-row');
     const findRemedyBtn = (row, action) => row.querySelectorAll('.subtitle-validation-fix-btn')

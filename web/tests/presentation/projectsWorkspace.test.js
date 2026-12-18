@@ -1142,8 +1142,8 @@ test('mounted ProjectsWorkspace shows an empty library separately and marks offl
       await waitForCondition(() => offlineContainer.querySelectorAll('.project-card').length === 1, act);
       const banner = offlineContainer.querySelector('.projects-offline-banner');
       assert.ok(banner);
-      assert.match(banner.textContent, /Offline — showing 1 cached project/);
-      assert.match(banner.textContent, /may be incomplete and is not authoritative/);
+      assert.match(banner.textContent, /Project storage unavailable/);
+      assert.match(banner.textContent, /Showing cached results only/);
       assert.match(offlineContainer.querySelector('#projects-status-count').textContent, /1 cached project · list may be incomplete/);
       assert.equal(offlineContainer.querySelector('.projects-error-banner'), null);
       assert.equal(offlineContainer.querySelector('.projects-empty'), null);

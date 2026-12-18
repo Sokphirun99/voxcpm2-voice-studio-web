@@ -295,9 +295,17 @@ function resolveEffectiveOnline(isOnline) {
   return true;
 }
 
-function resolveServicesOnline(services, diagnostics) {
-  const effectiveServices = services || diagnostics?.services || null;
-  return !effectiveServices || effectiveServices.every(s => s.status === 'online');
+export function describeServiceOutage(services) {
+  const unavailable = services.filter(service => service.status !== 'online');
+  const names = { engine: 'Speech engine', media: 'Media service', storage: 'Project storage' };
+  if (!unavailable.length || unavailable.length === services.length) return null;
+  const label = unavailable.map(service => names[service.id] || service.name || 'Service').join(' and ');
+  return {
+    label: label + ' offline',
+    description: unavailable.length === 1 && unavailable[0].id === 'storage'
+      ? 'Saved projects may be missing. Start Docker and run docker compose up -d storage in web/, then retry in Projects.'
+      : 'Check Models & Setup for recovery steps. Other connected services remain available.',
+  };
 }
 
 function assembleReadinessRecord({ statusInfo, effectiveIsOnline, features, cachedFeatures, uncachedFeatures }) {
@@ -310,7 +318,9 @@ function assembleReadinessRecord({ statusInfo, effectiveIsOnline, features, cach
     cachedCount: cachedFeatures.length,
     totalCount: features.length,
     downloadSpecs: uncachedFeatures.map(f => f.downloadSpec),
-    actionableGuidance: deriveOfflineGuidance({ status: statusInfo.status, uncachedFeatures }),
+    actionableGuidance: statusInfo.status === OFFLINE_STATUS.SERVICES_OFFLINE
+      ? [statusInfo.description]
+      : deriveOfflineGuidance({ status: statusInfo.status, uncachedFeatures }),
   };
 }
 
@@ -326,7 +336,8 @@ function assembleReadinessRecord({ statusInfo, effectiveIsOnline, features, cach
 export function evaluateOfflineReadiness({ isOnline, models, services, diagnostics } = {}) {
   const effectiveIsOnline = resolveEffectiveOnline(isOnline);
   const effectiveModels = models || diagnostics?.models || null;
-  const servicesOnline = resolveServicesOnline(services, diagnostics);
+  const serviceList = services || diagnostics?.services || [];
+  const servicesOnline = serviceList.every(service => service.status === 'online');
   const { features, cachedFeatures, uncachedFeatures } = partitionFeatures(effectiveModels);
   const statusInfo = resolveOfflineStatus({
     uncachedCount: uncachedFeatures.length,
@@ -334,5 +345,6 @@ export function evaluateOfflineReadiness({ isOnline, models, services, diagnosti
     isNetworkOnline: effectiveIsOnline,
     servicesOnline,
   });
+  if (!servicesOnline) Object.assign(statusInfo, describeServiceOutage(serviceList));
   return assembleReadinessRecord({ statusInfo, effectiveIsOnline, features, cachedFeatures, uncachedFeatures });
 }

@@ -786,6 +786,25 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
           error: identityMismatch,
         },
       });
+      if (!identityMismatch && !snapshot.payload?.sourceReviewRequired && !isAudioOnlyFile(file) && gateway?.prepareVideo) {
+        const stillLinked = () => isCurrent() && stateRef.current.videoFile === file && !stateRef.current.jobId;
+        try {
+          const job = await gateway.prepareVideo(file);
+          if (stillLinked() && job.jobId) {
+            setRestoreState({
+              jobId: job.jobId,
+              videoSize: job.videoSize,
+              hasAudioStream: job.hasAudioStream,
+              relinkSourceMedia: false,
+            });
+          }
+        } catch (error) {
+          if (stillLinked()) {
+            setRestoreState({ status: { message: 'Could not prepare MP4 export. Re-link the saved video to retry.', error: true } });
+            services?.logger?.warn?.('useVideoSubtitles.prepareVideo', error);
+          }
+        }
+      }
       return true;
     } catch (error) {
       if (!isCurrent()) return false;
@@ -797,7 +816,7 @@ export function useVideoSubtitles({ onStateChange, onNotify, onUnlockSound, hidd
       });
       return false;
     }
-  }, [services]);
+  }, [services, gateway]);
 
   const retrySourceMediaRestore = useCallback(async () => {
     const current = stateRef.current;

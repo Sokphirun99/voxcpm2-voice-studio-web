@@ -221,6 +221,14 @@ export function createMediaSubtitleGateway({ fetchImpl = globalThis.fetch, logge
       }
     },
 
+    async prepareVideo(file) {
+      const body = new FormData();
+      body.append('file', file, file.name);
+      const res = await fetchImpl('/media_api/prepare-video', { method: 'POST', body });
+      if (!res.ok) throw new SynthesisError(await readHttpErrorDetail(res, 'Could not prepare video for export'), { status: res.status });
+      return res.json();
+    },
+
     async transcribeVideo(params) {
       const { signal } = params || {};
       try {

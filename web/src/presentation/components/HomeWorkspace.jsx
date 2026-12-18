@@ -77,6 +77,7 @@ export function HomeWorkspace({
   projects = [],
   projectsLoaded = false,
   projectsLoading = false,
+  projectsOffline = false,
   projectsError = null,
   lastActiveProjectId = '',
   readiness = null,
@@ -105,7 +106,7 @@ export function HomeWorkspace({
         <header className="home-intro">
           <p className="home-kicker">VOICE STUDIO</p>
           <h1 id="home-title">What would you like to create?</h1>
-          <p>Start a new audio or subtitle project, or continue saved work from Recent projects. Existing work is saved before you start another project.</p>
+          <p>Start a new audio or subtitle project, or continue saved work from Recent projects. {!projectsOffline && !projectsError && 'Existing work is saved before you start another project.'}</p>
         </header>
 
         <section className="home-start-section" aria-labelledby="home-start-title">
@@ -150,6 +151,11 @@ export function HomeWorkspace({
             {projectsLoading && recentProjects.length > 0 && (
               <p className="home-inline-status" role="status">Updating recent projects…</p>
             )}
+            {projectsOffline && !projectsError && (
+              <p className="home-inline-status" role="status">
+                {recentProjects.length ? 'Showing cached projects. Open Projects to retry.' : 'No cached projects. Open Projects to retry loading saved work.'}
+              </p>
+            )}
             {projectsError && (
               <p className="home-inline-error" role="alert">
                 Recent projects could not be loaded. You can still start either workflow or open Projects.
@@ -167,7 +173,7 @@ export function HomeWorkspace({
               <p className="home-empty-status" role="status">Loading recent projects…</p>
             ) : projectsError ? (
               <p className="home-empty-status">Open Projects to retry loading your work.</p>
-            ) : (
+            ) : projectsOffline ? null : (
               <div className="home-empty-state">
                 <Icon name="folder" />
                 <p>No recent projects are available. Start with audio or subtitles; saved work will appear here.</p>

@@ -210,7 +210,26 @@ export function Studio() {
   const [projectTransitionPending, setProjectTransitionPending] = useState(false);
   const [newProjectTarget, setNewProjectTarget] = useState(null);
   const [newProjectError, setNewProjectError] = useState('');
-  const [sidebarOpen, setSidebarOpen] = useState(() => !globalThis.matchMedia?.('(max-width: 1024px)').matches);
+  const [compact, setCompact] = useState(() => Boolean(globalThis.matchMedia?.('(max-width: 1024px)').matches));
+  const [sidebarOpen, setSidebarOpen] = useState(!compact);
+  const drawerOpen = compact && sidebarOpen;
+  const wasDrawerOpen = useRef(false);
+  useEffect(() => {
+    const query = globalThis.matchMedia?.('(max-width: 1024px)');
+    const resize = event => {
+      setCompact(event.matches);
+      setSidebarOpen(!event.matches);
+    };
+    query?.addEventListener?.('change', resize);
+    return () => query?.removeEventListener?.('change', resize);
+  }, []);
+  useEffect(() => {
+    if (drawerOpen) document.querySelector('.sidebar-close')?.focus();
+    else if (wasDrawerOpen.current && (document.activeElement === document.body || document.activeElement.closest('#studio-sidebar'))) {
+      document.getElementById('sidebar-toggle')?.focus();
+    }
+    wasDrawerOpen.current = drawerOpen;
+  }, [drawerOpen]);
   const [externalScript, setExternalScript] = useState('');
   const [ttsState, setTtsState] = useState({ busy: false, hasScript: false, libraryOpen: false, projectId: '' });
   const [subtitleState, setSubtitleState] = useState({ busy: false, hasVideo: false, projectId: '' });
@@ -465,7 +484,6 @@ export function Studio() {
     }
     if (globalThis.matchMedia?.('(max-width: 1024px)').matches) {
       setSidebarOpen(false);
-      if (id !== 'tts') globalThis.document?.getElementById?.('sidebar-toggle')?.focus();
     }
   }, [activeWorkspace, services, recentProjects.refresh, notifications.notify]);
   const handleContinueCurrentProject = useCallback(() => {
@@ -536,14 +554,13 @@ export function Studio() {
         activeWorkspace={activeWorkspace}
         workspaces={DEFAULT_WORKSPACES}
         onSelectWorkspace={handleWorkspaceSelection}
-         jobsBadgeCount={productionJobs.badgeCount}
-         onClose={() => {
-           setSidebarOpen(false);
-           globalThis.document?.getElementById?.('sidebar-toggle')?.focus();
-         }}
+        modal={drawerOpen}
+        collapsed={!sidebarOpen}
+        jobsBadgeCount={productionJobs.badgeCount}
+        onClose={() => setSidebarOpen(false)}
       />
       <div className="studio-sidebar-backdrop" aria-hidden="true" onClick={() => setSidebarOpen(false)} />
-      <header className="studio-compact-header">
+      <header className="studio-compact-header" inert={drawerOpen}>
         <button
           type="button"
           id="sidebar-toggle"
@@ -575,12 +592,13 @@ export function Studio() {
           </button>
         </div>
       </header>
-      <main className="studio-workspace" inert={projectTransitionPending || catalog.mutationBusy} aria-busy={projectTransitionPending || catalog.mutationBusy}>
+      <main className="studio-workspace" inert={drawerOpen || projectTransitionPending || catalog.mutationBusy} aria-busy={projectTransitionPending || catalog.mutationBusy}>
         <HomeWorkspace
           hidden={activeWorkspace !== 'home'}
           projects={recentProjects.projects}
           projectsLoaded={recentProjects.loaded}
           projectsLoading={recentProjects.loading}
+          projectsOffline={recentProjects.offline}
           projectsError={recentProjects.error}
           lastActiveProjectId={lastActiveProjectId}
           readiness={offlineReadiness}

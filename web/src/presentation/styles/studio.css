@@ -2508,6 +2508,19 @@ a {
   grid-template-columns: repeat(5, minmax(0, 1fr));
 }
 
+@media (max-width: 1250px) {
+  .subtitle-primary-workflow .subtitle-workflow-step-status { display: none; }
+  .subtitle-primary-workflow .subtitle-workflow-step-label { white-space: normal; }
+  .subtitle-primary-workflow .subtitle-workflow-steps button { height: 100%; }
+}
+
+@media (max-width: 720px) {
+  .subtitle-primary-workflow .subtitle-workflow-steps {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .subtitle-primary-workflow .subtitle-workflow-steps li:last-child { grid-column: 1 / -1; }
+}
+
 .subtitle-workspace .workspace-notices {
   display: grid;
   gap: 8px;

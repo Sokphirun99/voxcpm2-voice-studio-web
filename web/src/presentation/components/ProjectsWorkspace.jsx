@@ -355,7 +355,7 @@ function ProjectsTrashContent({ loading, projects, total, hasMore, busy, onResto
   );
 }
 
-function ProjectsContent({ loading, projects, isFiltered, onOpen, onRename, onDuplicate, onDelete }) {
+function ProjectsContent({ offline, loading, projects, isFiltered, onOpen, onRename, onDuplicate, onDelete }) {
   if (loading && projects.length === 0) {
     return (
       <div className="projects-loading" role="status">
@@ -365,7 +365,7 @@ function ProjectsContent({ loading, projects, isFiltered, onOpen, onRename, onDu
     );
   }
   if (projects.length === 0) {
-    return <EmptyProjectsView isFiltered={isFiltered} />;
+    return offline ? null : <EmptyProjectsView isFiltered={isFiltered} />;
   }
   return (
     <div className="projects-grid" role="list" aria-label="Projects list">
@@ -404,7 +404,7 @@ function ProjectsOfflineBanner({ projectCount, loading, onRetry }) {
     <div className="projects-offline-banner" role="status">
       <span>
         <Icon name="alert_circle" />
-        {` Offline — showing ${projectCount} cached ${projectCount === 1 ? 'project' : 'projects'}. The list may be incomplete and is not authoritative.`}
+        {` Project storage unavailable. ${projectCount ? 'Showing cached results only.' : 'No cached results. Retry to check saved projects.'}`}
       </span>
       <button type="button" className="button subtle-button" disabled={loading} onClick={onRetry}>
         Retry
@@ -631,6 +631,7 @@ function ProjectsBannerAndContent({ api }) {
       ) : (
         <>
           <ProjectsContent
+            offline={api.offline}
             loading={api.loading}
             projects={api.projects}
             isFiltered={isFiltered}

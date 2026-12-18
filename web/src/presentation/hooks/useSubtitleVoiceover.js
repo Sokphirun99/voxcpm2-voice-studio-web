@@ -543,7 +543,7 @@ function useVoiceSynthesisActions(ctx) {
     lockedSeeds, segmentClipsRef, cachedUploadsRef, abortRef, exportControllerRef,
     terminology, pronunciationSignature, speechLanguage,
     assetRepository, projectId, onAttachSegmentTake,
-    setBusy, setGeneratingSegmentId, setBatchProgress, storeClip, onStatus, onNotify, onUnlockSound, onEngineFailure,
+    queueTimingFit, setBusy, setGeneratingSegmentId, setBatchProgress, storeClip, onStatus, onNotify, onUnlockSound, onEngineFailure,
   } = ctx;
 
   const planTargets = useCallback(ids => {
@@ -649,13 +649,14 @@ function useVoiceSynthesisActions(ctx) {
         });
         if (!isCurrent()) throw new StaleSubtitleInputError();
         storeClip(seg.id, clipRecord);
+        queueTimingFit([seg.id]);
         const doneMsg = `Voice ready for frame (${character.name}).`;
         onStatus?.({ message: doneMsg, error: false });
         onNotify?.({ kind: 'success', title: 'Subtitle voice ready', message: doneMsg });
         return 1;
       },
     });
-  }, [rejectProjectConflict, planTargets, rejectUnavailableVoices, lockedSeeds, terminology, speechLanguage, cachedUploadsRef, synthesizeSpeech, runVoiceJob, generationContextRef, storeClip, assetRepository, projectId, onAttachSegmentTake, logger, onStatus, onNotify]);
+  }, [queueTimingFit, rejectProjectConflict, planTargets, rejectUnavailableVoices, lockedSeeds, terminology, speechLanguage, cachedUploadsRef, synthesizeSpeech, runVoiceJob, generationContextRef, storeClip, assetRepository, projectId, onAttachSegmentTake, logger, onStatus, onNotify]);
 
   const generateSelectedVoices = useCallback(async () => {
     if (rejectProjectConflict()) return;
@@ -728,13 +729,14 @@ function useVoiceSynthesisActions(ctx) {
           storeClip(seg.id, clipRecord);
           done += 1;
         }
+        queueTimingFit(targets.map(target => target.seg.id));
         const summary = `Voice ready for ${targets.length} selected ${targets.length === 1 ? 'frame' : 'frames'}.`;
         onStatus?.({ message: summary, error: false });
         onNotify?.({ kind: 'success', title: 'Selected voiceover ready', message: summary });
         return done;
       },
     });
-  }, [rejectProjectConflict, planTargets, selectedIds, rejectUnavailableVoices, lockedSeeds, terminology, speechLanguage, segmentClipsRef, cachedUploadsRef, synthesizeSpeech, runVoiceJob, setGeneratingSegmentId, setBatchProgress, generationContextRef, storeClip, assetRepository, projectId, onAttachSegmentTake, logger, onStatus, onNotify]);
+  }, [queueTimingFit, rejectProjectConflict, planTargets, selectedIds, rejectUnavailableVoices, lockedSeeds, terminology, speechLanguage, segmentClipsRef, cachedUploadsRef, synthesizeSpeech, runVoiceJob, setGeneratingSegmentId, setBatchProgress, generationContextRef, storeClip, assetRepository, projectId, onAttachSegmentTake, logger, onStatus, onNotify]);
 
   return { generateSegmentVoice, generateSelectedVoices, cancelVoiceGeneration, planTargets, rejectUnavailableVoices, rejectProjectConflict };
 }
@@ -1296,6 +1298,7 @@ export function useSubtitleVoiceover({
   onChangePauseGapMs = null,
   spillApprovalsProp = undefined,
   onChangeSpillApprovals = null,
+  onFitSpeech = null,
   onAttachSegmentTake = null,
   onClearSegmentTakes = null,
   onSelectSegmentTake = null,
@@ -1678,6 +1681,23 @@ export function useSubtitleVoiceover({
     isClipStale,
   }), [segments, segmentClips, effectiveTotalDuration, spillApprovals, isClipStale]);
 
+  // Wait for the final clip and take to render before committing one undoable timing edit.
+  const [pendingFit, setPendingFit] = useState(null);
+  const queueTimingFit = useCallback(ids => {
+    setPendingFit({ ids, projectId, transcriptEpoch });
+  }, [projectId, transcriptEpoch]);
+  const fitSpeech = useCallback(ids => {
+    if (!allDurationMismatches.unresolved.some(item => ids.includes(item.segmentId))) return;
+    onFitSpeech?.({ segments, segmentClips, targetIds: ids, mediaDuration: effectiveTotalDuration, isClipStale, spillApprovals });
+  }, [allDurationMismatches, onFitSpeech, segments, segmentClips, effectiveTotalDuration, isClipStale, spillApprovals]);
+  useEffect(() => {
+    if (!pendingFit || voiceBusy) return;
+    setPendingFit(null);
+    if (pendingFit.projectId === projectId && pendingFit.transcriptEpoch === transcriptEpoch && !hasRevisionConflict) {
+      fitSpeech(pendingFit.ids);
+    }
+  }, [pendingFit, voiceBusy, projectId, transcriptEpoch, hasRevisionConflict, fitSpeech]);
+
   const exportMismatchReport = useMemo(() => detectDurationMismatches({
     segments,
     segmentClips,
@@ -1725,7 +1745,7 @@ export function useSubtitleVoiceover({
     lockedSeeds, segmentClipsRef, cachedUploadsRef, abortRef, exportControllerRef,
     terminology, pronunciationSignature, speechLanguage,
     assetRepository, projectId, onAttachSegmentTake,
-    setBusy: setVoiceBusy, setGeneratingSegmentId, setBatchProgress, storeClip,
+    queueTimingFit, setBusy: setVoiceBusy, setGeneratingSegmentId, setBatchProgress, storeClip,
     onStatus, onNotify, onUnlockSound, onEngineFailure,
   });
 
@@ -1992,6 +2012,7 @@ export function useSubtitleVoiceover({
         return;
       }
       await finalizeTrackedSubtitleJob({ jobRepository, jobId: trackedJobId, outcome: 'completed', productionJobs, logger });
+      queueTimingFit(targets.map(target => target.seg.id));
       const summary = `Voice ready for ${targets.length} selected ${targets.length === 1 ? 'frame' : 'frames'} (${activeCharacter.name}).`;
       onStatus?.({ message: summary, error: false });
       onNotify?.({ kind: 'success', title: 'Selected voiceover ready', message: summary });
@@ -2034,7 +2055,7 @@ export function useSubtitleVoiceover({
       }
     }
   }, [
-    segments, selectedIds, useTranslation, synthesis, activeCharacter, anchorTag, pronunciationSignature,
+    queueTimingFit, segments, selectedIds, useTranslation, synthesis, activeCharacter, anchorTag, pronunciationSignature,
     segmentClipsRef, productionJobs, jobRepository, assetRepository, logger, projectTitle, projectId,
     videoFile, lockedSeeds, terminology, speechLanguage, abortRef, onUnlockSound, setVoiceBusy,
     exportControllerRef,
@@ -2133,6 +2154,7 @@ export function useSubtitleVoiceover({
     segmentClips,
     spillApprovals,
     allDurationMismatches,
+    fitSpeech,
     exportDurationMismatches: exportMismatchReport,
     dubDurationMismatches: dubMismatchReport,
     combinedClip,

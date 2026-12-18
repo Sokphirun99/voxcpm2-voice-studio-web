@@ -285,6 +285,17 @@ test('evaluateOfflineReadiness reports SERVICES_OFFLINE when local services are 
     ],
   });
   assert.equal(result.status, OFFLINE_STATUS.SERVICES_OFFLINE);
-  assert.equal(result.label, 'Local Services Offline');
+  assert.equal(result.label, 'Speech engine offline');
   assert.equal(result.isOfflineReady, false);
+});
+
+test('storage outage names the affected service and gives the same recovery guidance', () => {
+  const result = evaluateOfflineReadiness({ services: [
+    { id: 'engine', status: 'online' },
+    { id: 'media', status: 'online' },
+    { id: 'storage', status: 'offline' },
+  ] });
+  assert.equal(result.label, 'Project storage offline');
+  assert.match(result.description, /docker compose up -d storage/);
+  assert.deepEqual(result.actionableGuidance, [result.description]);
 });

@@ -48,6 +48,8 @@ export function Sidebar({
   onSelectWorkspace,
   onFocusScript,
   jobsBadgeCount = 0,
+  modal = false,
+  collapsed = false,
   onClose,
 }) {
   const handleSelect = id => {
@@ -57,10 +59,21 @@ export function Sidebar({
   return (
     <aside
       id="studio-sidebar"
+      inert={collapsed}
+      role={modal ? 'dialog' : undefined}
+      aria-modal={modal || undefined}
       className="studio-sidebar"
       aria-label="Voice Studio"
       onKeyDown={event => {
         if (event.key === 'Escape') onClose?.();
+        if (!modal || event.key !== 'Tab') return;
+        const buttons = event.currentTarget.querySelectorAll('button:not(:disabled)');
+        const first = buttons[0];
+        const last = buttons[buttons.length - 1];
+        if (event.target === (event.shiftKey ? first : last)) {
+          event.preventDefault();
+          (event.shiftKey ? last : first).focus();
+        }
       }}
     >
       <header className="studio-navigation-header">

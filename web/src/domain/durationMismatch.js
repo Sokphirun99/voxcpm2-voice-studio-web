@@ -472,3 +472,79 @@ export function assertNoUnresolvedDurationMismatches(mismatches) {
     'DURATION_MISMATCH'
   );
 }
+
+// Subtract cumulative speech lengths so non-overlap becomes a nondecreasing
+// sequence of start offsets. Pool adjacent violations to minimize squared drift.
+function fitSpeechRun(run, lower, upper) {
+  const blocks = [];
+  const offsets = [];
+  let total = 0;
+  for (const cue of run) {
+    offsets.push(total);
+    blocks.push({ value: cue.start - total, count: 1 });
+    total += cue.length;
+    while (blocks.length > 1 && blocks.at(-2).value > blocks.at(-1).value) {
+      const right = blocks.pop();
+      const left = blocks.pop();
+      const count = left.count + right.count;
+      const value = (left.value * left.count + right.value * right.count) / count;
+      blocks.push({ value, count });
+    }
+  }
+  if (total > upper - lower) return null;
+  const starts = blocks.flatMap(({ value, count }) =>
+    Array(count).fill(Math.max(lower, Math.min(upper - total, Math.round(value))))
+  ).map((value, index) => value + offsets[index]);
+  // Leave large synchronization changes for manual review.
+  if (starts.some((start, index) => Math.abs(start - run[index].start) > 2000)) return null;
+  return starts;
+}
+
+/** Fit generated takes inside the media and fixed neighboring cues, preserving full audio. */
+export function fitGeneratedSpeech({ segments, segmentClips, targetIds, mediaDuration, isClipStale, spillApprovals }) {
+  const targets = new Set(targetIds);
+  const limit = mediaDuration > 0 ? Math.floor(mediaDuration * 1000) : Infinity;
+  const result = segments.slice();
+  const cues = segments.map(segment => {
+    const duration = resolveClipDurationSeconds(segmentClips[segment.id]);
+    if (!targets.has(segment.id) || !duration || isClipStale?.(segment) || spillApprovals?.[segment.id]) return null;
+    return {
+      start: Math.round(segment.start * 1000),
+      end: Math.round(segment.end * 1000),
+      length: Math.max(MIN_SPILL_CUE_DURATION_SEC * 1000, Math.round(duration * 1000)),
+    };
+  });
+  for (let first = 0; first < cues.length;) {
+    if (!cues[first]) {
+      first++;
+      continue;
+    }
+    let stop = first + 1;
+    while (cues[stop]) stop++;
+    const run = cues.slice(first, stop);
+    const previous = segments[first - 1];
+    const lower = previous ? Math.ceil(1000 * Math.max(previous.end,
+      previous.start + resolveClipDurationSeconds(segmentClips[previous.id]))) : 0;
+    const upper = Math.min(limit, segments[stop] ? Math.floor(segments[stop].start * 1000) : Infinity);
+    const starts = fitSpeechRun(run, lower, upper);
+    if (!starts) {
+      // An impossible line must not prevent independent extensions into silence.
+      run.forEach((cue, index) => {
+        const end = cue.start + cue.length;
+        const boundary = Math.min(upper, run[index + 1]?.start ?? Infinity);
+        if (end > cue.end && end <= boundary) {
+          result[first + index] = { ...segments[first + index], end: end / 1000 };
+        }
+      });
+    } else {
+      run.forEach((cue, index) => {
+        const start = starts[index];
+        const end = Math.min(starts[index + 1] ?? upper, Math.max(cue.end, start + cue.length));
+        if (start === cue.start && end === cue.end) return;
+        result[first + index] = { ...segments[first + index], start: start / 1000, end: end / 1000 };
+      });
+    }
+    first = stop;
+  }
+  return result;
+}

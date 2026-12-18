@@ -2,7 +2,7 @@
  * @fileoverview Pure domain entity modeling system health, local AI model readiness, storage headroom, and actionable setup diagnostics.
  */
 
-import { evaluateOfflineReadiness } from './offlineReadiness.js';
+import { describeServiceOutage, evaluateOfflineReadiness } from './offlineReadiness.js';
 
 export const MODEL_STATE = Object.freeze({
   READY: 'ready',
@@ -317,7 +317,7 @@ const STATUS_DESCRIPTIONS = Object.freeze({
  */
 export function resolveOverallStatus({ services, models }) {
   if (services.some(s => s.status !== SERVICE_STATUS.ONLINE)) {
-    return { status: OVERALL_READINESS.SERVICES_OFFLINE, ...STATUS_DESCRIPTIONS[OVERALL_READINESS.SERVICES_OFFLINE] };
+    return { status: OVERALL_READINESS.SERVICES_OFFLINE, ...STATUS_DESCRIPTIONS[OVERALL_READINESS.SERVICES_OFFLINE], ...describeServiceOutage(services) };
   }
   if (models.some(m => m.state === MODEL_STATE.ERROR)) {
     return { status: OVERALL_READINESS.DEGRADED, ...STATUS_DESCRIPTIONS[OVERALL_READINESS.DEGRADED] };

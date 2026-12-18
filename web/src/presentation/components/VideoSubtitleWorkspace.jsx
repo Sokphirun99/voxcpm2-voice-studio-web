@@ -668,6 +668,7 @@ export function SubtitleCueList({ ctrl, voice, onDeleteSegment, validation, onOp
         onExportDub={() => void voice.exportDubbedVideo()}
         onCancelDubExport={voice.cancelDubExport}
         onJumpToMismatch={jumpToSegmentIssue}
+        onFitSpeech={() => voice.fitSpeech(ctrl.state.segments.map(segment => segment.id))}
         onFixSafeMismatches={() => ctrl.extendSafeMismatchSegments?.(voice.exportDurationMismatches?.unresolved || [])}
       />
     </div>
@@ -802,6 +803,7 @@ export function VideoSubtitleWorkspace({
     onChangePauseGapMs,
     spillApprovalsProp: state.options.spillApprovals,
     onChangeSpillApprovals,
+    onFitSpeech: ctrl.fitVoiceTiming,
     onAttachSegmentTake: ctrl.attachSegmentVoiceTake,
     onClearSegmentTakes: ctrl.clearSegmentVoiceTakes,
     onSelectSegmentTake: ctrl.selectSegmentVoiceTake,

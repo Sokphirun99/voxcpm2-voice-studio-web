@@ -482,7 +482,7 @@ function SubtitleVoiceCardHeader({
   );
 }
 
-function DurationMismatchExportBanner({ durationMismatches, busy, onJumpToMismatch, onFixSafeMismatches }) {
+function DurationMismatchExportBanner({ durationMismatches, busy, onJumpToMismatch, onFixSafeMismatches, onFitSpeech }) {
   if (!durationMismatches?.hasUnresolved) return null;
   const { unresolved, unresolvedCount } = durationMismatches;
   const hasSafeExtend = unresolved.some(item => item.remedies?.canExtendCue);
@@ -495,6 +495,10 @@ function DurationMismatchExportBanner({ durationMismatches, busy, onJumpToMismat
           <strong>Resolve {unresolvedCount} speech duration {word} before final dub export</strong>
           <span>Speech exceeds allocated subtitle intervals — choose an explicit remedy on each cue rather than silent trimming.</span>
         </div>
+        {onFitSpeech && (
+          <button type="button" className="button subtle-button subtitle-validation-fix-btn"
+            disabled={busy} onClick={onFitSpeech}>Fit all voices to video</button>
+        )}
         {hasSafeExtend && onFixSafeMismatches && (
           <button type="button" id="subtitle-fix-safe-mismatches-btn" className="button subtle-button subtitle-validation-fix-btn"
             disabled={busy} onClick={onFixSafeMismatches}>Extend safe cues</button>
@@ -547,6 +551,7 @@ export function SubtitleVoiceOutputCard({
   onExportDub,
   onCancelDubExport = null,
   onJumpToMismatch = null,
+  onFitSpeech = null,
   onFixSafeMismatches = null,
 }) {
   const [mode, setMode] = useState('sequential');
@@ -581,6 +586,7 @@ export function SubtitleVoiceOutputCard({
         durationMismatches={durationMismatches}
         busy={busy || dubBusy}
         onJumpToMismatch={onJumpToMismatch}
+        onFitSpeech={onFitSpeech}
         onFixSafeMismatches={onFixSafeMismatches}
       />
       <audio key={activeClip.url} controls className="subtitle-voice-audio" src={activeClip.url} preload="metadata" />
