@@ -65,6 +65,24 @@ export class SynthesisCancelledError extends Error {
 }
 
 /**
+ * Error thrown when project or dialogue inputs change while narration is being synthesized.
+ */
+export class StaleSubtitleInputError extends Error {
+  /**
+   * Creates a StaleSubtitleInputError.
+   * Inputs: none.
+   * Outputs: StaleSubtitleInputError instance.
+   * Side effects: none.
+   * Failure modes: none.
+   */
+  constructor() {
+    super('The project or dialogue changed during narration. The generated result was not attached; generate again.');
+    this.name = 'StaleSubtitleInputError';
+    this.code = 'STALE_SUBTITLE_INPUT';
+  }
+}
+
+/**
  * Error thrown when voice library persistence fails.
  */
 export class StorageError extends Error {
